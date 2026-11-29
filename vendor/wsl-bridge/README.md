@@ -1,15 +1,15 @@
 # wsl-bridge
 
-Native Windows x64 direct pass-through bridge, ultra-low-latency loopback broker, high-priority boot daemon, and built-in MCP server for **Debian WSL1** — compiled from a single zero-external-crate Rust binary (`~648 KB`, standard Windows system DLLs only).
+Native Windows x64 direct pass-through bridge, zero-dependency resident **Rust-mux** broker, high-priority boot daemon, and built-in MCP server for **WSL1 & WSL2** — compiled from a single zero-external-crate Rust binary (`~1.23 MB`, including an embedded static `x86_64-unknown-linux-musl` Linux broker; Windows side imports standard system DLLs only).
 
-Designed to replace MSYS2 / Git Bash shims on Windows with real Debian Linux tooling (UTF-8 clean, lossless binary stdio, full `bash`/`sh`/POSIX utilities, passwordless `sudo`) while remaining accessible from both **Windows system services (`NT AUTHORITY\SYSTEM`)** and **interactive user / AI Agent CLI sessions**.
+Designed to replace MSYS2 / Git Bash shims on Windows with real Linux tooling (UTF-8 clean, lossless binary stdio, full `bash`/`sh`/POSIX utilities, passwordless `sudo`) while working identically on **both WSL1 and WSL2**, **without requiring Python or Perl inside WSL**, and remaining accessible from both **Windows system services (`NT AUTHORITY\SYSTEM`)** and **interactive user / AI Agent CLI sessions (Codex CLI, Claude Code, OpenCode, Gemini CLI, Cursor)**.
 
 ---
 
 ## Architecture
 
 ```text
-Windows Clients (SYSTEM services, DropbearWin SSH, PowerShell, cmd, Agent CLIs)
+Windows Clients (SYSTEM services, DropbearWin SSH, PowerShell, cmd, Codex / Claude CLI)
    │
    ├─► C:\Program Files\wsl-bridge\bash.exe | sh.exe | wsl-bridge.exe
    │        │
@@ -17,190 +17,180 @@ Windows Clients (SYSTEM services, DropbearWin SSH, PowerShell, cmd, Agent CLIs)
    │        │                               (fallback: %LOCALAPPDATA%\wsl-bridge\broker.json)
    │        │                                       │
    │        │                                       ▼ 127.0.0.1 TCP (TCP_NODELAY, 256-bit Token, 5B binary frames)
-   │        │                               Debian WSL1 Resident Broker (broker.py)
-   │        │                               ▲ supervised by WslBridgeDaemon (BootTrigger + S4U + HIGH_PRIORITY_CLASS)
+   │        │                               Windows Daemon Multiplexer (broker_server.rs, HIGH_PRIORITY_CLASS)
+   │        │                                       │
+   │        │                                       ▼ Persistent wsl.exe stdio pipe (9B mux frames, concurrent streams)
+   │        │                               Embedded Static Rust Linux Broker (broker-linux.bin, musl ELF)
+   │        │                               ▲ supervised by DropbearWin or WslBridgeDaemon (BootTrigger + S4U)
    │        │
    │        └─[Fallback: Interactive TTY / WSL_BRIDGE_NO_BROKER=1]──► C:\Windows\System32\wsl.exe --exec
    ▼
-Debian 13 (trixie) WSL1 (default user: amamiya, UID 1000, NOPASSWD sudo)
+WSL1 / WSL2 Distro (default: Debian, --user auto uses distro DefaultUid, zero Python/Perl required)
 ```
 
 ---
 
 ## Key Features
 
-- **Ultra-Low-Latency Loopback Broker (`v0.3.0`)**:
-  - Exploits WSL1's shared `127.0.0.1` loopback stack using a resident Python broker (`src/broker.py`, embedded via `include_str!`), authenticated by a per-start 256-bit random token, with `TCP_NODELAY` and a 5-byte binary streaming framing protocol.
-  - Eliminates per-call `wsl.exe` COM activation overhead (`~93 ms` → **`~1–22 ms`**).
-  - Automatically falls back to direct `wsl.exe --exec` for interactive console TTYs or when `WSL_BRIDGE_NO_BROKER=1`.
+- **Zero-Dependency Resident Rust-Mux Broker (`backend: "rust-mux"`)**:
+  - Embeds a statically linked `x86_64-unknown-linux-musl` Rust broker (`src/broker_linux.rs` → `src/broker-linux.bin`) inside `wsl-bridge.exe`.
+  - Runs the TCP listener (`127.0.0.1:0`, 256-bit per-start token, `TCP_NODELAY`) in the Windows daemon (`src/broker_server.rs`) and multiplexes concurrent commands over a single persistent `wsl.exe` `stdin`/`stdout` pipe.
+  - **WSL1 & WSL2 compatible**: completely avoids WSL2 `localhostForwarding` issues and works in minimal distros with **no Python and no Perl installed**.
+  - **`--user auto` default**: omits `-u` when set to `auto` or empty, automatically using the distro's configured `DefaultUid` (e.g. `amamiya` UID 1000 or `root` UID 0).
+  - Eliminates per-call `wsl.exe` COM activation overhead (`~87 ms` → **`~6–27 ms`** CLI, **`~1 ms`** cached status probe).
+  - Automatically falls back to direct `wsl.exe --exec` (with pure POSIX `sh` UTF-8 fallback) for interactive console TTYs or when `WSL_BRIDGE_NO_BROKER=1`.
 - **Drop-in POSIX Shell Pass-Through (`bash.exe` / `sh.exe`)**:
   - Lossless UTF-8 `argv`, `--cwd`, and environment pass-through (CJK, Emoji, 4-byte UTF-8).
   - Raw binary `stdin`/`stdout`/`stderr` (all 256 byte values `0x00..0xFF`, no UTF-8 BOM, no LF/CRLF mangling).
-  - Automatically stages long `-c` scripts (`>24 KB`) to temp files while keeping `stdin` intact.
-  - Converts Windows paths (`C:\...`, `C:/...`), supports `/c` symlink and `cygpath` compatibility inside WSL1.
+  - Automatically stages long `-c` scripts (`>20 KB`) to temp files while keeping `stdin` intact.
+  - Converts Windows paths (`C:\...`, `C:/...`), supports `/c` symlink and `cygpath` compatibility inside WSL.
 - **System-Wide (`HKLM` + `Program Files` + `ProgramData`) & No-Logon Boot Support**:
   - Binaries installed in `C:\Program Files\wsl-bridge\`, prepended to machine `HKLM` `Path` ahead of `C:\Windows\System32`.
   - Shared broker metadata in `C:\ProgramData\wsl-bridge\broker.json` protected by strict NTFS ACL (`SYSTEM`, `Administrators`, target user only) so **`NT AUTHORITY\SYSTEM` services (such as DropbearWin SSH)** can directly invoke `bash`, `wsl-bridge status`, and `wsl-bridge mcp` without user switching (`su`).
-  - `WslBridgeDaemon` Scheduled Task (`BootTrigger` + `LogonType=S4U` + `RunLevel=HighestAvailable` + `Priority=1` + `HIGH_PRIORITY_CLASS`) plus `LxssManager` set to `auto`, ensuring WSL1 + broker start automatically at boot **even when no user is logged on**.
+  - Supervised either automatically by `DropbearWin` (single-service mode) or via `WslBridgeDaemon` Scheduled Task (`BootTrigger` + `LogonType=S4U` + `RunLevel=HighestAvailable` + `HIGH_PRIORITY_CLASS`).
 - **Built-in Zero-Dependency MCP Server (`wsl-bridge mcp`) & Linux MCP Proxy (`wsl-bridge mcp-proxy`)**:
   - Supports both newline-delimited JSON-RPC 2.0 and LSP-style `Content-Length` framing.
-  - Per-command Linux PGID isolation with automatic `SIGTERM` → `SIGKILL` cleanup on timeout or cancellation (zero orphan processes).
-- **Zero External Rust Crates & Debian WSL1 Cross-Compilation**:
-  - Built using only `std` + minimal Win32 FFI (`x86_64-pc-windows-gnu` via `mingw-w64` inside Debian WSL1).
+  - Per-command Linux PGID isolation (`setsid`) with automatic `SIGTERM` → `SIGKILL` cleanup on timeout or cancellation (zero orphan processes).
+- **Zero External Rust Crates & Cross-Compilation**:
+  - Built using only `std` + minimal OS FFI (`x86_64-unknown-linux-musl` + `x86_64-pc-windows-gnu`).
   - Automated PE import verification guarantees only standard Windows system DLLs (`KERNEL32.dll`, `ADVAPI32.dll`, `WS2_32.dll`, `ntdll.dll`, `msvcrt.dll`, `bcryptprimitives.dll`, `api-ms-win-core-synch-l1-2-0.dll`).
 
 ---
 
-## Verified Performance (`v0.3.0`, Cross-Compiled PE32+)
+## Verified Performance (`rust-mux`, Cross-Compiled PE32+)
 
-Measured on Windows 10 Enterprise LTSC 2021 (build `19041`) + Debian 13 (trixie) WSL1:
+Measured from Windows (`NT AUTHORITY\SYSTEM` SSH session) against both **WSL1** (Debian 13) and **WSL2** (minimal Debian 13, no Python installed):
 
-| Workload | Latency / Throughput | Notes |
-| --- | ---: | --- |
-| MCP `wsl_status` (broker) | **~1.0 ms** | Resident MCP session over loopback broker |
-| MCP `wsl_exec` (broker) | **~4.7 ms** | Direct `execve` without shell |
-| MCP `wsl_bash` (broker) | **~10.3 ms** | Full `/usr/bin/bash` invocation |
-| CLI `wsl-bridge status` (`SYSTEM` or User) | **~2 ms** (probe) | Reads `C:\ProgramData\wsl-bridge\broker.json` |
-| CLI `bash.exe -c true` (broker) | **~22.6 ms** | vs **~93.6 ms** direct `wsl.exe` fallback (**4.1x faster**) |
-| Binary pipe throughput | **190–217 MiB/s** | 16 MiB raw binary streaming |
-| Binary size | **648 KB** | Stripped `x86_64-pc-windows-gnu` release build |
+| Workload | WSL1 (`DESKTOP-2G8K68Q`) | WSL2 (`Win10-nv4070`, no Python) | Notes |
+| --- | ---: | ---: | --- |
+| `wsl-bridge status` (probe / CLI p50) | **1 ms** / 14.2 ms | **1 ms** / 6.3 ms | Reads `C:\ProgramData\wsl-bridge\broker.json` |
+| `wsl-bridge exec -- /bin/true` (p50) | **23.7 ms** | **7.1 ms** | vs ~87 ms raw `wsl.exe` (**up to 12x faster**) |
+| `wsl-bridge bash -c "echo ok"` (p50) | **27.5 ms** | **7.7 ms** | Full `/usr/bin/bash` invocation |
+| `wsl-bridge exec` UTF-8 CJK arg (p50) | **23.2 ms** | **7.2 ms** | Zero encoding overhead |
+| 2 MB binary `cat` throughput | **20.0 MB/s** (`rc=0`) | **76.2 MB/s** (`rc=0`) | 100% bit-exact |
+| 16 MB binary `cat` throughput | **102–193 MB/s** (`rc=0`) | **193–365.9 MB/s** (`rc=0`) | Verified `sha256` match across 3 consecutive runs |
 
 ---
 
 ## System-Wide Installation & Deployment
 
-### 1. Debian WSL1 Prerequisites
+### 1. WSL Prerequisites (WSL1 or WSL2)
 
-Inside Debian WSL1 (configured as default user `amamiya`, UID `1000`):
+No Python or Perl is required inside WSL for `wsl-bridge` itself. Recommended optional setup:
 
-```bash
+```ini
 # /etc/wsl.conf
-cat <<'EOF' | sudo tee /etc/wsl.conf
-[user]
-default=amamiya
-
 [automount]
-enabled=true
-options="metadata"
+enabled = true
+root = /mnt/
+options = "metadata"
 
 [interop]
-enabled=true
-appendWindowsPath=true
-EOF
-
-# Passwordless sudo for default user
-echo "amamiya ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/amamiya
-sudo chmod 0440 /etc/sudoers.d/amamiya
-
-# /c symlink & cygpath compatibility shim
-sudo ln -sfn /mnt/c /c
-
-# Recommended CLI & cross-compile tools
-sudo apt-get update && sudo apt-get install -y \
-  sudo git ripgrep fd-find jq python3 ca-certificates procps psmisc \
-  mingw-w64 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 binutils-mingw-w64-x86-64 rustup
-rustup toolchain install stable && rustup target add x86_64-pc-windows-gnu
+enabled = true
+appendWindowsPath = true
 ```
-
-### 2. Cross-Compile in Debian WSL1 & Deploy
-
-Build directly inside Debian WSL1 (runs PE import check automatically):
 
 ```bash
-bash scripts/build-cross.sh
+# Optional: passwordless sudo for a non-root default user
+echo "$USER ALL=(ALL) NOPASSWD:ALL" | sudo tee "/etc/sudoers.d/$USER-nopasswd"
+sudo chmod 440 "/etc/sudoers.d/$USER-nopasswd"
+
+# Optional: /c symlink & cygpath compatibility shim
+sudo ln -sfn /mnt/c /c
 ```
 
-Or build, stop `WslBridgeDaemon`, deploy `wsl-bridge.exe` / `bash.exe` / `sh.exe` to `C:\Program Files\wsl-bridge\`, and restart the daemon from elevated Windows PowerShell:
+### 2. Cross-Compile & Deploy
 
-```powershell
-.\scripts\build-via-wsl.ps1 -Deploy
+Requires Rust (`x86_64-unknown-linux-musl` + `x86_64-pc-windows-gnu`) and `mingw-w64`:
+
+```bash
+rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
+cd /mnt/c/Users/Amamiya/Dev-ws/repos/wsl-bridge
+./scripts/build-cross.sh --deploy --deploy-dir "/mnt/c/Program Files/wsl-bridge"
 ```
 
-### 3. Install High-Priority Boot Auto-Start (No User Logon Required)
+### 3. Boot Auto-Start (Standalone Mode)
 
-Run elevated as the target Windows user (`Amamiya`):
+If you use `DropbearWin` (`x64`), `DropbearWin` automatically embeds, extracts, and supervises `wsl-bridge` — no standalone task is needed. For standalone usage:
 
 ```powershell
 # Creates C:\ProgramData\wsl-bridge with strict ACL, sets LxssManager=auto,
 # registers and starts WslBridgeDaemon (BootTrigger + S4U + Priority=1 + HIGH_PRIORITY_CLASS)
-.\scripts\install-autostart.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1
 
 # Uninstall
-.\scripts\uninstall-autostart.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
 ```
 
 ### 4. Machine-Wide (`HKLM`) Environment Variables
 
-To expose `wsl-bridge` across **both `NT AUTHORITY\SYSTEM` services and all user sessions**:
-
 ```powershell
 # Run in an elevated PowerShell session
-$sysDir = "C:\Program Files\wsl-bridge"
-$regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+$wb = 'C:\Program Files\wsl-bridge'
+$cur = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+$parts = ($cur -split ';') | Where-Object { $_ -and ($_ -ne $wb) }
+[Environment]::SetEnvironmentVariable('Path', (($wb + ';' + ($parts -join ';')).TrimEnd(';')), 'Machine')
 
-# 1. Prepend C:\Program Files\wsl-bridge ahead of C:\Windows\System32 in System PATH
-$cur = (Get-ItemProperty -Path $regPath -Name Path).Path
-$parts = $cur.Split(';') | Where-Object { $_ -and ($_.TrimEnd('\') -ine $sysDir) }
-$newPath = (@($sysDir) + $parts) -join ';'
-Set-ItemProperty -Path $regPath -Name Path -Value $newPath
-
-# 2. Set machine-wide CLAUDE_CODE_GIT_BASH_PATH
-Set-ItemProperty -Path $regPath -Name CLAUDE_CODE_GIT_BASH_PATH -Value "$sysDir\bash.exe"
+# Point Claude Code to wsl-bridge bash.exe
+[Environment]::SetEnvironmentVariable('CLAUDE_CODE_GIT_BASH_PATH', 'C:\Program Files\wsl-bridge\bash.exe', 'Machine')
 ```
-
-> **Note on Win32 `CreateProcessW` search order**: When a Windows program calls `CreateProcessW` with a bare `"bash"` string **without** consulting `PATH` (for example Python `subprocess.run(["bash", ...])` without `shell=True` or `shutil.which("bash")`), Windows searches `C:\Windows\System32\bash.exe` before `PATH`. Tools that resolve via `PATH` (`cmd.exe`, PowerShell, `where bash`, `shutil.which`, Node/Agent CLIs, `CLAUDE_CODE_GIT_BASH_PATH`, and DropbearWin `toolsinfo`) all resolve `C:\Program Files\wsl-bridge\bash.exe` first.
 
 ---
 
 ## CLI Reference
 
-```text
-bash.exe [bash-args...]                          Drop-in POSIX bash pass-through
-sh.exe [sh-args...]                              Drop-in POSIX sh pass-through
-wsl-bridge bash|sh [args...]                     Explicit shell pass-through
-wsl-bridge exec [options] -- <cmd> [args...]     Direct binary pass-through
-wsl-bridge path --to-linux|--to-win|--mixed <p>  Convert Windows <-> WSL path
-wsl-bridge status [--distro D] [--user U]        UTF-8 JSON health status
-wsl-bridge daemon [--distro D] [--user U]        High-priority boot-time WSL1 supervisor
-wsl-bridge keepalive [start|stop|status]         Manage lightweight WSL1 keepalive
-wsl-bridge mcp [--distro D] [--user U]           Run built-in stdio MCP server
-wsl-bridge mcp-proxy [options] -- <cmd> [args]   Proxy a Linux MCP server over stdio
-```
+| Command | Description |
+| --- | --- |
+| `bash.exe [args...]` / `wsl-bridge bash [args...]` | Drop-in POSIX `bash` pass-through (auto-converts Windows script paths and CWD) |
+| `sh.exe [args...]` / `wsl-bridge sh [args...]` | Drop-in POSIX `sh` pass-through |
+| `wsl-bridge exec [options] -- <cmd> [args...]` | Direct binary execution inside WSL (no shell quoting) |
+| `wsl-bridge path --to-linux\|--to-win\|--mixed <p>` | Bidirectional Windows ↔ WSL path conversion |
+| `wsl-bridge status [--distro D] [--user U]` | UTF-8 JSON health probe (user, UID, sudo, OS, kernel, mounts, tools, broker status) |
+| `wsl-bridge daemon [--distro D] [--user U]` | High-priority `rust-mux` broker daemon |
+| `wsl-bridge keepalive [start\|stop\|status]` | Lightweight pure-shell WSL keepalive manager |
+| `wsl-bridge mcp [--distro D] [--user U]` | Built-in stdio MCP server |
+| `wsl-bridge mcp-proxy [options] -- <cmd> [args]` | Raw stdio proxy for any Linux MCP server |
 
 ### Common Options (`exec` / `mcp-proxy`)
 
 - `--distro <name>`: WSL distro name (default: `Debian` or `$WSL_BRIDGE_DISTRO`)
-- `--user <name>`: Linux user (default: `amamiya` or `$WSL_BRIDGE_USER`)
-- `--cwd <path>`: Working directory (Windows `C:\...` or Linux `/mnt/c/...` or `/home/...`)
+- `--user <name>`: Linux user (default: `auto` or `$WSL_BRIDGE_USER`; `auto` uses the distro's `DefaultUid`)
+- `--cwd <path>`: Working directory (Windows or Linux path, UTF-8 safe)
 - `--env <K=V>`: Extra environment variable (repeatable)
-- `--sudo`: Execute via passwordless `sudo` (`exec` mode only)
+- `--sudo`: Execute via passwordless `sudo -n` (`exec` mode only)
 
 ### Environment Variables
 
-| Variable | Purpose |
+| Variable | Effect |
 | --- | --- |
-| `WSL_BRIDGE_DISTRO` | Override default WSL distribution (`Debian`) |
-| `WSL_BRIDGE_USER` | Override default Linux user (`amamiya`) |
-| `WSL_BRIDGE_NO_BROKER` | Set to `1` to bypass the loopback broker and force direct `wsl.exe` execution |
-| `WSL_BRIDGE_ENV_PASSTHROUGH` | Colon/semicolon-separated extra Windows env vars to forward into WSL1 |
-| `WSL_BRIDGE_BROKER_TOKEN` | Internal token passed by `daemon` to `broker.py` |
+| `WSL_BRIDGE_DISTRO` | Override default WSL distro (`Debian`) |
+| `WSL_BRIDGE_USER` | Override default Linux user (`auto`) |
+| `WSL_BRIDGE_NO_BROKER=1` | Bypass broker and force direct `wsl.exe --exec` |
+| `CLAUDE_CODE_GIT_BASH_PATH` | Points Claude Code to `C:\Program Files\wsl-bridge\bash.exe` |
 
 ---
 
 ## Built-in MCP Server (`wsl-bridge mcp`)
 
-| Tool | Required Args | Optional Args | Description |
-| --- | --- | --- | --- |
-| `wsl_exec` | `program` | `args`, `cwd`, `env`, `stdin`, `stdin_base64`, `sudo`, `timeout_sec`, `include_base64` | Execute a Linux binary directly with exact `argv` (no shell quoting) |
-| `wsl_bash` | `script` | `args`, `cwd`, `env`, `stdin`, `stdin_base64`, `login`, `sudo`, `timeout_sec`, `include_base64` | Run a bash command or multi-line script with PGID timeout cleanup |
-| `wsl_path` | `path` | `direction` (`to_linux` \| `to_win` \| `mixed`) | Convert paths between Windows and Debian WSL1 |
-| `wsl_status` | *(none)* | *(none)* | Return live Debian WSL1 health, broker status, user, sudo, mounts, and tools |
-| `wsl_bg_start` | `program` | `args`, `cwd`, `env`, `log_path`, `sudo` | Start a detached background process in its own Linux PGID |
-| `wsl_bg_stop` | `pgid` | *(none)* | Stop a Linux background process group (`SIGTERM` → `SIGKILL`) |
+Exposes 6 tools over JSON-RPC 2.0 (newline-delimited or `Content-Length` framed):
+
+| Tool | Purpose |
+| --- | --- |
+| `wsl_status` | Cached WSL & broker health (`~1 ms`), user, UID, sudo, tools, mounts |
+| `wsl_exec` | Direct `execvp` inside WSL with `cwd`, `env`, `stdin`, `sudo`, `timeout_sec`, optional base64 binary I/O |
+| `wsl_bash` | Multi-line `bash` script execution (auto-stages large scripts, PGID-isolated timeout cleanup) |
+| `wsl_path` | Convert Windows ↔ WSL paths (`to_linux`, `to_win`, `mixed`) |
+| `wsl_bg_start` | Launch detached Linux background process (`setsid`, returns `detached: true`, `pid`, `pgid`, `log_path`) |
+| `wsl_bg_stop` | Terminate a detached Linux process group (`SIGTERM` → `SIGKILL` by `pgid`) |
 
 ---
 
-## Agent CLI Integration Examples
+## Agent CLI Integration (Codex CLI & Claude Code)
+
+This repository includes ready-to-use agent guidance and skills:
+- **`AGENTS.md`** — Repository & usage instructions for **OpenAI Codex CLI**.
+- **`CLAUDE.md`** — Repository & usage instructions for **Claude Code CLI**.
+- **`skills/wsl-bridge/SKILL.md`** (with `agents/openai.yaml`) — Reusable skill installable into `~/.codex/skills/wsl-bridge` and `~/.claude/skills/wsl-bridge`.
 
 ### Claude Code
 
@@ -233,21 +223,7 @@ command = "C:\\Program Files\\wsl-bridge\\wsl-bridge.exe"
 args = ["mcp"]
 ```
 
-### OpenCode (`~/.config/opencode/opencode.jsonc`)
-
-```jsonc
-{
-  "mcp": {
-    "wsl-bridge": {
-      "type": "local",
-      "command": ["C:\\Program Files\\wsl-bridge\\wsl-bridge.exe", "mcp"],
-      "enabled": true
-    }
-  }
-}
-```
-
-### Gemini CLI / Antigravity (`~/.gemini/config/mcp_config.json` & `~/.gemini/settings.json`) and Cursor (`~/.cursor/mcp.json`)
+### OpenCode / Gemini CLI / Cursor
 
 ```json
 {
@@ -260,7 +236,7 @@ args = ["mcp"]
 }
 ```
 
-### Proxy an MCP Server Running Inside Debian WSL1
+### Proxy an MCP Server Running Inside WSL
 
 ```json
 {
@@ -296,5 +272,5 @@ wsl-bridge status
 ```
 
 Expected results:
-- Interactive user session (`Amamiya`): **40/40 PASS** (`14/14` + `26/26`).
-- `NT AUTHORITY\SYSTEM` direct session (via `C:\ProgramData\wsl-bridge\broker.json`): `test_encoding.py` **14/14 PASS**, `verify_wsl_bridge.py` **25/26 PASS** (only `keepalive` is user-session-specific because `SYSTEM` has no `HKCU\Lxss` registry hive; WSL1 lifetime is already maintained by `WslBridgeDaemon`).
+- Interactive user session: **40/40 PASS** (`14/14` + `26/26`).
+- `NT AUTHORITY\SYSTEM` direct session (via `C:\ProgramData\wsl-bridge\broker.json`): `test_encoding.py` **14/14 PASS**, `verify_wsl_bridge.py` **25/26 PASS** (only `keepalive` requires an interactive user hive; WSL lifetime is already maintained by `DropbearWin` / `WslBridgeDaemon`).

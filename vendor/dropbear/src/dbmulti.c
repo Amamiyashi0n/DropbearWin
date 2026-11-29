@@ -111,7 +111,7 @@ void dropbear_win_agent_banner(char *output, size_t size) {
 	if (dropbear_win_wsl_is_available()) {
 		dropbear_win_wsl_distro_utf8(wsl_distro, sizeof(wsl_distro));
 		snprintf(wsl_line, sizeof(wsl_line),
-			"  - Built-in WSL bridge (%s): `wsl-bridge <status|exec|bash|path|mcp>` or `wsl-bash -c \"<cmd>\"` (auto-loaded, ~1-22ms broker)\r\n",
+			"  - Built-in WSL bridge (%s): `wsl-bridge <status|exec|bash|path|mcp>` or `wsl-bash -c \"<cmd>\"` (auto-loaded rust-mux WSL1/WSL2, zero Python/Perl, ~1-27ms)\r\n",
 			wsl_distro[0] ? wsl_distro : "WSL");
 	}
 	snprintf(output, size,

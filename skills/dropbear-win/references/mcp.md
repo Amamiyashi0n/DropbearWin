@@ -168,7 +168,7 @@ nonempty directory.
 
 - **Automatic WSL Detection & Built-in Bridge Supervisor (Single-Service)**: On startup, `DropbearWin` automatically probes the host for WSL (`C:\Windows\System32\wsl.exe` + `Lxss` registry across logged-in and unloaded profiles). When WSL exists, `DropbearWin` itself automatically ensures `LxssManager` is running, secures `C:\ProgramData\wsl-bridge`, launches and supervises the `HIGH_PRIORITY_CLASS` resident Rust-mux broker (zero Python/Perl dependency in WSL, compatible with WSL1 & WSL2; via WTS Session 0 or passwordless `MSV1_0` S4U logon even with no user logged on), and advertises `wsl-bridge` to agents — **no separate `wsl-bridge` daemon or Scheduled Task is needed**. On Windows hosts without WSL, the bridge stays completely dormant.
 
-- **Direct SSH built-ins** (bypass `cmd.exe`, lossless UTF-8 & binary stdio, ~1–22 ms via shared `C:\ProgramData\wsl-bridge\broker.json`):
+- **Direct SSH built-ins** (bypass `cmd.exe`, lossless UTF-8 & binary stdio, ~1–27 ms (`backend: "rust-mux"`, zero Python/Perl in WSL, `--user auto`, 100–365 MB/s binary stdio) via shared `C:\ProgramData\wsl-bridge\broker.json`):
   - `ssh HOST wsl-bridge status`
   - `ssh HOST wsl-bridge exec [--cwd <dir>] [--env K=V] [--sudo] -- <cmd> [args...]`
   - `ssh HOST wsl-bash -c "whoami && sudo -n id -u"`
@@ -178,3 +178,4 @@ nonempty directory.
   - `dropbear-win-x64.exe --wsl-bridge --extract [dir]`
   - `dropbear-win-x64.exe --wsl-bridge --install-shims [dir]` (extracts `wsl-bridge.exe`, `bash.exe`, `sh.exe`)
 - **MCP tools** (in `tools/dropbear_mcp.py`): `dropbear_wsl_status`, `dropbear_wsl_exec`, `dropbear_wsl_bash`.
+- **Codex / Claude CLI tip**: When `wsl-bridge` is advertised in `[DropbearWin Agent discovery]` or `probe.tools`, prefer `wsl-bash -c "..."` / `wsl-bridge exec -- ...` (or `dropbear_wsl_bash` / `dropbear_wsl_exec`) for Linux/POSIX tooling, UTF-8 text processing, and binary pipelines instead of fighting `cmd.exe` escaping.
