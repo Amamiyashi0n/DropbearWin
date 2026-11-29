@@ -650,21 +650,21 @@ def create_server(remote: Remote) -> FastMCP:
 
     @server.tool(annotations={"readOnlyHint": True})
     def dropbear_wsl_status(timeout: float = 15) -> dict:
-        """Inspect live Debian WSL1 & embedded wsl-bridge loopback broker health."""
+        """Inspect live WSL1/WSL2 & embedded resident Rust-mux wsl-bridge broker health."""
         return remote.wsl_status(timeout=timeout)
 
     @server.tool(annotations={"readOnlyHint": False, "destructiveHint": True})
     def dropbear_wsl_exec(program: str, args: list[str] | None = None,
                           cwd: str | None = None, env: dict[str, str] | None = None,
                           sudo: bool = False, timeout: float = 60) -> dict:
-        """Execute a Linux binary directly inside Debian WSL1 via embedded wsl-bridge (no cmd.exe quoting)."""
+        """Execute a Linux binary directly inside WSL1/WSL2 via embedded Rust-mux wsl-bridge (no cmd.exe quoting)."""
         return remote.wsl_exec(program, args=args, cwd=cwd, env=env, sudo=sudo, timeout=timeout)
 
     @server.tool(annotations={"readOnlyHint": False, "destructiveHint": True})
     def dropbear_wsl_bash(script: str, cwd: str | None = None,
                           env: dict[str, str] | None = None, sudo: bool = False,
                           timeout: float = 60) -> dict:
-        """Run a multi-line bash script inside Debian WSL1 via embedded wsl-bridge (streamed over stdin)."""
+        """Run a multi-line bash script inside WSL1/WSL2 via embedded Rust-mux wsl-bridge (streamed over stdin)."""
         return remote.wsl_bash(script, cwd=cwd, env=env, sudo=sudo, timeout=timeout)
 
     @server.tool(annotations={"readOnlyHint": False, "destructiveHint": True})

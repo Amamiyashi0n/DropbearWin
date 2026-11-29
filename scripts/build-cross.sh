@@ -163,6 +163,17 @@ build_target() {
             printf 'Missing cargo for default embedded wsl-bridge (install rustup + x86_64-pc-windows-gnu)\n' >&2
             return 1
         fi
+        if [[ -f "$project_root/vendor/wsl-bridge/src/broker_linux.rs" ]] && rustc --print target-list >/dev/null 2>&1; then
+            if rustup target list --installed 2>/dev/null | grep -qx 'x86_64-unknown-linux-musl'; then
+                printf 'Compiling embedded Rust Linux broker (x86_64-unknown-linux-musl)...\n'
+                rustc --edition 2021 --target x86_64-unknown-linux-musl \
+                    -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort \
+                    -C strip=symbols -C target-feature=+crt-static \
+                    "$project_root/vendor/wsl-bridge/src/broker_linux.rs" \
+                    -o "$project_root/vendor/wsl-bridge/src/broker-linux.bin" > "$build_dir/wsl-bridge-linux-build.log" 2>&1 || {
+                    show_failure "$build_dir/wsl-bridge-linux-build.log"; return 1; }
+            fi
+        fi
         printf 'Cross-compiling embedded wsl-bridge (x86_64-pc-windows-gnu)...\n'
         local wb_target="${WSL_BRIDGE_TARGET_DIR:-$HOME/.cache/wsl-bridge-target}"
         CARGO_TARGET_DIR="$wb_target" cargo build --manifest-path "$project_root/vendor/wsl-bridge/Cargo.toml" \

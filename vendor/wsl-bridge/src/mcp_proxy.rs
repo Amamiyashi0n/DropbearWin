@@ -28,7 +28,7 @@ pub fn run_mcp_proxy(
     let pgid_file = format!("/tmp/wslb-mcp-proxy-{}-{}", std::process::id(), ts);
 
     let mut cmd = Command::new(WSL_EXE);
-    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    cfg.push_wsl_base_args(&mut cmd);
     if let Some(c) = resolve_cwd_for_wsl(cwd) {
         cmd.args(["--cd", &c]);
     }

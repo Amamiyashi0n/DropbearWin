@@ -2,10 +2,9 @@ use crate::broker_client;
 use crate::json::{base64_encode, Value};
 use crate::pathconv::{is_windows_drive_path, resolve_cwd_for_wsl, win_to_linux};
 use crate::win::{
-    is_console_tty, random_token_hex,
-    ctrl_triggered, install_ctrl_handler, kill_pid, local_data_dir, process_alive,
-    process_priority_name, set_current_high_priority, spawn_detached_no_inherit, wait_child_ms,
-    NamedMutex, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, HIGH_PRIORITY_CLASS,
+    ctrl_triggered, install_ctrl_handler, is_console_tty, kill_pid, local_data_dir,
+    process_alive, process_priority_name, spawn_detached_no_inherit, wait_child_ms,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
 };
 use std::collections::BTreeSet;
 use std::env;
@@ -22,8 +21,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
 const LARGE_SCRIPT_THRESHOLD: usize = 20 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
-const PERL_B64_EXEC: &str = "use MIME::Base64; exec map { decode_base64($_) } @ARGV";
-const EMBEDDED_BROKER_PY: &str = include_str!("broker.py");
 
 static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 static BASE_WSLENV_CACHE: OnceLock<Vec<String>> = OnceLock::new();
@@ -43,12 +40,23 @@ impl Config {
         let user = env::var("WSL_BRIDGE_USER")
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "amamiya".to_string());
+            .unwrap_or_else(|| "auto".to_string());
         Self { distro, user }
+    }
+
+    pub fn is_auto_user(&self) -> bool {
+        self.user.is_empty() || self.user.eq_ignore_ascii_case("auto")
+    }
+
+    pub fn push_wsl_base_args(&self, cmd: &mut Command) {
+        cmd.args(["-d", &self.distro]);
+        if !self.is_auto_user() {
+            cmd.args(["-u", &self.user]);
+        }
     }
 }
 
-fn next_unique_tag() -> String {
+pub fn next_unique_tag() -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -61,13 +69,45 @@ fn has_non_ascii(program: &str, args: &[String]) -> bool {
     !program.is_ascii() || args.iter().any(|a| !a.is_ascii())
 }
 
+pub fn sh_assign_exact(var: &str, val: &str) -> String {
+    let simple = !val.is_empty()
+        && val
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'\'' && b != b'\\');
+    if simple {
+        return format!("{}='{}'", var, val);
+    }
+    let mut fmt = String::with_capacity(val.len() * 2 + 8);
+    for &b in val.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'.' | b'-' | b'_' | b':' | b'=' | b',' | b'+' | b'@' | b' '
+            )
+        {
+            fmt.push(b as char);
+        } else {
+            fmt.push_str(&format!("\\{:03o}", b));
+        }
+    }
+    format!("{}=$(printf -- '{}x'); {}=${{{}%x}}", var, fmt, var, var)
+}
+
 pub fn push_utf8_safe_exec(cmd: &mut Command, program: &str, args: &[String]) {
     if has_non_ascii(program, args) {
-        cmd.args(["/usr/bin/perl", "-e", PERL_B64_EXEC, "--"]);
-        cmd.arg(base64_encode(program.as_bytes()));
-        for a in args {
-            cmd.arg(base64_encode(a.as_bytes()));
+        let mut script = String::with_capacity(256);
+        script.push_str(&sh_assign_exact("_wb_p", program));
+        script.push('\n');
+        let mut refs = Vec::with_capacity(args.len() + 1);
+        refs.push("\"$_wb_p\"".to_string());
+        for (idx, a) in args.iter().enumerate() {
+            let var = format!("_wb_a{}", idx);
+            script.push_str(&sh_assign_exact(&var, a));
+            script.push('\n');
+            refs.push(format!("\"${}\"", var));
         }
+        script.push_str(&format!("exec {}", refs.join(" ")));
+        cmd.args(["/bin/sh", "-c", &script]);
     } else {
         cmd.arg(program);
         cmd.args(args);
@@ -255,19 +295,10 @@ impl Drop for TempScriptGuard {
 
 pub fn kill_linux_pgid(cfg: &Config, pgid_file: &str) {
     let kill_script = r#"p=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$p" ]; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.2; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; fi"#;
-    let _ = Command::new(WSL_EXE)
-        .args([
-            "-d",
-            &cfg.distro,
-            "-u",
-            &cfg.user,
-            "--exec",
-            "/bin/sh",
-            "-c",
-            kill_script,
-            "_",
-            pgid_file,
-        ])
+    let mut cmd = Command::new(WSL_EXE);
+    cfg.push_wsl_base_args(&mut cmd);
+    let _ = cmd
+        .args(["--exec", "/bin/sh", "-c", kill_script, "_", pgid_file])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -283,19 +314,10 @@ pub fn kill_linux_pgid_direct(cfg: &Config, pgid: i64) -> Result<bool, String> {
         return res;
     }
     let script = r#"p="$1"; if /bin/kill -0 -"$p" 2>/dev/null || /bin/kill -0 "$p" 2>/dev/null; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.25; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; echo KILLED; else echo NOT_FOUND; fi"#;
-    let out = Command::new(WSL_EXE)
-        .args([
-            "-d",
-            &cfg.distro,
-            "-u",
-            &cfg.user,
-            "--exec",
-            "/bin/sh",
-            "-c",
-            script,
-            "_",
-            &pgid.to_string(),
-        ])
+    let mut cmd = Command::new(WSL_EXE);
+    cfg.push_wsl_base_args(&mut cmd);
+    let out = cmd
+        .args(["--exec", "/bin/sh", "-c", script, "_", &pgid.to_string()])
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -405,7 +427,7 @@ pub fn run_shell_passthrough(cfg: &Config, shell_path: &str, args: &[String]) ->
     }
 
     let mut cmd = Command::new(WSL_EXE);
-    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    cfg.push_wsl_base_args(&mut cmd);
     if let Some(cwd) = resolve_cwd_for_wsl(None) {
         cmd.args(["--cd", &cwd]);
     }
@@ -458,7 +480,7 @@ pub fn run_exec_passthrough(
     }
     install_ctrl_handler();
     let mut cmd = Command::new(WSL_EXE);
-    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    cfg.push_wsl_base_args(&mut cmd);
     if let Some(c) = resolve_cwd_for_wsl(cwd) {
         cmd.args(["--cd", &c]);
     }
@@ -572,7 +594,7 @@ fn run_captured_once(cfg: &Config, req: &CaptureRequest) -> Result<CaptureResult
     };
 
     let mut cmd = Command::new(WSL_EXE);
-    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    cfg.push_wsl_base_args(&mut cmd);
     if let Some(c) = resolve_cwd_for_wsl(req.cwd.as_deref()) {
         cmd.args(["--cd", &c]);
     }
@@ -772,7 +794,7 @@ fn keepalive_pid_path() -> PathBuf {
     local_data_dir().join("keepalive.pid")
 }
 
-fn daemon_pid_path() -> PathBuf {
+pub fn daemon_pid_path() -> PathBuf {
     local_data_dir().join("daemon.pid")
 }
 
@@ -780,7 +802,7 @@ fn daemon_log_path() -> PathBuf {
     local_data_dir().join("daemon.log")
 }
 
-fn append_daemon_log(msg: &str) {
+pub fn append_daemon_log(msg: &str) {
     let dir = local_data_dir();
     let _ = fs::create_dir_all(&dir);
     let path = daemon_log_path();
@@ -815,133 +837,7 @@ pub fn daemon_status() -> (bool, Option<u32>, Option<&'static str>) {
 /// Runs with HIGH_PRIORITY_CLASS, holds single-instance mutex, and supervises
 /// a warm WSL1 sleep process with 0% idle CPU via WaitForSingleObject.
 pub fn run_daemon(cfg: &Config) -> i32 {
-    install_ctrl_handler();
-    let high_ok = set_current_high_priority();
-
-    let mutex_name = format!("Global\\WslBridgeDaemon-{}", cfg.distro);
-    let _guard = match NamedMutex::try_acquire(&mutex_name) {
-        Ok(Some(g)) => g,
-        Ok(None) => {
-            append_daemon_log("daemon already running; exiting duplicate instance");
-            return 0;
-        }
-        Err(_) => {
-            // Fallback to Local namespace if Global creation is denied
-            let local_name = format!("Local\\WslBridgeDaemon-{}", cfg.distro);
-            match NamedMutex::try_acquire(&local_name) {
-                Ok(Some(g)) => g,
-                Ok(None) => return 0,
-                Err(e) => {
-                    append_daemon_log(&format!("mutex error: {}", e));
-                    return 1;
-                }
-            }
-        }
-    };
-
-    let dir = local_data_dir();
-    let _ = fs::create_dir_all(&dir);
-    let my_pid = std::process::id();
-    let _ = fs::write(daemon_pid_path(), my_pid.to_string());
-    append_daemon_log(&format!(
-        "daemon started pid={} high_priority={} distro={} user={}",
-        my_pid, high_ok, cfg.distro, cfg.user
-    ));
-
-    let broker_py_win = dir.join("broker.py");
-    let _ = fs::write(&broker_py_win, EMBEDDED_BROKER_PY.as_bytes());
-    let broker_py_linux = win_to_linux(&broker_py_win.to_string_lossy());
-    let broker_info_win = broker_client::broker_info_path();
-    let broker_info_linux = win_to_linux(&broker_info_win.to_string_lossy());
-
-    let mut backoff_sec: u64 = 2;
-    while !ctrl_triggered() {
-        let token = random_token_hex();
-        let _ = fs::remove_file(&broker_info_win);
-        let mut wsl_cmd = Command::new(WSL_EXE);
-        wsl_cmd.args(["-d", &cfg.distro]);
-        if !cfg.user.is_empty() && cfg.user != "auto" {
-            wsl_cmd.args(["-u", &cfg.user]);
-        }
-        let mut child = match wsl_cmd
-            .args([
-                "--exec",
-                "/usr/bin/python3",
-                "-u",
-                &broker_py_linux,
-                "--info-file",
-                &broker_info_linux,
-                "--distro",
-                &cfg.distro,
-            ])
-            .env("WSL_BRIDGE_BROKER_TOKEN", &token)
-            .env("WSLENV", "WSL_BRIDGE_BROKER_TOKEN/u")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | HIGH_PRIORITY_CLASS)
-            .spawn()
-        {
-            Ok(c) => {
-                append_daemon_log(&format!(
-                    "supervised wsl keepalive started child_pid={}",
-                    c.id()
-                ));
-                c
-            }
-            Err(e) => {
-                append_daemon_log(&format!(
-                    "failed to spawn wsl keepalive: {} (retry in {}s)",
-                    e, backoff_sec
-                ));
-                for _ in 0..(backoff_sec * 10) {
-                    if ctrl_triggered() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-                backoff_sec = (backoff_sec * 2).min(15);
-                continue;
-            }
-        };
-
-        let started_at = Instant::now();
-        loop {
-            if wait_child_ms(&child, 500) {
-                let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
-                append_daemon_log(&format!(
-                    "wsl keepalive exited rc={} after {}s",
-                    code,
-                    started_at.elapsed().as_secs()
-                ));
-                break;
-            }
-            if ctrl_triggered() {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-
-        if ctrl_triggered() {
-            break;
-        }
-        if started_at.elapsed() >= Duration::from_secs(30) {
-            backoff_sec = 2;
-        }
-        for _ in 0..(backoff_sec * 10) {
-            if ctrl_triggered() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        backoff_sec = (backoff_sec * 2).min(15);
-    }
-
-    let _ = fs::remove_file(daemon_pid_path());
-    let _ = fs::remove_file(&broker_info_win);
-    append_daemon_log("daemon stopped cleanly");
-    0
+    crate::broker_server::run_broker_daemon(cfg)
 }
 
 pub fn keepalive_status() -> (bool, Option<u32>) {
@@ -962,11 +858,13 @@ pub fn keepalive_start(cfg: &Config) -> Result<u32, String> {
     }
     let dir = local_data_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("create data dir failed: {}", e))?;
-    let pid = spawn_detached_no_inherit(
-        WSL_EXE,
-        &["-d", &cfg.distro, "-u", &cfg.user, "--exec", "/bin/sleep", "infinity"],
-        true,
-    )?;
+    let mut ka_args: Vec<&str> = vec!["-d", &cfg.distro];
+    if !cfg.is_auto_user() {
+        ka_args.push("-u");
+        ka_args.push(&cfg.user);
+    }
+    ka_args.extend(["--exec", "/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"]);
+    let pid = spawn_detached_no_inherit(WSL_EXE, &ka_args, true)?;
     fs::write(keepalive_pid_path(), pid.to_string())
         .map_err(|e| format!("write keepalive pid failed: {}", e))?;
     Ok(pid)
@@ -983,8 +881,7 @@ pub fn keepalive_stop() -> bool {
     false
 }
 
-pub fn query_status(cfg: &Config) -> Value {
-    let probe_script = r#"
+pub const STATUS_PROBE_SCRIPT: &str = r#"
 printf 'USER=%s\n' "$(whoami 2>/dev/null || true)"
 printf 'UID=%s\n' "$(id -u 2>/dev/null || true)"
 printf 'HOME=%s\n' "$HOME"
@@ -999,6 +896,54 @@ for d in /mnt/[a-z]; do
   [ -d "$d" ] && printf 'MOUNT=%s\n' "$d"
 done
 "#;
+
+pub fn parse_status_probe_output(text: &str) -> Value {
+    let mut user = String::new();
+    let mut uid = String::new();
+    let mut home = String::new();
+    let mut kernel = String::new();
+    let mut os_name = String::new();
+    let mut sudo_ok = false;
+    let mut tools: Vec<(String, Value)> = Vec::new();
+    let mut mounts: Vec<Value> = Vec::new();
+
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("USER=") {
+            user = v.to_string();
+        } else if let Some(v) = line.strip_prefix("UID=") {
+            uid = v.to_string();
+        } else if let Some(v) = line.strip_prefix("HOME=") {
+            home = v.to_string();
+        } else if let Some(v) = line.strip_prefix("KERNEL=") {
+            kernel = v.to_string();
+        } else if let Some(v) = line.strip_prefix("OS=") {
+            os_name = v.to_string();
+        } else if let Some(v) = line.strip_prefix("SUDO_NOPASSWD=") {
+            sudo_ok = v == "true";
+        } else if let Some(rest) = line.strip_prefix("TOOL:") {
+            if let Some((k, v)) = rest.split_once('=') {
+                tools.push((k.to_string(), Value::Str(v.to_string())));
+            }
+        } else if let Some(v) = line.strip_prefix("MOUNT=") {
+            mounts.push(Value::Str(v.to_string()));
+        }
+    }
+
+    Value::obj(vec![
+        ("ok", Value::Bool(!user.is_empty())),
+        ("effective_user", Value::Str(user)),
+        ("uid", Value::Str(uid)),
+        ("home", Value::Str(home)),
+        ("sudo_nopasswd", Value::Bool(sudo_ok)),
+        ("os", Value::Str(os_name)),
+        ("kernel", Value::Str(kernel)),
+        ("mounts", Value::Array(mounts)),
+        ("tools", Value::Object(tools)),
+    ])
+}
+
+pub fn query_status(cfg: &Config) -> Value {
+    let probe_script = STATUS_PROBE_SCRIPT;
 
     let (ka_running, ka_pid) = keepalive_status();
     let (dm_running, dm_pid, dm_prio) = daemon_status();
@@ -1164,7 +1109,7 @@ pub fn bg_start(
     full_args.extend(args.iter().cloned());
 
     let mut cmd = Command::new(WSL_EXE);
-    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    cfg.push_wsl_base_args(&mut cmd);
     if let Some(c) = resolve_cwd_for_wsl(cwd) {
         cmd.args(["--cd", &c]);
     }

@@ -39,6 +39,14 @@ echo "  gcc  : $(x86_64-w64-mingw32-gcc --version | head -n 1)"
 echo "  target dir: $CARGO_TARGET_DIR"
 
 cd "$REPO_ROOT"
+if [ -f "src/broker_linux.rs" ]; then
+  echo "=== Compiling embedded Rust Linux broker (x86_64-unknown-linux-musl) ==="
+  rustc --edition 2021 --target x86_64-unknown-linux-musl \
+    -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort \
+    -C strip=symbols -C target-feature=+crt-static \
+    src/broker_linux.rs -o src/broker-linux.bin
+  echo "  broker-linux.bin: $(stat -c%s src/broker-linux.bin) bytes"
+fi
 cargo build --release --target "$TARGET"
 
 BIN="$CARGO_TARGET_DIR/$TARGET/release/wsl-bridge.exe"

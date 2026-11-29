@@ -1,4 +1,5 @@
 mod broker_client;
+mod broker_server;
 mod json;
 mod mcp;
 mod mcp_proxy;
@@ -20,7 +21,7 @@ use std::process;
 
 fn print_usage() {
     eprintln!(
-        "wsl-bridge {} - Direct pass-through bridge, boot daemon & MCP server for Debian WSL1\n\
+        "wsl-bridge {} - Direct pass-through bridge, boot daemon & MCP server for WSL1/WSL2 (pure-shell broker)\n\
 \n\
 Usage:\n\
   bash.exe [bash-args...]                          Drop-in POSIX bash pass-through\n\
@@ -29,14 +30,14 @@ Usage:\n\
   wsl-bridge exec [options] -- <cmd> [args...]     Direct binary pass-through\n\
   wsl-bridge path --to-linux|--to-win|--mixed <p>  Convert Windows <-> WSL path\n\
   wsl-bridge status [--distro D] [--user U]        UTF-8 JSON health status\n\
-  wsl-bridge daemon [--distro D] [--user U]        High-priority boot-time WSL1 supervisor\n\
-  wsl-bridge keepalive [start|stop|status]         Manage lightweight WSL1 keepalive\n\
+  wsl-bridge daemon [--distro D] [--user U]        High-priority pure-shell WSL1/WSL2 broker daemon\n\
+  wsl-bridge keepalive [start|stop|status]         Manage lightweight pure-shell WSL keepalive\n\
   wsl-bridge mcp [--distro D] [--user U]           Run built-in stdio MCP server\n\
   wsl-bridge mcp-proxy [options] -- <cmd> [args]   Proxy a Linux MCP server over stdio\n\
 \n\
 Options (exec / mcp-proxy):\n\
   --distro <name>   WSL distro name (default: Debian or $WSL_BRIDGE_DISTRO)\n\
-  --user <name>     Linux user (default: amamiya or $WSL_BRIDGE_USER)\n\
+  --user <name>     Linux user (default: auto or $WSL_BRIDGE_USER)\n\
   --cwd <path>      Working directory (Windows or Linux path)\n\
   --env <K=V>       Extra environment variable (repeatable)\n\
   --sudo            Run via passwordless sudo (exec mode only)",

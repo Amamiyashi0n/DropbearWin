@@ -78,13 +78,13 @@ fn connect_broker(cfg: &Config) -> Option<(TcpStream, BrokerInfo)> {
 
     for attempt in 0..2 {
         let info = match cached.take() {
-            Some(i) if i.distro == cfg.distro && i.user == cfg.user => i,
+            Some(i) if i.distro == cfg.distro && (cfg.is_auto_user() || i.user == cfg.user) => i,
             _ => {
                 if attempt == 1 {
                     return None;
                 }
                 let fresh = load_info_from_disk()?;
-                if fresh.distro != cfg.distro || fresh.user != cfg.user {
+                if fresh.distro != cfg.distro || (!cfg.is_auto_user() && fresh.user != cfg.user) {
                     return None;
                 }
                 fresh
