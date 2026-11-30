@@ -35,8 +35,25 @@ pub struct QjsParsedArgs {
     pub show_version: bool,
 }
 
+pub fn is_qjs_program(prog: &str) -> bool {
+    let trimmed = prog.trim().trim_matches('"').trim_matches('\'');
+    let base = trimmed
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(trimmed);
+    base.eq_ignore_ascii_case("qjs") || base.eq_ignore_ascii_case("qjs.exe")
+}
+
 pub fn is_qjs_command(trimmed: &str) -> bool {
-    trimmed == "qjs" || trimmed.starts_with("qjs ")
+    let s = trimmed.trim_start();
+    if s.is_empty() {
+        return false;
+    }
+    let first = s
+        .split(|c: char| c.is_ascii_whitespace())
+        .next()
+        .unwrap_or("");
+    is_qjs_program(first)
 }
 
 pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
@@ -65,7 +82,7 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
                     show_version: false,
                 });
             }
-            "-V" | "--version" => {
+            "-v" | "-V" | "--version" => {
                 return Ok(QjsParsedArgs {
                     source: QjsSource::Stdin,
                     script_args: Vec::new(),
@@ -161,14 +178,78 @@ Usage:\n\
   qjs [-C|--cwd <dir>] <file.js> [args...]    Execute JS file\n\
   qjs [-C|--cwd <dir>] - [args...]            Read JS script from stdin (up to 16MB, zero temp files)\n\
   qjs --stdin -e \"<js>\"                      Read stdin into global STDIN string\n\
+  qjs -v | -V | --version                     Print version\n\
 Host globals:\n\
-  print(...), console.log/error/warn, ARGS, STDIN\n\
-  fs:   read(p), write(p,s), append(p,s), exists(p), ls(p), stat(p), mkdir(p), rm(p)\n\
-  env:  get(k), all(), cwd(), temp()\n\
-  hash: sha256(s), sha256File(p)\n";
+  print(...), console.log/info/warn/error, exit(code), ARGS, STDIN\n\
+  fs:     read(p), write(p,s), append(p,s), readBytes(p), writeBytes(p,b), readJson(p), writeJson(p,v,indent), copy(s,d), rename(s,d), exists(p), ls(p), stat(p), mkdir(p), rm(p)\n\
+  base64: encode(s|bytes), decode(s)->Uint8Array, decodeText(s)->string (aliases: b64encode, b64decode)\n\
+  env:    get(k), all(), cwd(), temp()\n\
+  hash:   sha256(s), sha256File(p)\n";
 
 const BOOTSTRAP_JS: &str = r#"
 (function () {
+  const _B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const _B64_REV = new Uint8Array(128);
+  _B64_REV.fill(255);
+  for (let i = 0; i < 64; i++) _B64_REV[_B64.charCodeAt(i)] = i;
+
+  function _bytesToB64(input) {
+    let u;
+    if (input instanceof Uint8Array) {
+      u = input;
+    } else if (ArrayBuffer.isView(input)) {
+      u = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    } else if (input instanceof ArrayBuffer) {
+      u = new Uint8Array(input);
+    } else {
+      u = new Uint8Array(input);
+    }
+    const len = u.length;
+    const parts = [];
+    let chunk = '';
+    for (let i = 0; i < len; i += 3) {
+      const a = u[i];
+      const b = i + 1 < len ? u[i + 1] : 0;
+      const c = i + 2 < len ? u[i + 2] : 0;
+      chunk += _B64[a >> 2]
+        + _B64[((a & 3) << 4) | (b >> 4)]
+        + (i + 1 < len ? _B64[((b & 15) << 2) | (c >> 6)] : '=')
+        + (i + 2 < len ? _B64[c & 63] : '=');
+      if (chunk.length >= 16384) {
+        parts.push(chunk);
+        chunk = '';
+      }
+    }
+    if (chunk.length > 0) parts.push(chunk);
+    return parts.join('');
+  }
+
+  function _b64ToBytes(str) {
+    const clean = String(str).replace(/\s+/g, '');
+    if (clean.length === 0) return new Uint8Array(0);
+    if (clean.length % 4 !== 0) throw new Error('Invalid base64 length');
+    let outLen = (clean.length / 4) * 3;
+    if (clean.endsWith('==')) outLen -= 2;
+    else if (clean.endsWith('=')) outLen -= 1;
+    const out = new Uint8Array(outLen);
+    let o = 0;
+    for (let i = 0; i < clean.length; i += 4) {
+      const c0 = clean.charCodeAt(i);
+      const c1 = clean.charCodeAt(i + 1);
+      const c2 = clean.charCodeAt(i + 2);
+      const c3 = clean.charCodeAt(i + 3);
+      const a = c0 < 128 ? _B64_REV[c0] : 255;
+      const b = c1 < 128 ? _B64_REV[c1] : 255;
+      const c = c2 === 61 ? 64 : (c2 < 128 ? _B64_REV[c2] : 255);
+      const d = c3 === 61 ? 64 : (c3 < 128 ? _B64_REV[c3] : 255);
+      if (a > 63 || b > 63 || c > 64 || d > 64) throw new Error('Invalid base64 character');
+      out[o++] = (a << 2) | (b >> 4);
+      if (c < 64) out[o++] = ((b & 15) << 4) | (c >> 2);
+      if (d < 64) out[o++] = ((c & 3) << 6) | d;
+    }
+    return out;
+  }
+
   function fmt(v) {
     if (typeof v === 'string') return v;
     if (v === null) return 'null';
@@ -179,6 +260,14 @@ const BOOTSTRAP_JS: &str = r#"
     }
     return String(v);
   }
+
+  function __host_unwrap(res) {
+    if (typeof res === 'string' && res.startsWith('\0ERR:')) {
+      throw new Error(res.slice(5));
+    }
+    return res;
+  }
+
   globalThis.print = function () {
     let out = [];
     for (let i = 0; i < arguments.length; i++) out.push(fmt(arguments[i]));
@@ -198,10 +287,38 @@ const BOOTSTRAP_JS: &str = r#"
       __host_stderr(out.join(' ') + '\n');
     },
   };
+  globalThis.exit = function (code) {
+    const c = (code === undefined || code === null) ? 0 : (Number(code) | 0);
+    __host_exit(c < 0 ? 1 : c);
+    throw new Error('__QJS_EXIT__');
+  };
+  globalThis.base64 = {
+    encode: (input) => {
+      if (typeof input === 'string') return __host_b64_encode_str(input);
+      return _bytesToB64(input);
+    },
+    decode: (str) => _b64ToBytes(str),
+    decodeText: (str) => __host_unwrap(__host_b64_decode_text(String(str))),
+  };
+  globalThis.b64encode = globalThis.base64.encode;
+  globalThis.b64decode = globalThis.base64.decode;
+
   globalThis.fs = {
     read: (p) => __host_unwrap(__host_fs_read(String(p))),
     write: (p, s) => { __host_unwrap(__host_fs_write(String(p), String(s))); },
     append: (p, s) => { __host_unwrap(__host_fs_append(String(p), String(s))); },
+    readBytes: (p) => _b64ToBytes(__host_unwrap(__host_fs_read_bytes(String(p)))),
+    writeBytes: (p, data) => {
+      const b64 = (typeof data === 'string') ? __host_b64_encode_str(data) : _bytesToB64(data);
+      __host_unwrap(__host_fs_write_bytes(String(p), b64));
+    },
+    readJson: (p) => JSON.parse(__host_unwrap(__host_fs_read(String(p)))),
+    writeJson: (p, v, indent) => {
+      const ind = indent === undefined ? 2 : indent;
+      __host_unwrap(__host_fs_write(String(p), JSON.stringify(v, null, ind) + '\n'));
+    },
+    copy: (src, dst) => { __host_unwrap(__host_fs_copy(String(src), String(dst))); },
+    rename: (src, dst) => { __host_unwrap(__host_fs_rename(String(src), String(dst))); },
     exists: (p) => __host_fs_exists(String(p)),
     ls: (p) => JSON.parse(__host_unwrap(__host_fs_ls(p === undefined ? '.' : String(p)))),
     stat: (p) => JSON.parse(__host_unwrap(__host_fs_stat(String(p)))),
@@ -221,15 +338,107 @@ const BOOTSTRAP_JS: &str = r#"
     sha256: (s) => __host_hash_sha256(String(s)),
     sha256File: (p) => __host_unwrap(__host_hash_sha256_file(String(p))),
   };
-  function __host_unwrap(res) {
-    if (typeof res === 'string' && res.startsWith('\0ERR:')) {
-      throw new Error(res.slice(5));
-    }
-    return res;
-  }
   globalThis.__dropbear_fmt = fmt;
 })();
 "#;
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let a = chunk[0] as usize;
+        let b = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let c = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        out.push(B64_TABLE[a >> 2] as char);
+        out.push(B64_TABLE[((a & 3) << 4) | (b >> 4)] as char);
+        out.push(if chunk.len() > 1 {
+            B64_TABLE[((b & 15) << 2) | (c >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_TABLE[c & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".to_string());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let c = if chunk[2] == b'=' {
+            64
+        } else {
+            val(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())?
+        };
+        let d = if chunk[3] == b'=' {
+            64
+        } else {
+            val(chunk[3]).ok_or_else(|| "invalid base64 character".to_string())?
+        };
+        out.push((a << 2) | (b >> 4));
+        if c < 64 {
+            out.push(((b & 15) << 4) | (c >> 2));
+        }
+        if d < 64 {
+            out.push(((c & 3) << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn rename_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
+        };
+        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
 
 fn ok_str(s: String) -> String {
     s
@@ -239,7 +448,7 @@ fn err_str(e: impl std::fmt::Display) -> String {
     format!("\0ERR:{}", e)
 }
 
-fn resolve_path(base: &Path, raw: &str) -> PathBuf {
+pub fn resolve_path(base: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
         p.to_path_buf()
@@ -356,6 +565,7 @@ pub fn execute_qjs(
     } else {
         Arc::new(Mutex::new(Vec::new()))
     };
+    let exit_override: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
 
     let mut merged_env: HashMap<String, String> = env::vars().collect();
     for (k, v) in extra_env {
@@ -383,6 +593,28 @@ pub fn execute_qjs(
                 if let Ok(mut b) = err_c.lock() {
                     b.extend_from_slice(s.as_bytes());
                 }
+            }),
+        );
+
+        let ex_c = exit_override.clone();
+        let _ = globals.set(
+            "__host_exit",
+            Function::new(ctx.clone(), move |code: i32| {
+                if let Ok(mut slot) = ex_c.lock() {
+                    *slot = Some(if code < 0 { 1 } else { code as u32 });
+                }
+            }),
+        );
+
+        let _ = globals.set(
+            "__host_b64_encode_str",
+            Function::new(ctx.clone(), |s: String| b64_encode(s.as_bytes())),
+        );
+        let _ = globals.set(
+            "__host_b64_decode_text",
+            Function::new(ctx.clone(), |s: String| match b64_decode(&s) {
+                Ok(bytes) => ok_str(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(e) => err_str(e),
             }),
         );
 
@@ -419,6 +651,49 @@ pub fn execute_qjs(
                         Ok(()) => ok_str(String::new()),
                         Err(e) => err_str(e),
                     },
+                    Err(e) => err_str(e),
+                }
+            }),
+        );
+        let c_read_b = cwd_arc.clone();
+        let _ = globals.set(
+            "__host_fs_read_bytes",
+            Function::new(ctx.clone(), move |p: String| {
+                match fs::read(resolve_path(&c_read_b, &p)) {
+                    Ok(bytes) => ok_str(b64_encode(&bytes)),
+                    Err(e) => err_str(e),
+                }
+            }),
+        );
+        let c_write_b = cwd_arc.clone();
+        let _ = globals.set(
+            "__host_fs_write_bytes",
+            Function::new(ctx.clone(), move |p: String, b64: String| {
+                match b64_decode(&b64) {
+                    Ok(bytes) => match fs::write(resolve_path(&c_write_b, &p), &bytes) {
+                        Ok(()) => ok_str(String::new()),
+                        Err(e) => err_str(e),
+                    },
+                    Err(e) => err_str(e),
+                }
+            }),
+        );
+        let c_copy = cwd_arc.clone();
+        let _ = globals.set(
+            "__host_fs_copy",
+            Function::new(ctx.clone(), move |src: String, dst: String| {
+                match fs::copy(resolve_path(&c_copy, &src), resolve_path(&c_copy, &dst)) {
+                    Ok(_) => ok_str(String::new()),
+                    Err(e) => err_str(e),
+                }
+            }),
+        );
+        let c_rename = cwd_arc.clone();
+        let _ = globals.set(
+            "__host_fs_rename",
+            Function::new(ctx.clone(), move |src: String, dst: String| {
+                match rename_replace(&resolve_path(&c_rename, &src), &resolve_path(&c_rename, &dst)) {
+                    Ok(()) => ok_str(String::new()),
                     Err(e) => err_str(e),
                 }
             }),
@@ -575,6 +850,11 @@ pub fn execute_qjs(
         }
 
         let eval_res: Result<Value, _> = ctx.eval(script_code).catch(&ctx);
+        if let Ok(slot) = exit_override.lock() {
+            if let Some(code) = *slot {
+                return code;
+            }
+        }
         match eval_res {
             Ok(val) => {
                 if print_result {
@@ -646,6 +926,13 @@ mod tests {
             String::from_utf8_lossy(&pout.stdout).trim(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+
+        // -v lowercase version compatibility
+        let vparsed = parse_qjs_args(&["-v".to_string()]).unwrap();
+        assert!(vparsed.show_version);
+        let vout = execute_qjs(&vparsed, Vec::new(), &HashMap::new());
+        assert_eq!(vout.exit_code, 0);
+        assert!(String::from_utf8_lossy(&vout.stdout).contains("QuickJS-NG"));
     }
 
     #[test]
@@ -690,5 +977,44 @@ mod tests {
         assert!(out.stderr.is_empty());
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("E\n16000|"), "unexpected output: {}", text);
+    }
+
+    #[test]
+    fn test_qjs_exit_bytes_json_copy_rename_base64() {
+        let dir = env::temp_dir().join(format!("db-qjs-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let code = r#"
+            const raw = new Uint8Array([0, 1, 2, 255, 128, 65]);
+            fs.writeBytes('a.bin', raw);
+            fs.copy('a.bin', 'b.bin');
+            fs.writeBytes('c.bin', new Uint8Array([9]));
+            fs.rename('b.bin', 'c.bin');
+            const back = fs.readBytes('c.bin');
+            if (back.length !== 6 || back[3] !== 255 || back[5] !== 65) exit(11);
+
+            fs.writeJson('cfg.json', { name: '中文', arr: [1, 2] });
+            const obj = fs.readJson('cfg.json');
+            const b64 = base64.encode('你好世界!');
+            const txt = base64.decodeText(b64);
+            const rawB64 = b64encode(raw);
+            const rawDec = b64decode(rawB64);
+            print(obj.name + '|' + txt + '|' + rawDec.length + '|' + rawDec[3]);
+            exit(42);
+            print('SHOULD_NOT_PRINT');
+        "#;
+        let args = vec![
+            "-C".to_string(),
+            dir.to_string_lossy().into_owned(),
+            "-e".to_string(),
+            code.to_string(),
+        ];
+        let parsed = parse_qjs_args(&args).unwrap();
+        let out = execute_qjs(&parsed, Vec::new(), &HashMap::new());
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(out.exit_code, 42, "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "expected clean exit without stderr, got: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "中文|你好世界!|6|255");
     }
 }

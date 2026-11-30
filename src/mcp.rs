@@ -147,12 +147,14 @@ fn tools_schema() -> Value {
         },
         {
             "name": "dropbear_qjs",
-            "description": "Run embedded QuickJS-NG (qjs) with fs/env/hash/ARGS/STDIN globals.",
+            "description": "Run embedded QuickJS-NG (qjs) in-process with fs/base64/env/hash/exit/ARGS/STDIN globals (supports code, expr, or file + optional cwd/args/stdin).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string" },
                     "expr": { "type": "string" },
+                    "file": { "type": "string" },
+                    "cwd": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "stdin": { "type": "string" }
                 },
@@ -246,6 +248,20 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                 .get("shell")
                 .and_then(|v| v.as_str())
                 .unwrap_or("cmd");
+            if shell != "powershell" {
+                if let Some(out) = crate::exec::try_execute_qjs_chain_sync(
+                    cmd_str.trim(),
+                    Vec::new(),
+                    &HashMap::new(),
+                ) {
+                    let res = json!({
+                        "exit_code": out.exit_code,
+                        "stdout": String::from_utf8_lossy(&out.stdout),
+                        "stderr": String::from_utf8_lossy(&out.stderr),
+                    });
+                    return tool_text(res.to_string(), out.exit_code != 0);
+                }
+            }
             let mut c = if shell == "powershell" {
                 let mut p = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
                 p.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd_str]);
@@ -287,6 +303,12 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
         }
         "dropbear_qjs" => {
             let mut argv = Vec::new();
+            if let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) {
+                if !cwd.trim().is_empty() {
+                    argv.push("-C".to_string());
+                    argv.push(cwd.to_string());
+                }
+            }
             let stdin_str = args.get("stdin").and_then(|v| v.as_str()).unwrap_or("");
             if !stdin_str.is_empty() {
                 argv.push("--stdin".to_string());
@@ -297,8 +319,11 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
             } else if let Some(code) = args.get("code").and_then(|v| v.as_str()) {
                 argv.push("-e".to_string());
                 argv.push(code.to_string());
+            } else if let Some(file) = args.get("file").and_then(|v| v.as_str()) {
+                argv.push("--".to_string());
+                argv.push(file.to_string());
             } else {
-                return tool_text("provide 'code' or 'expr'".to_string(), true);
+                return tool_text("provide 'code', 'expr', or 'file'".to_string(), true);
             }
             if let Some(arr) = args.get("args").and_then(|v| v.as_array()) {
                 for item in arr {

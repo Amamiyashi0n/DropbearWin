@@ -681,7 +681,7 @@ fn execute_with_args(args: &RunasArgs) -> RunasOutput {
         }
     };
 
-    let cmdline = format!(r#"C:\Windows\System32\cmd.exe /d /c {}"#, args.command);
+    let cmdline = build_runas_cmdline(&args.command);
     let mut cmd_w = to_wide(&cmdline);
 
     unsafe {
@@ -1038,6 +1038,20 @@ fn desktop_launch_win(
 }
 
 
+fn build_runas_cmdline(command: &str) -> String {
+    let trimmed = command.trim();
+    if crate::qjs::is_qjs_command(trimmed) {
+        let rest = trimmed
+            .find(|c: char| c.is_ascii_whitespace())
+            .map(|idx| &trimmed[idx..])
+            .unwrap_or("");
+        if let Ok(exe) = std::env::current_exe() {
+            return format!("\"{}\" --qjs{}", exe.display(), rest);
+        }
+    }
+    format!(r#"C:\Windows\System32\cmd.exe /d /c {}"#, command)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,5 +1068,19 @@ mod tests {
         assert_eq!(c.session_id, Some(2));
         assert!(c.in_session);
         assert_eq!(c.command, "echo hi");
+    }
+
+    #[test]
+    fn test_build_runas_cmdline_qjs_bypasses_cmd() {
+        let q = build_runas_cmdline(r#"qjs -e "print(1)""#);
+        assert!(!q.to_ascii_lowercase().contains("cmd.exe"), "got: {}", q);
+        assert!(q.contains("--qjs -e \"print(1)\""), "got: {}", q);
+
+        let q2 = build_runas_cmdline(r#"QJS.EXE -p "2+2""#);
+        assert!(!q2.to_ascii_lowercase().contains("cmd.exe"), "got: {}", q2);
+        assert!(q2.contains("--qjs -p \"2+2\""), "got: {}", q2);
+
+        let normal = build_runas_cmdline("whoami");
+        assert!(normal.contains("cmd.exe /d /c whoami"));
     }
 }

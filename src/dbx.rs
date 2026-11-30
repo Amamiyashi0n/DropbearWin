@@ -227,6 +227,81 @@ pub async fn run_dbx_session(
 
     let trailing_stdin = hdr_buf.split_off(consumed);
 
+    // Direct in-process QuickJS-NG (`qjs` / `qjs.exe`) execution — zero cmd.exe / zero external spawn
+    if crate::qjs::is_qjs_program(&req.program) {
+        let mut parsed = match crate::qjs::parse_qjs_args(&req.args) {
+            Ok(p) => p,
+            Err(e) => {
+                fail_channel(channel_id, &handle, &e, 2).await;
+                return;
+            }
+        };
+        if !req.cwd.is_empty() && parsed.cwd.is_none() {
+            if !Path::new(&req.cwd).is_dir() {
+                fail_channel(
+                    channel_id,
+                    &handle,
+                    &format!("working directory does not exist: {}", req.cwd),
+                    1,
+                )
+                .await;
+                return;
+            }
+            parsed.cwd = Some(std::path::PathBuf::from(&req.cwd));
+        }
+
+        let mut merged_env = session_env;
+        for (k, v) in req.env {
+            merged_env.insert(k, v);
+        }
+        merged_env.entry("USER".to_string()).or_insert(ssh_user);
+
+        let mut stdin_bytes = trailing_stdin;
+        if parsed.read_stdin {
+            if !got_eof {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        DbxEvent::Data(b) => {
+                            if stdin_bytes.len() + b.len() <= 16 * 1024 * 1024 {
+                                stdin_bytes.extend_from_slice(&b);
+                            }
+                        }
+                        DbxEvent::Eof => break,
+                    }
+                }
+            }
+        }
+
+        let res = tokio::task::spawn_blocking(move || {
+            crate::qjs::execute_qjs(&parsed, stdin_bytes, &merged_env)
+        })
+        .await
+        .unwrap_or_else(|_| crate::qjs::QjsOutput {
+            stdout: Vec::new(),
+            stderr: b"qjs: worker panicked\n".to_vec(),
+            exit_code: 1,
+        });
+
+        for chunk in res.stdout.chunks(32768) {
+            if handle.data(channel_id, CryptoVec::from_slice(chunk)).await.is_err() {
+                break;
+            }
+        }
+        for chunk in res.stderr.chunks(32768) {
+            if handle
+                .extended_data(channel_id, 1, CryptoVec::from_slice(chunk))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let _ = handle.exit_status_request(channel_id, res.exit_code).await;
+        let _ = handle.eof(channel_id).await;
+        let _ = handle.close(channel_id).await;
+        return;
+    }
+
     let mut cmd = Command::new(&req.program);
     cmd.args(&req.args)
         .stdin(Stdio::piped())
