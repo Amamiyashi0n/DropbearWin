@@ -1,4 +1,4 @@
-use crate::{agent, qjs, scp, sysinfo, win_runas};
+use crate::{agent, mcp, qjs, scp, sysinfo, win_runas};
 use russh::server::Handle;
 use russh::{ChannelId, CryptoVec};
 use std::collections::HashMap;
@@ -143,6 +143,100 @@ pub async fn run_exec(
         }
         "__dropbear_win_mcp__" => {
             send_static_response(channel_id, &handle, agent::EMBEDDED_MCP_JSON.as_bytes(), 0).await;
+            return;
+        }
+        "__dropbear_win_mcp_serve__" => {
+            let mut rx = stdin_rx;
+            // Bridge async SSH channel <-> blocking stdio MCP loop using duplex pipe
+            let (tx_in, rx_in) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (tx_out, mut rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+            let in_task = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        StdinEvent::Data(b) => {
+                            if tx_in.send(b).is_err() {
+                                break;
+                            }
+                        }
+                        StdinEvent::Eof => break,
+                    }
+                }
+                drop(tx_in);
+            });
+
+            let h_out = handle.clone();
+            let out_task = tokio::spawn(async move {
+                while let Some(chunk) = rx_out.recv().await {
+                    if h_out
+                        .data(channel_id, CryptoVec::from_slice(&chunk))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            struct ChanReader {
+                rx: std::sync::mpsc::Receiver<Vec<u8>>,
+                buf: Vec<u8>,
+                pos: usize,
+            }
+            impl std::io::Read for ChanReader {
+                fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                    if self.pos >= self.buf.len() {
+                        match self.rx.recv() {
+                            Ok(next) => {
+                                self.buf = next;
+                                self.pos = 0;
+                            }
+                            Err(_) => return Ok(0),
+                        }
+                    }
+                    let n = std::cmp::min(out.len(), self.buf.len() - self.pos);
+                    out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                    self.pos += n;
+                    Ok(n)
+                }
+            }
+
+            struct ChanWriter {
+                tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+            }
+            impl std::io::Write for ChanWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.tx
+                        .send(buf.to_vec())
+                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "channel closed"))?;
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let user_c = ssh_user.clone();
+            let exit_code = tokio::task::spawn_blocking(move || {
+                let mut reader = std::io::BufReader::new(ChanReader {
+                    rx: rx_in,
+                    buf: Vec::new(),
+                    pos: 0,
+                });
+                let mut writer = ChanWriter { tx: tx_out };
+                match mcp::serve_stdio(&mut reader, &mut writer, &user_c, port) {
+                    Ok(()) => 0u32,
+                    Err(_) => 1u32,
+                }
+            })
+            .await
+            .unwrap_or(1);
+
+            in_task.abort();
+            let _ = out_task.await;
+            let _ = handle.exit_status_request(channel_id, exit_code).await;
+            let _ = handle.eof(channel_id).await;
+            let _ = handle.close(channel_id).await;
             return;
         }
         "__dropbear_win_manifest__" => {

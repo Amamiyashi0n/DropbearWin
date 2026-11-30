@@ -2,6 +2,7 @@ mod account;
 mod agent;
 mod dbx;
 mod exec;
+mod mcp;
 mod qjs;
 mod scp;
 mod server;
@@ -75,6 +76,10 @@ fn main() {
             }
             "--qjs" => {
                 let code = qjs::run_qjs_cli(&args[i + 1..]);
+                process::exit(code);
+            }
+            "--mcp" | "mcp" => {
+                let code = mcp::run_mcp_cli();
                 process::exit(code);
             }
             "--dropbear-win-probe" => {

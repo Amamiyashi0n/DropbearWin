@@ -317,7 +317,6 @@ where
         accounts.data_dir.display()
     );
     sftp::cleanup_ephemeral_temp_dir();
-    agent::publish_bundle();
     let wsl_supervisor = WslSupervisor::start();
     let mut server = DropbearServer { accounts, port };
     let running = server.run_on_socket(config, &listener);

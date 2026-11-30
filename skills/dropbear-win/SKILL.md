@@ -12,7 +12,7 @@ Never hardcode credentials; use connection env or secret store.
 - SSH commands: `__dropbear_win_probe__`, `__dropbear_win_manifest__`, `__dropbear_win_guide__`, `__dropbear_win_skill__`, `__dropbear_win_mcp__`.
 - MCP tools: `dropbear_manifest`, `dropbear_context`, `dropbear_guide` (or resources `dropbear://context`, `dropbear://guide`; prompt `dropbear_onboarding`).
 - **Identity rule**: SSH username is an auth label; ordinary exec inherits the server Windows token (`LocalSystem` / Session 0 when running as a service). Always read live `windows_user`, `access_token`, `session_id`, `shell`, `sftp_default_dir`, `tools`, `wsl_bridge`.
-- Server auto-publishes `SKILL.md`, `wsl-bridge-skill.md`, `mcp.json`, `bundle-manifest.json` beside the EXE on startup.
+- **Single-binary embedded Skill & MCP**: `SKILL.md`, `wsl-bridge-skill.md`, `mcp.json`, and the stdio MCP server are compiled directly into the EXE (no files extracted beside the EXE). Run local MCP via `dropbear-win-x64.exe --mcp` or over SSH via `ssh user@host __dropbear_win_mcp_serve__`.
 
 ## 2. Built-in Read-Only Queries
 Run standalone via SSH exec: `uname [-a|-n|-r|-v|-m|-o]`, `sysinfo`, `cpuinfo`, `meminfo`, `diskinfo`, `toolsinfo`.

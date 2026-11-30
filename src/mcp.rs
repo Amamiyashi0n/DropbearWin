@@ -1,0 +1,568 @@
+use crate::{agent, qjs, sysinfo, win_runas};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::env;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    Newline,
+    ContentLength,
+}
+
+fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, Framing)>> {
+    let mut first_line = String::new();
+    loop {
+        first_line.clear();
+        let n = reader.read_line(&mut first_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = first_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("content-length:") {
+            let content_len: usize = trimmed["content-length:".len()..]
+                .trim()
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad Content-Length"))?;
+            loop {
+                let mut hdr = String::new();
+                let hn = reader.read_line(&mut hdr)?;
+                if hn == 0 {
+                    return Ok(None);
+                }
+                if hdr.trim().is_empty() {
+                    break;
+                }
+            }
+            if content_len > 16 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MCP message exceeds 16 MiB",
+                ));
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body)?;
+            let text = String::from_utf8(body)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+            return Ok(Some((text, Framing::ContentLength)));
+        }
+        return Ok(Some((trimmed.to_string(), Framing::Newline)));
+    }
+}
+
+fn write_message<W: Write>(writer: &mut W, payload: &Value, framing: Framing) -> io::Result<()> {
+    let body = payload.to_string();
+    match framing {
+        Framing::ContentLength => {
+            write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
+        }
+        Framing::Newline => {
+            writeln!(writer, "{}", body)?;
+        }
+    }
+    writer.flush()
+}
+
+fn ok_rpc(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn err_rpc(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    })
+}
+
+fn tool_text(text: String, is_error: bool) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
+}
+
+fn tools_schema() -> Value {
+    json!([
+        {
+            "name": "dropbear_context",
+            "description": "Live Windows identity, session, tools, sftp_default_dir, qjs, and wsl_bridge probe JSON.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "dropbear_guide",
+            "description": "Compact DropbearWin execution & discovery guide.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "dropbear_manifest",
+            "description": "Embedded Skill & MCP manifest with SHA-256 hashes (in-binary, zero extracted files).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "dropbear_skill",
+            "description": "Read embedded SKILL.md directly from the executable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "enum": ["dropbear", "wsl"], "default": "dropbear" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "dropbear_sysinfo",
+            "description": "Built-in read-only Windows host queries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "enum": ["sysinfo", "uname", "cpuinfo", "meminfo", "diskinfo", "toolsinfo"], "default": "sysinfo" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "dropbear_exec",
+            "description": "Run a Windows command via cmd.exe or powershell.exe.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "shell": { "type": "string", "enum": ["cmd", "powershell"], "default": "cmd" }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "dropbear_qjs",
+            "description": "Run embedded QuickJS-NG (qjs) with fs/env/hash/ARGS/STDIN globals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "expr": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "stdin": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "dropbear_runas_user",
+            "description": "Run built-in runas-user (e.g. '--list', '--active whoami', '--admin --in-session <user> <cmd>').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "args": { "type": "string" }
+                },
+                "required": ["args"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "dropbear_bg_start",
+            "description": "Start a detached background process via built-in bg.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "args": { "type": "string" }
+                },
+                "required": ["args"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "dropbear_wsl",
+            "description": "Invoke embedded wsl-bridge (e.g. ['status'], ['bash', '-c', '...'], ['exec', '--', 'uname', '-a']).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "args": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["args"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
+    match name {
+        "dropbear_context" => {
+            let backend = crate::exec::shell_backend();
+            tool_text(agent::probe_json(ssh_user, &backend, port), false)
+        }
+        "dropbear_guide" => {
+            let backend = crate::exec::shell_backend();
+            tool_text(agent::guide_markdown(ssh_user, &backend, port), false)
+        }
+        "dropbear_manifest" => tool_text(agent::manifest_json(), false),
+        "dropbear_skill" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dropbear");
+            match target {
+                "wsl" => tool_text(agent::EMBEDDED_WSL_SKILL_MD.to_string(), false),
+                _ => tool_text(agent::EMBEDDED_SKILL_MD.to_string(), false),
+            }
+        }
+        "dropbear_sysinfo" => {
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sysinfo");
+            let out = match q {
+                "uname" => sysinfo::uname_output(),
+                "cpuinfo" => sysinfo::cpuinfo_output(),
+                "meminfo" => sysinfo::meminfo_output(),
+                "diskinfo" => {
+                    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+                    sysinfo::diskinfo_output(&cwd)
+                }
+                "toolsinfo" => sysinfo::toolsinfo_json(),
+                _ => sysinfo::sysinfo_output(),
+            };
+            tool_text(out, false)
+        }
+        "dropbear_exec" => {
+            let cmd_str = match args.get("command").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s,
+                _ => return tool_text("missing required 'command' string".to_string(), true),
+            };
+            let shell = args
+                .get("shell")
+                .and_then(|v| v.as_str())
+                .unwrap_or("cmd");
+            let mut c = if shell == "powershell" {
+                let mut p = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+                p.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd_str]);
+                p
+            } else {
+                let mut p = Command::new(r"C:\Windows\System32\cmd.exe");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    p.arg("/d").arg("/c").raw_arg(cmd_str);
+                }
+                #[cfg(not(windows))]
+                {
+                    p.args(["/d", "/c", cmd_str]);
+                }
+                p
+            };
+            c.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .env("PATH", sysinfo::live_path());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            match c.output() {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(1);
+                    let res = json!({
+                        "exit_code": code,
+                        "stdout": String::from_utf8_lossy(&out.stdout),
+                        "stderr": String::from_utf8_lossy(&out.stderr),
+                    });
+                    tool_text(res.to_string(), code != 0)
+                }
+                Err(e) => tool_text(format!("exec failed: {}", e), true),
+            }
+        }
+        "dropbear_qjs" => {
+            let mut argv = Vec::new();
+            let stdin_str = args.get("stdin").and_then(|v| v.as_str()).unwrap_or("");
+            if !stdin_str.is_empty() {
+                argv.push("--stdin".to_string());
+            }
+            if let Some(expr) = args.get("expr").and_then(|v| v.as_str()) {
+                argv.push("-p".to_string());
+                argv.push(expr.to_string());
+            } else if let Some(code) = args.get("code").and_then(|v| v.as_str()) {
+                argv.push("-e".to_string());
+                argv.push(code.to_string());
+            } else {
+                return tool_text("provide 'code' or 'expr'".to_string(), true);
+            }
+            if let Some(arr) = args.get("args").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        argv.push(s.to_string());
+                    }
+                }
+            }
+            match qjs::parse_qjs_args(&argv) {
+                Ok(parsed) => {
+                    let out = qjs::execute_qjs(&parsed, stdin_str.as_bytes().to_vec(), &HashMap::new());
+                    let res = json!({
+                        "exit_code": out.exit_code,
+                        "stdout": String::from_utf8_lossy(&out.stdout),
+                        "stderr": String::from_utf8_lossy(&out.stderr),
+                    });
+                    tool_text(res.to_string(), out.exit_code != 0)
+                }
+                Err(e) => tool_text(e, true),
+            }
+        }
+        "dropbear_runas_user" => {
+            let raw = match args.get("args").and_then(|v| v.as_str()) {
+                Some(s) => s.trim(),
+                None => return tool_text("missing 'args'".to_string(), true),
+            };
+            let full = format!("runas-user {}", raw);
+            let out = win_runas::run_runas_command(&full);
+            let res = json!({
+                "exit_code": out.exit_code,
+                "stdout": String::from_utf8_lossy(&out.stdout),
+                "stderr": String::from_utf8_lossy(&out.stderr),
+            });
+            tool_text(res.to_string(), out.exit_code != 0)
+        }
+        "dropbear_bg_start" => {
+            let raw = match args.get("args").and_then(|v| v.as_str()) {
+                Some(s) => s.trim(),
+                None => return tool_text("missing 'args'".to_string(), true),
+            };
+            let full = format!("bg {}", raw);
+            let out = win_runas::run_bg_command(&full);
+            let res = json!({
+                "exit_code": out.exit_code,
+                "stdout": String::from_utf8_lossy(&out.stdout),
+                "stderr": String::from_utf8_lossy(&out.stderr),
+            });
+            tool_text(res.to_string(), out.exit_code != 0)
+        }
+        "dropbear_wsl" => {
+            let wb = match sysinfo::find_wsl_bridge_exe() {
+                Some(p) => p,
+                None => return tool_text("wsl-bridge not available on this host".to_string(), true),
+            };
+            let arr = match args.get("args").and_then(|v| v.as_array()) {
+                Some(a) => a,
+                None => return tool_text("missing 'args' array".to_string(), true),
+            };
+            let mut c = Command::new(wb);
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    c.arg(s);
+                }
+            }
+            c.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            match c.output() {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(1);
+                    let res = json!({
+                        "exit_code": code,
+                        "stdout": String::from_utf8_lossy(&out.stdout),
+                        "stderr": String::from_utf8_lossy(&out.stderr),
+                    });
+                    tool_text(res.to_string(), code != 0)
+                }
+                Err(e) => tool_text(format!("wsl-bridge exec failed: {}", e), true),
+            }
+        }
+        _ => tool_text(format!("unknown tool: {}", name), true),
+    }
+}
+
+pub fn handle_request(req: &Value, ssh_user: &str, port: u16) -> Option<Value> {
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let id = req.get("id").cloned();
+
+    // JSON-RPC notifications have no id
+    if id.is_none() {
+        return None;
+    }
+    let id = id.unwrap();
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    let resp = match method {
+        "initialize" => ok_rpc(
+            id,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false },
+                    "prompts": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "dropbear-win",
+                    "version": agent::SERVER_VERSION
+                }
+            }),
+        ),
+        "ping" => ok_rpc(id, json!({})),
+        "tools/list" => ok_rpc(id, json!({ "tools": tools_schema() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            ok_rpc(id, call_tool(name, &args, ssh_user, port))
+        }
+        "resources/list" => ok_rpc(
+            id,
+            json!({
+                "resources": [
+                    { "uri": "dropbear://context", "name": "context", "mimeType": "application/json" },
+                    { "uri": "dropbear://guide", "name": "guide", "mimeType": "text/markdown" },
+                    { "uri": "dropbear://manifest", "name": "manifest", "mimeType": "application/json" },
+                    { "uri": "dropbear://skill", "name": "skill", "mimeType": "text/markdown" },
+                    { "uri": "dropbear://wsl-skill", "name": "wsl-skill", "mimeType": "text/markdown" }
+                ]
+            }),
+        ),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let backend = crate::exec::shell_backend();
+            let (mime, text) = match uri {
+                "dropbear://context" => ("application/json", agent::probe_json(ssh_user, &backend, port)),
+                "dropbear://guide" => ("text/markdown", agent::guide_markdown(ssh_user, &backend, port)),
+                "dropbear://manifest" => ("application/json", agent::manifest_json()),
+                "dropbear://skill" => ("text/markdown", agent::EMBEDDED_SKILL_MD.to_string()),
+                "dropbear://wsl-skill" => ("text/markdown", agent::EMBEDDED_WSL_SKILL_MD.to_string()),
+                _ => return Some(err_rpc(id, -32602, &format!("unknown resource: {}", uri))),
+            };
+            ok_rpc(
+                id,
+                json!({
+                    "contents": [{ "uri": uri, "mimeType": mime, "text": text }]
+                }),
+            )
+        }
+        "prompts/list" => ok_rpc(
+            id,
+            json!({
+                "prompts": [
+                    {
+                        "name": "dropbear_onboarding",
+                        "description": "Load live DropbearWin context and compact agent guide."
+                    }
+                ]
+            }),
+        ),
+        "prompts/get" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if name != "dropbear_onboarding" {
+                return Some(err_rpc(id, -32602, &format!("unknown prompt: {}", name)));
+            }
+            let backend = crate::exec::shell_backend();
+            let combined = format!(
+                "{}\n```json\n{}```",
+                agent::guide_markdown(ssh_user, &backend, port),
+                agent::probe_json(ssh_user, &backend, port)
+            );
+            ok_rpc(
+                id,
+                json!({
+                    "description": "DropbearWin live onboarding context",
+                    "messages": [{
+                        "role": "user",
+                        "content": { "type": "text", "text": combined }
+                    }]
+                }),
+            )
+        }
+        _ => err_rpc(id, -32601, &format!("method not found: {}", method)),
+    };
+    Some(resp)
+}
+
+pub fn serve_stdio<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    ssh_user: &str,
+    port: u16,
+) -> io::Result<()> {
+    while let Some((raw, framing)) = read_message(reader)? {
+        let req: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = err_rpc(Value::Null, -32700, &format!("parse error: {}", e));
+                write_message(writer, &err, framing)?;
+                continue;
+            }
+        };
+        if let Some(resp) = handle_request(&req, ssh_user, port) {
+            write_message(writer, &resp, framing)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn run_mcp_cli() -> i32 {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    match serve_stdio(&mut reader, &mut writer, "local", 22) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("dropbear-win mcp error: {}", e);
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_mcp_initialize_tools_resources_qjs() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"dropbear_qjs\",\"arguments\":{\"expr\":\"21*2\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"dropbear://skill\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/get\",\"params\":{\"name\":\"dropbear_onboarding\"}}\n"
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve_stdio(&mut reader, &mut out, "tester", 22222).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "dropbear-win");
+        assert!(lines[1]["result"]["tools"].as_array().unwrap().len() >= 9);
+        let qjs_txt = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+        let qjs_val: Value = serde_json::from_str(qjs_txt).unwrap();
+        assert_eq!(qjs_val["exit_code"], 0);
+        assert_eq!(qjs_val["stdout"].as_str().unwrap().trim(), "42");
+        assert!(lines[3]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# DropbearWin"));
+        assert!(lines[4]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# DropbearWin"));
+    }
+}

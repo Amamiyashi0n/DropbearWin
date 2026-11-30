@@ -15,13 +15,6 @@ fn sha256_hex(text: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn bundle_directory() -> String {
-    env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| r"C:\Program Files\DropbearWin".to_string())
-}
-
 pub fn agent_banner() -> String {
     let tools = sysinfo::tools_summary_line();
     let wsl_avail = sysinfo::wsl_bridge_available();
@@ -37,7 +30,7 @@ pub fn agent_banner() -> String {
     };
 
     format!(
-        "\r\n[DropbearWin {ver}] rust-next | SFTP/SCP(user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs | qjs | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
+        "\r\n[DropbearWin {ver}] rust-next | SFTP/SCP(user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs | mcp | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
 Tools: {tools}\r\n\
 Probe: __dropbear_win_probe__ | __dropbear_win_guide__ | __dropbear_win_skill__ | __dropbear_win_manifest__ | sysinfo | toolsinfo{wsl_probe}\r\n",
         ver = SERVER_VERSION,
@@ -48,23 +41,21 @@ Probe: __dropbear_win_probe__ | __dropbear_win_guide__ | __dropbear_win_skill__ 
 }
 
 pub fn manifest_value() -> Value {
-    let dir = bundle_directory();
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "server_version": SERVER_VERSION,
+        "embedded": true,
+        "storage": "in-binary",
         "skill_sha256": sha256_hex(EMBEDDED_SKILL_MD),
         "mcp_sha256": sha256_hex(EMBEDDED_MCP_JSON),
-        "skill_path": format!("{}\\SKILL.md", dir),
-        "mcp_path": format!("{}\\mcp.json", dir),
-        "bundle_manifest_path": format!("{}\\bundle-manifest.json", dir),
-        "bundle_directory": dir,
         "wsl_bridge_skill_sha256": sha256_hex(EMBEDDED_WSL_SKILL_MD),
-        "wsl_bridge_skill_path": format!("{}\\wsl-bridge-skill.md", dir),
-        "wsl_bridge_skill_command": "wsl-bridge skill",
         "manifest_command": "__dropbear_win_manifest__",
         "guide_command": "__dropbear_win_guide__",
         "skill_command": "__dropbear_win_skill__",
         "mcp_command": "__dropbear_win_mcp__",
+        "mcp_serve_command": "__dropbear_win_mcp_serve__",
+        "mcp_cli": "--mcp",
+        "wsl_bridge_skill_command": "wsl-bridge skill",
         "refresh": "Reload when sha256 changes"
     })
 }
@@ -150,7 +141,7 @@ Rules:\n\
 - Non-PTY exec returns raw bytes; live HKLM+HKCU PATH refreshed per connection.\n\
 - >7.5KB cmds auto-stage natively (PS->BOM .ps1, Py->.py, Node->.js/.mjs, wsl-bash->.sh, else .cmd+chcp 65001).\n\
 - Native SFTP v3 & SCP (-O/-r); relative paths default to 3-tier user Temp (logged-on -> Admin -500 -> ephemeral exe\\temp).\n\
-- Built-ins: `qjs` (`-e|-p|<file>|-`, QuickJS-NG + `fs/env/hash/stdin`), `runas-user`, `bg`, `dropbear-exec-v1` (DBX1/DBX2), `uname|sysinfo|cpuinfo|meminfo|diskinfo|toolsinfo`.\n\
+- Built-ins: `qjs` (`-e|-p|<file>|-`, QuickJS-NG + `fs/env/hash/stdin`), `mcp` (`--mcp` / `__dropbear_win_mcp_serve__`), `runas-user`, `bg`, `dropbear-exec-v1` (DBX1/DBX2), `uname|sysinfo|cpuinfo|meminfo|diskinfo|toolsinfo`.\n\
 - When `wsl_bridge=true`, use `wsl-bridge exec -- <cmd>` or `wsl-bash -c \"<cmd>\"` for POSIX/UTF-8/binary tasks.\n",
         ver = SERVER_VERSION,
         ssh_user = ssh_user,
@@ -163,47 +154,6 @@ Rules:\n\
     )
 }
 
-/// Atomically publish embedded Skill/MCP files beside the executable when writable.
-pub fn publish_bundle() {
-    let dir = match env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        Some(d) => d,
-        None => return,
-    };
-    let files: [(&str, &str); 3] = [
-        ("SKILL.md", EMBEDDED_SKILL_MD),
-        ("wsl-bridge-skill.md", EMBEDDED_WSL_SKILL_MD),
-        ("mcp.json", EMBEDDED_MCP_JSON),
-    ];
-    let mut manifest_entries = Vec::new();
-    for (name, content) in files {
-        let bytes = content.as_bytes();
-        manifest_entries.push(json!({
-            "name": name,
-            "size": bytes.len(),
-            "sha256": sha256_hex(content),
-        }));
-        let target = dir.join(name);
-        if std::fs::read(&target).map(|b| b == bytes).unwrap_or(false) {
-            continue;
-        }
-        let _ = std::fs::write(&target, bytes);
-    }
-    let bundle_manifest = json!({
-        "schema_version": 1,
-        "layout": "flat",
-        "embedded": true,
-        "files": manifest_entries,
-    });
-    let bm_text = serde_json::to_string_pretty(&bundle_manifest).unwrap_or_default() + "\n";
-    let bm_path = dir.join("bundle-manifest.json");
-    if !std::fs::read(&bm_path)
-        .map(|b| b == bm_text.as_bytes())
-        .unwrap_or(false)
-    {
-        let _ = std::fs::write(&bm_path, bm_text.as_bytes());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +161,9 @@ mod tests {
     #[test]
     fn test_manifest_and_probe_valid_json() {
         let m: Value = serde_json::from_str(&manifest_json()).unwrap();
-        assert_eq!(m["schema_version"], 1);
+        assert_eq!(m["schema_version"], 2);
+        assert_eq!(m["embedded"], true);
+        assert_eq!(m["storage"], "in-binary");
         assert_eq!(m["skill_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(m["wsl_bridge_skill_sha256"].as_str().unwrap().len(), 64);
 
