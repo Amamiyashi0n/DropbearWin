@@ -1,6 +1,6 @@
 ---
 name: dropbear-win
-description: Operate DropbearWin Windows SSH hosts (pure Rust): probe identity/capabilities, run Windows/WSL commands, transfer files (SFTP/SCP), switch users (runas-user), detach jobs (bg), and manage desktop sessions.
+description: Operate DropbearWin Windows SSH hosts (pure Rust) — prioritize built-in qjs (QuickJS-NG, zero cmd.exe, zero temp files) for scripting, file/JSON/base64/hash, TCP/UDP (net), and HTTP/HTTPS (http) tasks; also probe identity/capabilities, run Windows/WSL commands, transfer files (SFTP/SCP), switch users (runas-user), detach jobs (bg), and manage desktop sessions.
 ---
 
 # DropbearWin

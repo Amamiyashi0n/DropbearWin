@@ -133,21 +133,8 @@ fn tools_schema() -> Value {
             }
         },
         {
-            "name": "dropbear_exec",
-            "description": "Run a Windows command via cmd.exe or powershell.exe.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string" },
-                    "shell": { "type": "string", "enum": ["cmd", "powershell"], "default": "cmd" }
-                },
-                "required": ["command"],
-                "additionalProperties": false
-            }
-        },
-        {
             "name": "dropbear_qjs",
-            "description": "Run embedded QuickJS-NG (qjs) in-process with fs/base64/net/http/env/hash/exit/ARGS/STDIN globals (supports code, expr, or file + optional cwd/args/stdin).",
+            "description": "PREFERRED default engine for scripting, file/JSON/base64/hash edits, TCP/UDP sockets, and HTTP/HTTPS requests. Runs embedded QuickJS-NG (qjs) in-process with zero cmd.exe, zero temp files, and no 8KB command-line limit (globals: fs/base64/net/http/env/hash/exit/ARGS/STDIN; supports code, expr, or file + optional cwd/args/stdin). Prefer this over dropbear_exec, PowerShell, cmd.exe, curl, or temporary scripts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -158,6 +145,19 @@ fn tools_schema() -> Value {
                     "args": { "type": "array", "items": { "type": "string" } },
                     "stdin": { "type": "string" }
                 },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "dropbear_exec",
+            "description": "Run a Windows command via cmd.exe or powershell.exe (commands containing qjs still bypass cmd.exe in-process). Prefer dropbear_qjs for scripting, file/JSON/hash/base64, TCP/UDP, and HTTP/HTTPS tasks; use dropbear_exec only when external CLI binaries or Windows-only COM/WMI/SCM tools are required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "shell": { "type": "string", "enum": ["cmd", "powershell"], "default": "cmd" }
+                },
+                "required": ["command"],
                 "additionalProperties": false
             }
         },
@@ -437,7 +437,8 @@ pub fn handle_request(req: &Value, ssh_user: &str, port: u16) -> Option<Value> {
                 "serverInfo": {
                     "name": "dropbear-win",
                     "version": agent::SERVER_VERSION
-                }
+                },
+                "instructions": "Prefer dropbear_qjs (embedded QuickJS-NG, zero cmd.exe, zero temp files, no 8KB limit) by default for scripting, file/JSON/base64/hash manipulation, TCP/UDP sockets (net), and HTTP/HTTPS requests (http via native WinHTTP). Use dropbear_exec only when external Windows CLI tools or COM/WMI/SCM APIs are specifically required."
             }),
         ),
         "ping" => ok_rpc(id, json!({})),
@@ -576,7 +577,15 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "dropbear-win");
-        assert!(lines[1]["result"]["tools"].as_array().unwrap().len() >= 9);
+        assert!(lines[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("dropbear_qjs"));
+        let tools = lines[1]["result"]["tools"].as_array().unwrap();
+        assert!(tools.len() >= 9);
+        let qjs_idx = tools.iter().position(|t| t["name"] == "dropbear_qjs").unwrap();
+        let exec_idx = tools.iter().position(|t| t["name"] == "dropbear_exec").unwrap();
+        assert!(qjs_idx < exec_idx, "dropbear_qjs should be listed before dropbear_exec");
         let qjs_txt = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
         let qjs_val: Value = serde_json::from_str(qjs_txt).unwrap();
         assert_eq!(qjs_val["exit_code"], 0);
