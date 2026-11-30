@@ -5,6 +5,7 @@ mod exec;
 mod mcp;
 mod qjs;
 mod qjs_io;
+mod qjs_net;
 mod scp;
 mod server;
 mod service;

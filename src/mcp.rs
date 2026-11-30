@@ -147,7 +147,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "dropbear_qjs",
-            "description": "Run embedded QuickJS-NG (qjs) in-process with fs/base64/env/hash/exit/ARGS/STDIN globals (supports code, expr, or file + optional cwd/args/stdin).",
+            "description": "Run embedded QuickJS-NG (qjs) in-process with fs/base64/net/http/env/hash/exit/ARGS/STDIN globals (supports code, expr, or file + optional cwd/args/stdin).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

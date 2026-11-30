@@ -190,7 +190,9 @@ Host globals:\n\
   fs:     read(p), write(p,s), append(p,s), readBytes(p), writeBytes(p,b), readJson(p), writeJson(p,v,indent), copy(s,d), rename(s,d), exists(p), ls(p), stat(p), mkdir(p), rm(p)\n\
   base64: encode(s|bytes), decode(s)->Uint8Array, decodeText(s)->string (aliases: b64encode, b64decode)\n\
   env:    get(k), all(), cwd(), temp()\n\
-  hash:   sha256(s), sha256File(p)\n";
+  hash:   sha256(s), sha256File(p)\n\
+  net:    resolve(host), tcpPing(host,port,ms?), tcpRequest(host,port,data?,opts?), udpSend(host,port,data,opts?)\n\
+  http:   request(url,opts?), get(url,opts?), post(url,body?,opts?), put(url,body?,opts?), delete(url,opts?)\n";
 
 const BOOTSTRAP_JS: &str = r#"
 (function () {
@@ -344,6 +346,97 @@ const BOOTSTRAP_JS: &str = r#"
     sha256: (s) => __host_hash_sha256(String(s)),
     sha256File: (p) => __host_unwrap(__host_hash_sha256_file(String(p))),
   };
+  function _toB64Payload(data) {
+    if (data === undefined || data === null) return "";
+    if (typeof data === "string") return __host_b64_encode_str(data);
+    return _bytesToB64(data);
+  }
+  globalThis.net = {
+    resolve: (host) => JSON.parse(__host_unwrap(__host_net_resolve(String(host)))),
+    tcpPing: (host, port, timeoutMs) => __host_net_tcp_ping(String(host), Number(port) | 0, timeoutMs === undefined ? 3000 : (Number(timeoutMs) | 0)),
+    tcpRequest: (host, port, payload, opts) => {
+      const o = opts || {};
+      const timeoutMs = o.timeoutMs === undefined ? 5000 : (Number(o.timeoutMs) | 0);
+      const maxBytes = o.maxBytes === undefined ? (4 * 1024 * 1024) : (Number(o.maxBytes) | 0);
+      const shutdownWrite = o.shutdownWrite === undefined ? true : Boolean(o.shutdownWrite);
+      const b64 = __host_unwrap(__host_net_tcp_request(String(host), Number(port) | 0, _toB64Payload(payload), timeoutMs, maxBytes, shutdownWrite));
+      return o.binary ? _b64ToBytes(b64) : __host_unwrap(__host_b64_decode_text(b64));
+    },
+    udpSend: (host, port, payload, opts) => {
+      const o = opts || {};
+      const timeoutMs = o.timeoutMs === undefined ? 3000 : (Number(o.timeoutMs) | 0);
+      const waitReply = o.waitReply === undefined ? true : Boolean(o.waitReply);
+      const res = JSON.parse(__host_unwrap(__host_net_udp_send(String(host), Number(port) | 0, _toB64Payload(payload), timeoutMs, waitReply)));
+      if (!waitReply) return { sent: res.sent, from: "", bytes: new Uint8Array(0), text: "" };
+      return {
+        sent: res.sent,
+        from: res.from,
+        bytes: _b64ToBytes(res.b64),
+        text: __host_unwrap(__host_b64_decode_text(res.b64)),
+      };
+    },
+  };
+  function _httpReq(url, opts) {
+    const o = opts || {};
+    const headers = Object.assign({}, o.headers || {});
+    let bodyB64 = "";
+    if (o.json !== undefined) {
+      bodyB64 = __host_b64_encode_str(JSON.stringify(o.json));
+      const hasCt = Object.keys(headers).some(k => k.toLowerCase() === "content-type");
+      if (!hasCt) headers["Content-Type"] = "application/json";
+    } else if (o.body !== undefined && o.body !== null) {
+      bodyB64 = _toB64Payload(o.body);
+    }
+    const req = {
+      url: String(url),
+      method: o.method ? String(o.method).toUpperCase() : "GET",
+      headers,
+      bodyB64,
+      timeoutMs: o.timeoutMs === undefined ? 15000 : Number(o.timeoutMs),
+      insecure: Boolean(o.insecure),
+      followRedirects: o.followRedirects === undefined ? true : Boolean(o.followRedirects),
+      maxBytes: o.maxBytes === undefined ? (16 * 1024 * 1024) : Number(o.maxBytes),
+    };
+    const raw = JSON.parse(__host_unwrap(__host_http_request(JSON.stringify(req))));
+    const bytes = _b64ToBytes(raw.bodyB64);
+    const text = __host_unwrap(__host_b64_decode_text(raw.bodyB64));
+    return {
+      status: raw.status,
+      ok: raw.ok,
+      headers: raw.headers,
+      bytes,
+      text,
+      json: () => JSON.parse(text),
+    };
+  }
+  globalThis.http = {
+    request: (url, opts) => _httpReq(url, opts),
+    get: (url, opts) => _httpReq(url, Object.assign({}, opts || {}, { method: "GET" })),
+    post: (url, body, opts) => {
+      const base = Object.assign({}, opts || {}, { method: "POST" });
+      if (body !== undefined && base.body === undefined && base.json === undefined) {
+        if (typeof body === "object" && body !== null && !(body instanceof Uint8Array) && !ArrayBuffer.isView(body) && !(body instanceof ArrayBuffer)) {
+          base.json = body;
+        } else {
+          base.body = body;
+        }
+      }
+      return _httpReq(url, base);
+    },
+    put: (url, body, opts) => {
+      const base = Object.assign({}, opts || {}, { method: "PUT" });
+      if (body !== undefined && base.body === undefined && base.json === undefined) {
+        if (typeof body === "object" && body !== null && !(body instanceof Uint8Array) && !ArrayBuffer.isView(body) && !(body instanceof ArrayBuffer)) {
+          base.json = body;
+        } else {
+          base.body = body;
+        }
+      }
+      return _httpReq(url, base);
+    },
+    delete: (url, opts) => _httpReq(url, Object.assign({}, opts || {}, { method: "DELETE" })),
+  };
+
   globalThis.__dropbear_fmt = fmt;
 })();
 "#;
@@ -854,6 +947,75 @@ pub fn execute_qjs_streaming(
             }),
         );
 
+        let _ = globals.set(
+            "__host_net_resolve",
+            Function::new(ctx.clone(), |host: String| match crate::qjs_net::dns_resolve(&host) {
+                Ok(list) => ok_str(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())),
+                Err(e) => err_str(e),
+            }),
+        );
+        let _ = globals.set(
+            "__host_net_tcp_ping",
+            Function::new(ctx.clone(), |host: String, port: i32, timeout_ms: i32| {
+                if !(1..=65535).contains(&port) {
+                    return false;
+                }
+                crate::qjs_net::tcp_ping(&host, port as u16, timeout_ms.max(50) as u64)
+            }),
+        );
+        let _ = globals.set(
+            "__host_net_tcp_request",
+            Function::new(
+                ctx.clone(),
+                |host: String, port: i32, payload_b64: String, timeout_ms: i32, max_bytes: i32, shutdown_write: bool| {
+                    if !(1..=65535).contains(&port) {
+                        return err_str("invalid tcp port");
+                    }
+                    match crate::qjs_net::tcp_request(
+                        &host,
+                        port as u16,
+                        &payload_b64,
+                        timeout_ms.max(50) as u64,
+                        max_bytes.max(1) as usize,
+                        shutdown_write,
+                    ) {
+                        Ok(b64) => ok_str(b64),
+                        Err(e) => err_str(e),
+                    }
+                },
+            ),
+        );
+        let _ = globals.set(
+            "__host_net_udp_send",
+            Function::new(
+                ctx.clone(),
+                |host: String, port: i32, payload_b64: String, timeout_ms: i32, wait_reply: bool| {
+                    if !(1..=65535).contains(&port) {
+                        return err_str("invalid udp port");
+                    }
+                    match crate::qjs_net::udp_send(
+                        &host,
+                        port as u16,
+                        &payload_b64,
+                        timeout_ms.max(50) as u64,
+                        wait_reply,
+                    ) {
+                        Ok(json_str) => ok_str(json_str),
+                        Err(e) => err_str(e),
+                    }
+                },
+            ),
+        );
+        let _ = globals.set(
+            "__host_http_request",
+            Function::new(ctx.clone(), |req_json: String| {
+                match crate::qjs_net::http_request_json(&req_json) {
+                    Ok(resp_json) => ok_str(resp_json),
+                    Err(e) => err_str(e),
+                }
+            }),
+        );
+
         let args_json =
             serde_json::to_string(&parsed.script_args).unwrap_or_else(|_| "[]".to_string());
         let _ = globals.set("__host_args_json", args_json);
@@ -1089,5 +1251,95 @@ mod tests {
         let out = execute_qjs(&parsed, Vec::new(), &HashMap::new());
         assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "PROMISE=42");
+    }
+
+    #[test]
+    fn test_qjs_net_tcp_udp_and_http() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, UdpSocket};
+
+        let loop_ip = "127.0.0.1";
+        let tcp_srv = TcpListener::bind((loop_ip, 0)).unwrap();
+        let tcp_port = tcp_srv.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = tcp_srv.accept() {
+                    let mut buf = Vec::new();
+                    let _ = stream.read_to_end(&mut buf);
+                    if !buf.is_empty() {
+                        let _ = stream.write_all(b"ECHO:");
+                        let _ = stream.write_all(&buf);
+                    }
+                }
+            }
+        });
+
+        let udp_srv = UdpSocket::bind((loop_ip, 0)).unwrap();
+        let udp_port = udp_srv.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            if let Ok((n, from)) = udp_srv.recv_from(&mut buf) {
+                let mut reply = b"UDP:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = udp_srv.send_to(&reply, from);
+            }
+        });
+
+        let http_srv = TcpListener::bind((loop_ip, 0)).unwrap();
+        let http_port = http_srv.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = http_srv.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("POST ") {
+                        r#"{"method":"POST","ok":true}"#
+                    } else {
+                        r#"{"method":"GET","msg":"你好HTTP"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Test: qjs\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let base_url = format!("{}://{}:{}", "http", loop_ip, http_port);
+        let code = format!(
+            r#"
+            const ips = net.resolve('{ip}');
+            const pingOk = net.tcpPing('{ip}', {tcp_port}, 2000);
+            const tcpRes = net.tcpRequest('{ip}', {tcp_port}, 'hello_tcp');
+            const udpRes = net.udpSend('{ip}', {udp_port}, 'hello_udp');
+            const g = http.get('{base}/hello');
+            const p = http.post('{base}/submit', {{ a: 1 }});
+            print([
+                ips[0],
+                pingOk,
+                tcpRes,
+                udpRes.text,
+                g.status,
+                g.headers['x-test'],
+                g.json().msg,
+                p.status,
+                p.json().method
+            ].join('|'));
+            "#,
+            ip = loop_ip,
+            tcp_port = tcp_port,
+            udp_port = udp_port,
+            base = base_url
+        );
+        let parsed = parse_qjs_args(&["-e".to_string(), code]).unwrap();
+        let out = execute_qjs(&parsed, Vec::new(), &HashMap::new());
+        assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "127.0.0.1|true|ECHO:hello_tcp|UDP:hello_udp|200|qjs|你好HTTP|200|POST"
+        );
     }
 }
