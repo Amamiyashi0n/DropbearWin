@@ -16,7 +16,7 @@ pub struct SessionInfo {
 }
 
 #[derive(Debug, Default)]
-struct SuArgs {
+struct RunasArgs {
     list_only: bool,
     admin: bool,
     in_session: bool,
@@ -31,11 +31,11 @@ struct SuArgs {
 
 pub fn usage_text() -> &'static str {
     "Usage:\n\
-  su --list                                                      List logged-on Windows user sessions (JSON)\n\
-  su [--admin] [--in-session] [--detach] [--log <f>] <user> <c>  Run silently as logged-on user\n\
-  su [--admin] [--in-session] [--detach] [--log <f>] --active <c> Run silently as active logged-on user\n\
-  su [--admin] [--detach] [--log <f>] --session <id> <c>         Run silently inside specific WTS session ID\n\
-  su [--admin] [--detach] [--log <f>] -p <pwd> <user> <c>        Force-logon local user/Administrator\n\
+  runas-user --list                                                      List logged-on Windows user sessions (JSON)\n\
+  runas-user [--admin] [--in-session] [--detach] [--log <f>] <user> <c>  Run silently as logged-on user\n\
+  runas-user [--admin] [--in-session] [--detach] [--log <f>] --active <c> Run silently as active logged-on user\n\
+  runas-user [--admin] [--detach] [--log <f>] --session <id> <c>         Run silently inside specific WTS session ID\n\
+  runas-user [--admin] [--detach] [--log <f>] -p <pwd> <user> <c>        Force-logon local user/Administrator\n\
   bg [--log <f>] [--active|--user <u|id>|--admin|--in-session] <cmd...>  Launch detached silent background process\n"
 }
 
@@ -81,15 +81,15 @@ fn split_first_token(s: &str) -> Option<(String, &str)> {
     Some((tok, rest))
 }
 
-fn parse_su_command(line: &str) -> Result<SuArgs, String> {
+fn parse_runas_command(line: &str) -> Result<RunasArgs, String> {
     let mut rest = line.trim();
-    // Skip leading `su` or `runas-user`
+    // Skip leading `runas-user`
     if let Some((head, tail)) = split_first_token(rest) {
-        if head.eq_ignore_ascii_case("su") || head.eq_ignore_ascii_case("runas-user") {
+        if head.eq_ignore_ascii_case("runas-user") {
             rest = tail;
         }
     }
-    let mut out = SuArgs::default();
+    let mut out = RunasArgs::default();
     while let Some((tok, next)) = split_first_token(rest) {
         match tok.as_str() {
             "-h" | "--help" => return Err(usage_text().to_string()),
@@ -116,16 +116,16 @@ fn parse_su_command(line: &str) -> Result<SuArgs, String> {
             }
             "--log" => {
                 let (val, n2) =
-                    split_first_token(next).ok_or_else(|| "su: missing value for --log".to_string())?;
+                    split_first_token(next).ok_or_else(|| "runas-user: missing value for --log".to_string())?;
                 out.log_path = Some(val);
                 rest = n2;
             }
             "--session" => {
                 let (val, n2) = split_first_token(next)
-                    .ok_or_else(|| "su: missing value for --session".to_string())?;
+                    .ok_or_else(|| "runas-user: missing value for --session".to_string())?;
                 let id: u32 = val
                     .parse()
-                    .map_err(|_| format!("su: invalid session id '{}'", val))?;
+                    .map_err(|_| format!("runas-user: invalid session id '{}'", val))?;
                 out.session_id = Some(id);
                 out.in_session = true;
                 rest = n2;
@@ -133,12 +133,12 @@ fn parse_su_command(line: &str) -> Result<SuArgs, String> {
             }
             "-p" | "--password" => {
                 let (val, n2) = split_first_token(next)
-                    .ok_or_else(|| "su: missing value for -p/--password".to_string())?;
+                    .ok_or_else(|| "runas-user: missing value for -p/--password".to_string())?;
                 out.password = Some(val);
                 rest = n2;
             }
             _ if tok.starts_with('-') => {
-                return Err(format!("su: unknown option '{}'\n{}", tok, usage_text()));
+                return Err(format!("runas-user: unknown option '{}'\n{}", tok, usage_text()));
             }
             _ => {
                 out.user = Some(tok);
@@ -152,22 +152,22 @@ fn parse_su_command(line: &str) -> Result<SuArgs, String> {
     }
     out.command = rest.trim().to_string();
     if out.command.is_empty() {
-        return Err(format!("su: missing command\n{}", usage_text()));
+        return Err(format!("runas-user: missing command\n{}", usage_text()));
     }
     if !out.active && out.session_id.is_none() && out.user.is_none() {
-        return Err(format!("su: missing target user or --active/--session\n{}", usage_text()));
+        return Err(format!("runas-user: missing target user or --active/--session\n{}", usage_text()));
     }
     Ok(out)
 }
 
-fn parse_bg_command(line: &str) -> Result<SuArgs, String> {
+fn parse_bg_command(line: &str) -> Result<RunasArgs, String> {
     let mut rest = line.trim();
     if let Some((head, tail)) = split_first_token(rest) {
         if head.eq_ignore_ascii_case("bg") {
             rest = tail;
         }
     }
-    let mut out = SuArgs {
+    let mut out = RunasArgs {
         detach: true,
         ..Default::default()
     };
@@ -227,8 +227,8 @@ fn parse_bg_command(line: &str) -> Result<SuArgs, String> {
     Ok(out)
 }
 
-pub fn run_su_command(line: &str) -> RunasOutput {
-    let args = match parse_su_command(line) {
+pub fn run_runas_command(line: &str) -> RunasOutput {
+    let args = match parse_runas_command(line) {
         Ok(a) => a,
         Err(msg) => {
             return RunasOutput {
@@ -260,7 +260,7 @@ pub fn run_su_command(line: &str) -> RunasOutput {
             }
             Err(e) => RunasOutput {
                 stdout: Vec::new(),
-                stderr: format!("su: {}\n", e).into_bytes(),
+                stderr: format!("runas-user: {}\n", e).into_bytes(),
                 exit_code: 1,
             },
         };
@@ -365,10 +365,10 @@ pub fn list_sessions() -> Result<Vec<SessionInfo>, String> {
 }
 
 #[cfg(not(windows))]
-fn execute_with_args(_args: &SuArgs) -> RunasOutput {
+fn execute_with_args(_args: &RunasArgs) -> RunasOutput {
     RunasOutput {
         stdout: Vec::new(),
-        stderr: b"su/bg is only supported on Windows\n".to_vec(),
+        stderr: b"runas-user/bg is only supported on Windows\n".to_vec(),
         exit_code: 1,
     }
 }
@@ -492,7 +492,7 @@ pub fn list_sessions() -> Result<Vec<SessionInfo>, String> {
 }
 
 #[cfg(windows)]
-fn resolve_target_token(args: &SuArgs) -> Result<Option<windows_sys::Win32::Foundation::HANDLE>, String> {
+fn resolve_target_token(args: &RunasArgs) -> Result<Option<windows_sys::Win32::Foundation::HANDLE>, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
     use windows_sys::Win32::Security::{
         DuplicateTokenEx, GetTokenInformation, LogonUserW, SecurityImpersonation, TokenLinkedToken,
@@ -651,7 +651,7 @@ fn quote_cmd_arg(s: &str) -> String {
 }
 
 #[cfg(windows)]
-fn execute_with_args(args: &SuArgs) -> RunasOutput {
+fn execute_with_args(args: &RunasArgs) -> RunasOutput {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, SetHandleInformation, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT,
         INVALID_HANDLE_VALUE,
@@ -774,7 +774,7 @@ fn execute_with_args(args: &SuArgs) -> RunasOutput {
                 if let Some(tok) = token_opt { CloseHandle(tok); }
                 return RunasOutput {
                     stdout: Vec::new(),
-                    stderr: format!("su: CreatePipe failed: error {}\n", err).into_bytes(),
+                    stderr: format!("runas-user: CreatePipe failed: error {}\n", err).into_bytes(),
                     exit_code: 1,
                 };
             }
@@ -1034,5 +1034,25 @@ fn desktop_launch_win(
             format!("{}\\{}", sinfo.domain, sinfo.username)
         };
         Ok((pid, target_sid, owner))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_runas_command() {
+        let a = parse_runas_command("runas-user --list").unwrap();
+        assert!(a.list_only);
+
+        let b = parse_runas_command("runas-user --admin --active whoami /groups").unwrap();
+        assert!(b.admin && b.active && b.command == "whoami /groups");
+
+        let c = parse_runas_command("runas-user --session 2 echo hi").unwrap();
+        assert_eq!(c.session_id, Some(2));
+        assert!(c.in_session);
+        assert_eq!(c.command, "echo hi");
     }
 }

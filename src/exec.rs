@@ -108,6 +108,10 @@ fn split_args(line: &str) -> Vec<String> {
     args
 }
 
+fn is_runas_user_command(trimmed: &str) -> bool {
+    trimmed == "runas-user" || trimmed.starts_with("runas-user ")
+}
+
 pub async fn run_exec(
     channel_id: ChannelId,
     handle: Handle,
@@ -185,18 +189,14 @@ pub async fn run_exec(
         return;
     }
 
-    // 1b. Built-in `su` / `runas-user` and `bg` commands
-    if trimmed == "su"
-        || trimmed.starts_with("su ")
-        || trimmed == "runas-user"
-        || trimmed.starts_with("runas-user ")
-    {
+    // 1b. Built-in `runas-user` and `bg` commands
+    if is_runas_user_command(trimmed) {
         let cmd_owned = trimmed.to_string();
-        let res = tokio::task::spawn_blocking(move || win_runas::run_su_command(&cmd_owned))
+        let res = tokio::task::spawn_blocking(move || win_runas::run_runas_command(&cmd_owned))
             .await
             .unwrap_or_else(|_| win_runas::RunasOutput {
                 stdout: Vec::new(),
-                stderr: b"su: worker panicked\n".to_vec(),
+                stderr: b"runas-user: worker panicked\n".to_vec(),
                 exit_code: 1,
             });
         for chunk in res.stdout.chunks(32768) {
@@ -465,5 +465,14 @@ mod tests {
     fn test_split_args_quotes_and_utf8() {
         let args = split_args(r#"wsl-bash -c "echo 'hello 中文' && pwd""#);
         assert_eq!(args, vec!["wsl-bash", "-c", "echo 'hello 中文' && pwd"]);
+    }
+
+    #[test]
+    fn test_runas_user_dispatch_rejects_su() {
+        assert!(is_runas_user_command("runas-user"));
+        assert!(is_runas_user_command("runas-user --list"));
+        assert!(is_runas_user_command("runas-user --active whoami"));
+        assert!(!is_runas_user_command("su"));
+        assert!(!is_runas_user_command("su --list"));
     }
 }

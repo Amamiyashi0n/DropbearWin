@@ -1,6 +1,6 @@
 # DropbearWin (`next` — Pure Rust)
 
-`DropbearWin` (`next` 分支) 是使用 **纯 Rust**（`russh` + `tokio` + `windows-sys`）完全重写的原生 Windows x64 SSH2 / SFTP v3 服务端，移除了旧版 C Dropbear 与 QuickJS-ng（`qjs`）依赖，同时保持对既有账号格式、Agent 自发现协议、`dropbear-exec-v1`（DBX1/DBX2）子系统、Windows SCM 服务、`su`/`bg`/`--desktop-launch` 以及 `wsl-bridge`（Rust-mux）的兼容。
+`DropbearWin` (`next` 分支) 是使用 **纯 Rust**（`russh` + `tokio` + `windows-sys`）完全重写的原生 Windows x64 SSH2 / SFTP v3 服务端，移除了旧版 C Dropbear 与 QuickJS-ng（`qjs`）依赖，同时保持对既有账号格式、Agent 自发现协议、`dropbear-exec-v1`（DBX1/DBX2）子系统、Windows SCM 服务、`runas-user`/`bg`/`--desktop-launch` 以及 `wsl-bridge`（Rust-mux）的兼容。
 
 ---
 
@@ -16,7 +16,7 @@
   - **Windows SCM 服务**：内置 `--service [name]`、`--install-autostart`、`--uninstall`、`--service-name`。
   - **实时注册表 `PATH` 刷新**：每次命令执行动态合并 `HKLM` 与 `HKCU` 环境变量 `Path`。
   - **长命令自动暂存**：超过 7.5 KB 的 `cmd`/`powershell` 命令自动落盘至临时脚本执行，绕过 Windows `cmd.exe` 8 KB 命令行上限。
-  - **静默用户切换与脱离启动**：内置 `su`（`--list`、`--active`、`--session <id>`、`--admin`/`--elevated`、`--in-session`、`-p <pwd>`）、`bg`（`CREATE_BREAKAWAY_FROM_JOB`，断连不退出并返回 JSON `pid`）及本地 `--desktop-launch`。
+  - **静默用户切换与脱离启动**：内置 `runas-user`（`--list`、`--active`、`--session <id>`、`--admin`/`--elevated`、`--in-session`、`-p <pwd>`）、`bg`（`CREATE_BREAKAWAY_FROM_JOB`，断连不退出并返回 JSON `pid`）及本地 `--desktop-launch`。
   - **结构化执行子系统**：内置 `dropbear-exec-v1`（兼容 DBX1 与 Base64 编码的 DBX2，支持原始二进制 `stdin` 透传），与 `tools/dropbear_mcp.py` / `tools/windows_exec.py` 无缝配合。
 - **内嵌 Agent 自发现与 Skill**：
   - 编译期直接通过 `include_str!` 内嵌 `SKILL.md`、`wsl-bridge` `SKILL.md` 与 `agent-mcp.json`，启动时自动原子释放到同目录（`publish_bundle()`）并生成 `bundle-manifest.json`。
@@ -70,8 +70,8 @@ ssh user@windows-host sysinfo
 ssh user@windows-host toolsinfo
 
 # 用户切换与后台脱离进程
-ssh user@windows-host su --list
-ssh user@windows-host su --active whoami
+ssh user@windows-host runas-user --list
+ssh user@windows-host runas-user --active whoami
 ssh user@windows-host bg --log C:\Windows\Temp\job.log cmd /c "echo ok"
 
 # WSL1/WSL2 直通（需配套部署 wsl-bridge.exe）
@@ -133,8 +133,8 @@ Windows 侧也可通过 `scripts/build-via-wsl.ps1` 委托 WSL 执行构建；�
 | `src/sftp.rs` | 原生异步 SFTP v3 子系统 |
 | `src/scp.rs` | 原生 Legacy SCP（`scp -t`/`-f`/`-r`）文件与递归目录传输 |
 | `src/dbx.rs` | `dropbear-exec-v1`（DBX1/DBX2）结构化执行子系统 |
-| `src/exec.rs` | 命令执行、>7.5 KB 暂存、`su`/`bg`/`wsl-bridge` 直通 |
-| `src/win_runas.rs` | `su` / `bg` / `--desktop-launch` Windows 令牌与会话引擎 |
+| `src/exec.rs` | 命令执行、>7.5 KB 暂存、`runas-user`/`bg`/`wsl-bridge` 直通 |
+| `src/win_runas.rs` | `runas-user` / `bg` / `--desktop-launch` Windows 令牌与会话引擎 |
 | `src/service.rs` | Windows SCM 服务生命周期与安装/卸载 |
 | `src/agent.rs` / `src/agent-mcp.json` | 内嵌 Skill、发现横幅与 `__dropbear_win_*` 接口 |
 | `src/sysinfo.rs` | 注册表实时 `PATH` 刷新、工具发现与系统信息查询 |

@@ -56,7 +56,7 @@ jobs:
               "",
               "### Highlights",
               "- **100% Pure Rust Core (`russh` + `tokio` + `windows-sys`)**: Replaces the legacy C Dropbear/QuickJS codebase with a memory-safe, async Rust SSH2/SFTP v3 server.",
-              "- **Drop-in Compatibility**: Compatible with existing PBKDF2-HMAC-SHA256 `account` files, `authorized_keys`, `dropbear-exec-v1` (DBX1/DBX2), Windows SCM service (`--service` / `--install-autostart` / `--uninstall`), `su` / `bg` / `--desktop-launch`, and live Registry `PATH` refresh.",
+              "- **Drop-in Compatibility**: Compatible with existing PBKDF2-HMAC-SHA256 `account` files, `authorized_keys`, `dropbear-exec-v1` (DBX1/DBX2), Windows SCM service (`--service` / `--install-autostart` / `--uninstall`), `runas-user` / `bg` / `--desktop-launch`, and live Registry `PATH` refresh.",
               "- **Built-in Agent Discovery & Skills**: Embeds `SKILL.md`, `wsl-bridge` `SKILL.md`, and `agent-mcp.json` directly into the binary with `__dropbear_win_probe__`, `__dropbear_win_guide__`, `__dropbear_win_skill__`, `__dropbear_win_manifest__`, and `__dropbear_win_mcp__`.",
               "- **Zero-Dependency Rust-Mux `wsl-bridge.exe`**: Companion WSL1/WSL2 bridge with embedded static `x86_64-unknown-linux-musl` Linux broker (zero Python/Perl in WSL).",
               "",

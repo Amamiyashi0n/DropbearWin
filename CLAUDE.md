@@ -1,6 +1,6 @@
 # DropbearWin (`next`) — Agent Operational Guide (Codex CLI / Claude Code)
 
-DropbearWin (`next` branch) is a **100% pure Rust** native Windows x64 SSH2 / SFTP v3 server (`russh` + `tokio` + `windows-sys`) with silent user switching (`su`), detached background launcher (`bg`), desktop session launcher (`--desktop-launch`), structured `dropbear-exec-v1` (DBX1/DBX2) subsystem, embedded Agent Discovery & Skills, and a companion zero-dependency **Rust-mux `wsl-bridge`** (`vendor/wsl-bridge`) for WSL1 & WSL2.
+DropbearWin (`next` branch) is a **100% pure Rust** native Windows x64 SSH2 / SFTP v3 server (`russh` + `tokio` + `windows-sys`) with silent user switching (`runas-user`), detached background launcher (`bg`), desktop session launcher (`--desktop-launch`), structured `dropbear-exec-v1` (DBX1/DBX2) subsystem, embedded Agent Discovery & Skills, and a companion zero-dependency **Rust-mux `wsl-bridge`** (`vendor/wsl-bridge`) for WSL1 & WSL2.
 
 > **Important (`next` branch change):** Legacy C Dropbear and embedded QuickJS-ng (`qjs`) have been removed (`__dropbear_win_probe__` reports `"implementation": "rust-next"` and `"qjs": false`). Do **not** invoke `qjs` on `next`-branch hosts; use **SFTP v3**, **`dropbear-exec-v1` (DBX2)**, or **`wsl-bridge` / `wsl-bash`** instead.
 
@@ -21,7 +21,7 @@ DropbearWin (`next` branch) is a **100% pure Rust** native Windows x64 SSH2 / SF
 3. **Windows-native operations**:
    - Use **SFTP v3** (`sftp`) for binary and multiline file transfers (avoids `cmd.exe` / PowerShell quoting hazards).
    - Use **`dropbear-exec-v1` (DBX2)** (via `tools/windows_exec.py` or `dropbear_exec` MCP tool) for structured UTF-8 argv/env + raw binary stdin execution without shell escaping.
-   - Use `su --list`, `su --active <cmd>`, `su [--admin] [--in-session] <user> <cmd>`, `su --session <id> <cmd>`, or `su -p <pwd> <user> <cmd>` when running commands that require an interactive desktop user session or `HKCU` registry hive.
+   - Use `runas-user --list`, `runas-user --active <cmd>`, `runas-user [--admin] [--in-session] <user> <cmd>`, `runas-user --session <id> <cmd>`, or `runas-user -p <pwd> <user> <cmd>` when running commands that require an interactive desktop user session or `HKCU` registry hive.
    - Use `bg [--log <file>] [--active|--user <u|id>|--admin|--in-session] <cmd>` for long-running processes that must survive SSH disconnect (returns `{"detached":true,"pid":...}`).
    - Commands longer than 7.5 KB are automatically staged to temporary scripts to bypass the 8 KB `cmd.exe` limit.
 
@@ -34,8 +34,8 @@ DropbearWin (`next` branch) is a **100% pure Rust** native Windows x64 SSH2 / SF
   - `account.rs` — PBKDF2-HMAC-SHA256 `account.conf` (and legacy `account`), `authorized_keys`, Ed25519 hostkey, KDF concurrency semaphore.
   - `sftp.rs` — Native async SFTP v3 server with Windows path normalization (`/C:/...` and `C:\...`).
   - `dbx.rs` — `dropbear-exec-v1` (DBX1 & DBX2 Base64) structured execution subsystem.
-  - `exec.rs` — Command dispatch, >7.5 KB script staging, `su`/`bg`/`wsl-bridge`/`wsl-bash` pass-through.
-  - `win_runas.rs` — WTS session enumeration, `su`, `bg` (`CREATE_BREAKAWAY_FROM_JOB`), and `--desktop-launch`.
+  - `exec.rs` — Command dispatch, >7.5 KB script staging, `runas-user`/`bg`/`wsl-bridge`/`wsl-bash` pass-through.
+  - `win_runas.rs` — WTS session enumeration, `runas-user`, `bg` (`CREATE_BREAKAWAY_FROM_JOB`), and `--desktop-launch`.
   - `service.rs` — Windows SCM service runner and `--install-autostart` / `--uninstall`.
   - `agent.rs` & `agent-mcp.json` — Embedded `SKILL.md`, `wsl-bridge` `SKILL.md`, banner, probe, guide, and manifest.
   - `sysinfo.rs` — Live Registry `HKLM`+`HKCU` `PATH` merge, tool discovery, `uname`/`sysinfo`/`cpuinfo`/`meminfo`/`diskinfo`/`toolsinfo`.
@@ -60,7 +60,7 @@ Outputs `dist/dropbear-win-x64.exe`, `dist/wsl-bridge.exe`, and `dist/build-mani
 # Reuse existing C:\ProgramData\DropbearWinccount.conf on port 22222
 .\dist\dropbear-win-x64.exe -p 22222 -b 127.0.0.1 --data-dir C:\ProgramData\DropbearWin
 ```
-Verify password auth, `__dropbear_win_probe__`, `su --list`, `su --active`, `bg`, `wsl-bash`, `dropbear-exec-v1` (DBX2), and SFTP v3 (`sftp -o BatchMode=no -P 22222`).
+Verify password auth, `__dropbear_win_probe__`, `runas-user --list`, `runas-user --active`, `bg`, `wsl-bash`, `dropbear-exec-v1` (DBX2), and SFTP v3 (`sftp -o BatchMode=no -P 22222`).
 
 ### Release Pipeline
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which compiles `dropbear-win-x64.exe` and `wsl-bridge.exe` inside `debian:trixie` and publishes the GitHub Release.

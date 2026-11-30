@@ -49,7 +49,7 @@ Server capabilities:\r\n\
   - Long commands: up to 64 KB per SSH exec (automatically bypasses Windows 8 KB cmd.exe limit)\r\n\
 {}\
   - Live PATH: System + User PATH refreshed automatically on every connection\r\n\
-  - User switch: `su --list`, `su [--admin] [--in-session] <user|--active> <cmd>`, `su --session <id> <cmd>`, or `su -p <pwd> <user> <cmd>`\r\n\
+  - User switch: `runas-user --list`, `runas-user [--admin] [--in-session] <user|--active> <cmd>`, `runas-user --session <id> <cmd>`, or `runas-user -p <pwd> <user> <cmd>`\r\n\
   - Detached background: `bg [--log <file>] [--active|--user <u|id>|--admin|--in-session] <cmd>` (survives SSH disconnect, returns JSON pid)\r\n\
   - Structured exec subsystem: `dropbear-exec-v1` (DBX1 & DBX2)\r\n\
 Available tools on this host:\r\n\

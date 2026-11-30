@@ -227,7 +227,7 @@ class Remote(SessionRemote):
         if not isinstance(command, str) or not command.strip() or "\0" in command:
             raise ValueError("command must be nonempty text without NUL")
         if len(command.encode("utf-8")) > 14000:
-            raise ValueError("command exceeds su inline limit (14000 bytes)")
+            raise ValueError("command exceeds runas-user inline limit (14000 bytes)")
         if not 0 < timeout <= 300:
             raise ValueError("timeout must be between 0 and 300 seconds")
         codec = encoding or self.settings.encoding
@@ -247,7 +247,7 @@ class Remote(SessionRemote):
         if username and session_id is not None:
             raise ValueError("specify either username or session_id, not both")
         use_active = active or (username is None and session_id is None)
-        parts = ["su"]
+        parts = ["runas-user"]
         if admin:
             parts.append("--admin")
         if in_session and session_id is None and password is None:
@@ -271,7 +271,7 @@ class Remote(SessionRemote):
         su_command = " ".join(parts)
         context = self.probe()
         if not context.get("user_switch"):
-            raise RuntimeError("Upgrade the remote EXE to support user switching (su)")
+            raise RuntimeError("Upgrade the remote EXE to support user switching (runas-user)")
         return self.result(self.exchange(command=su_command, timeout=timeout), context, codec)
 
     def bg_start(self, command: str, username: str | None = None,
