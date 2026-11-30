@@ -19,6 +19,8 @@ use std::env;
 use std::path::Path;
 use std::process;
 
+const EMBEDDED_SKILL_MD: &str = include_str!("../skills/wsl-bridge/SKILL.md");
+
 fn print_usage() {
     eprintln!(
         "wsl-bridge {} - Direct pass-through bridge, boot daemon & MCP server for WSL1/WSL2 (pure-shell broker)\n\
@@ -30,6 +32,7 @@ Usage:\n\
   wsl-bridge exec [options] -- <cmd> [args...]     Direct binary pass-through\n\
   wsl-bridge path --to-linux|--to-win|--mixed <p>  Convert Windows <-> WSL path\n\
   wsl-bridge status [--distro D] [--user U]        UTF-8 JSON health status\n\
+  wsl-bridge skill | guide                         Print embedded Agent SKILL.md\n\
   wsl-bridge daemon [--distro D] [--user U]        High-priority pure-shell WSL1/WSL2 broker daemon\n\
   wsl-bridge keepalive [start|stop|status]         Manage lightweight pure-shell WSL keepalive\n\
   wsl-bridge mcp [--distro D] [--user U]           Run built-in stdio MCP server\n\
@@ -216,6 +219,10 @@ fn main() {
                     }
                 }
             }
+        }
+        "skill" | "guide" => {
+            print!("{}", EMBEDDED_SKILL_MD);
+            0
         }
         "status" | "health" => match parse_cfg_only(cfg, rest) {
             Ok(c) => {

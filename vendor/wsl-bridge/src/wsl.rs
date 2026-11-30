@@ -952,6 +952,9 @@ pub fn query_status(cfg: &Config) -> Value {
             ("ok", Value::Bool(bval.get("ok").and_then(|v| v.as_bool()).unwrap_or(true))),
             ("version", Value::Str(env!("CARGO_PKG_VERSION").to_string())),
             ("transport", Value::Str("broker".to_string())),
+            ("backend", Value::Str("rust-mux".to_string())),
+            ("skill_command", Value::Str("wsl-bridge skill".to_string())),
+            ("agent_hint", Value::Str("Run `wsl-bridge skill` for full Codex/Claude CLI usage, exec/bash/path/bg patterns, and MCP guidance.".to_string())),
             ("distro", Value::Str(cfg.distro.clone())),
             ("configured_user", Value::Str(cfg.user.clone())),
             ("effective_user", bval.get("effective_user").cloned().unwrap_or(Value::Str(String::new()))),
@@ -1044,6 +1047,8 @@ pub fn query_status(cfg: &Config) -> Value {
                     "keepalive_pid",
                     ka_pid.map(|p| Value::Int(p as i64)).unwrap_or(Value::Null),
                 ),
+                ("skill_command", Value::Str("wsl-bridge skill".to_string())),
+                ("agent_hint", Value::Str("Run `wsl-bridge skill` for full Codex/Claude CLI usage, exec/bash/path/bg patterns, and MCP guidance.".to_string())),
                 ("probe_duration_ms", Value::Int(res.duration_ms as i64)),
             ])
         }

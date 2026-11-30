@@ -32,6 +32,7 @@
 #include "win-agent-bundle.h"
 #define agent_skill dropbear_win_bundle_content("SKILL.md")
 #define agent_mcp dropbear_win_bundle_content("mcp.json")
+#define agent_wsl_skill dropbear_win_bundle_content("wsl-bridge-skill.md")
 
 static void agent_digest(const char *content, char hex[65]) {
 	hash_state state;
@@ -81,7 +82,16 @@ static int print_agent_manifest(void) {
 	print_json_string(path);
 	fputs(",\"bundle_directory\":", stdout);
 	print_json_string(directory);
+	if (agent_wsl_skill && agent_wsl_skill[0]) {
+		char wb_skill_hash[65];
+		agent_digest(agent_wsl_skill, wb_skill_hash);
+		fprintf(stdout, ",\"wsl_bridge_skill_sha256\":\"%s\",\"wsl_bridge_skill_path\":", wb_skill_hash);
+		snprintf(path, sizeof(path), "%s\\wsl-bridge-skill.md", directory);
+		print_json_string(path);
+		fputs(",\"wsl_bridge_skill_command\":\"wsl-bridge skill\"", stdout);
+	}
 	fputs(",\"manifest_command\":\"__dropbear_win_manifest__\","
+		"\"guide_command\":\"__dropbear_win_guide__\","
 		"\"skill_command\":\"__dropbear_win_skill__\",\"mcp_command\":\"__dropbear_win_mcp__\","
 		"\"refresh\":\"Check on every connection; reload skill/MCP content when its SHA-256 changes\"}", stdout);
 	return 0;
@@ -105,14 +115,18 @@ int dropbear_win_agent_publish(void) {
 
 void dropbear_win_agent_banner(char *output, size_t size) {
 	char tools_summary[512];
-	char wsl_line[256] = "";
+	char wsl_line[384] = "";
+	char wsl_query[256] = "";
 	char wsl_distro[128] = "";
 	dropbear_win_format_tools_summary(tools_summary, sizeof(tools_summary), NULL);
 	if (dropbear_win_wsl_is_available()) {
 		dropbear_win_wsl_distro_utf8(wsl_distro, sizeof(wsl_distro));
 		snprintf(wsl_line, sizeof(wsl_line),
-			"  - Built-in WSL bridge (%s): `wsl-bridge <status|exec|bash|path|mcp>` or `wsl-bash -c \"<cmd>\"` (auto-loaded rust-mux WSL1/WSL2, zero Python/Perl, ~1-27ms)\r\n",
+			"  - Built-in WSL bridge (%s): `wsl-bridge <status|exec|bash|path|skill|mcp>` or `wsl-bash -c \"<cmd>\"` (auto-loaded rust-mux WSL1/WSL2, zero Python/Perl, ~1-27ms)\r\n",
 			wsl_distro[0] ? wsl_distro : "WSL");
+		snprintf(wsl_query, sizeof(wsl_query),
+			"  ssh HOST wsl-bridge status           (live WSL user/sudo/tools/mounts JSON)\r\n"
+			"  ssh HOST wsl-bridge skill            (embedded wsl-bridge SKILL.md — read for Linux/WSL usage)\r\n");
 	}
 	snprintf(output, size,
 		"\r\n[DropbearWin Agent discovery]\r\n"
@@ -126,13 +140,16 @@ void dropbear_win_agent_banner(char *output, size_t size) {
 		"  - Detached background: `bg [--log <file>] [--active|--user <u|id>|--admin|--in-session] <cmd>` (survives SSH disconnect, returns JSON pid)\r\n"
 		"Available tools on this host:\r\n"
 		"  %s\r\n"
-		"Read-only diagnostic commands (same SSH host/user/port):\r\n"
-		"  ssh HOST toolsinfo                   (JSON absolute paths of discovered tools)\r\n"
-		"  ssh HOST sysinfo                     (OS, CPU, memory, disk summary)\r\n"
+		"Embedded Agent Skills & query commands (AI agents: query these first before planning work):\r\n"
+		"  ssh HOST __dropbear_win_guide__      (authoritative embedded DropbearWin + WSL agent guide)\r\n"
+		"  ssh HOST __dropbear_win_skill__      (full embedded DropbearWin SKILL.md)\r\n"
+		"%s"
 		"  ssh HOST __dropbear_win_probe__      (JSON capabilities, Windows token/session, and tools)\r\n"
-		"  ssh HOST __dropbear_win_manifest__   (Skill/MCP file paths and SHA-256)\r\n\r\n",
+		"  ssh HOST __dropbear_win_manifest__   (embedded SKILL.md / wsl-bridge-skill.md / mcp.json paths & SHA-256)\r\n"
+		"  ssh HOST toolsinfo / sysinfo         (discovered tool paths / OS, CPU, memory, disk summary)\r\n\r\n",
 		wsl_line,
-		tools_summary[0] ? tools_summary : "qjs (embedded)");
+		tools_summary[0] ? tools_summary : "qjs (embedded)",
+		wsl_query);
 }
 
 static int print_agent_probe(void) {
@@ -176,10 +193,13 @@ static int print_agent_probe(void) {
 		fprintf(stdout, "\"wsl_bridge\":%s,\"wsl_bridge_embedded\":%s,",
 			wsl_avail ? "true" : "false",
 			dropbear_win_wsl_has_embedded() ? "true" : "false");
-		if (wsl_avail && dropbear_win_wsl_distro_utf8(wsl_distro, sizeof(wsl_distro))) {
-			fputs("\"wsl_distro\":", stdout);
-			print_json_string(wsl_distro);
-			fputc(',', stdout);
+		if (wsl_avail) {
+			fputs("\"wsl_bridge_skill_command\":\"wsl-bridge skill\",", stdout);
+			if (dropbear_win_wsl_distro_utf8(wsl_distro, sizeof(wsl_distro))) {
+				fputs("\"wsl_distro\":", stdout);
+				print_json_string(wsl_distro);
+				fputc(',', stdout);
+			}
 		}
 	}
 	fputs("\"tools\":", stdout);
@@ -221,6 +241,9 @@ static int print_agent_guide(void) {
 		"```text\n"
 		"ssh user@host __dropbear_win_probe__\n"
 		"ssh user@host __dropbear_win_guide__\n"
+		"ssh user@host __dropbear_win_skill__\n"
+		"ssh user@host wsl-bridge status\n"
+		"ssh user@host wsl-bridge skill\n"
 		"```\n\n"
 		"The probe is versioned JSON. This guide is versioned Markdown intended to be loaded like a remote skill before planning Windows work.\n\n"
 		"## Execution rules\n\n", stdout);
@@ -247,6 +270,12 @@ static int print_agent_guide(void) {
 		"dropbear_session_ui lists windows and sends explicitly targeted focus/click/text/key actions on an unlocked desktop. "
 		"dropbear_session_worker_start/call/stop provides a persistent, user-token queue over SSH/SFTP. Select session_id or username; ambiguous usernames require an explicit Session ID. "
 		"The worker uses the selected user's profile/environment, not the SSH SYSTEM token. Ordinary dropbear_exec commands still use the SSH token.\n\n"
+		"## Embedded wsl-bridge (WSL1 & WSL2 Rust-Mux)\n\n"
+		"When `wsl_bridge` is `true` in `__dropbear_win_probe__`, DropbearWin automatically supervises a zero-dependency Rust-mux broker (`C:\\ProgramData\\wsl-bridge\\broker.json`, no Python/Perl required in WSL, default `--user auto` uses the distro DefaultUid).\n"
+		"- Always query `ssh user@host wsl-bridge status` to inspect `effective_user`, `sudo_nopasswd`, `mounts`, and `tools`.\n"
+		"- Query `ssh user@host wsl-bridge skill` (or read `wsl-bridge-skill.md` listed in `__dropbear_win_manifest__`) for the full embedded `wsl-bridge` skill.\n"
+		"- Prefer `wsl-bridge exec [--cwd <dir>] [--env K=V] [--sudo] -- <cmd> [args...]` for exact UTF-8/binary execution without `cmd.exe` escaping, and `wsl-bash -c \"<script>\"` for POSIX pipelines and multi-line scripts.\n"
+		"- MCP tools in `dropbear_mcp.py`: `dropbear_wsl_status`, `dropbear_wsl_exec`, `dropbear_wsl_bash`.\n\n"
 		"## Safety\n\n"
 		"Treat the effective Windows identity and token as the authority boundary. Confirm target paths and services before destructive changes, and do not expose account configuration or host private keys.\n", stdout);
 	return 0;

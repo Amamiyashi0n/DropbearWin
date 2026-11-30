@@ -19,6 +19,9 @@ def bundle_files():
         b"tools/dropbear_mcp.py", b"dropbear_mcp.py").replace(
         b"tools/requirements-mcp.txt", b"requirements-mcp.txt")
     files["agent-mcp.md"] = (ROOT / "docs/installed-agent-mcp.md").read_bytes()
+    wb_skill = ROOT / "vendor/wsl-bridge/skills/wsl-bridge/SKILL.md"
+    if wb_skill.is_file():
+        files["wsl-bridge-skill.md"] = wb_skill.read_bytes()
     files["mcp.json"] = (ROOT / "src/windows/agent-mcp.json").read_bytes()
     # Hash the shipped bytes, including the flattened Markdown references.
     manifest = {"schema_version": 1, "layout": "flat", "embedded": True,

@@ -556,6 +556,13 @@ pub fn run_mcp_server(cfg: &Config) -> i32 {
                             ("version", Value::Str(env!("CARGO_PKG_VERSION").to_string())),
                         ]),
                     ),
+                    (
+                        "instructions",
+                        Value::Str(
+                            "wsl-bridge provides zero-dependency Rust-mux access to WSL1/WSL2 (no Python/Perl required in WSL; --user auto uses distro DefaultUid). Call `wsl_status` first to inspect effective_user, sudo_nopasswd, mounts, and tools. Prefer `wsl_exec` for exact argv/binary/UTF-8 execution without shell quoting, `wsl_bash` for multi-line POSIX scripts/pipelines, `wsl_path` for Windows<->WSL path conversion, and `wsl_bg_start`/`wsl_bg_stop` for long-running Linux services. Run `wsl-bridge skill` via CLI for the full embedded agent skill."
+                                .to_string(),
+                        ),
+                    ),
                 ]);
                 if let Some(req_id) = id {
                     send_json(&stdout, framing, &rpc_ok(req_id, res));

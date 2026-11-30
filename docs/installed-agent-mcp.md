@@ -63,3 +63,9 @@ MCP 客户端通用配置示例（按实际下载位置替换绝对路径）：
 更多工具、编码和会话操作说明见 [mcp-reference.md](mcp-reference.md)。
 要安装 Skill 到客户端，可将 `SKILL.md` 和 `mcp-reference.md` 放到其
 `dropbear-win` Skill 文件夹中。安装目录布局中的相对链接已适配。
+
+同目录的 `SKILL.md` 与 `wsl-bridge-skill.md` 为内嵌 Agent Skill 指引；AI Agent（如 Codex CLI / Claude Code）也可通过 SSH 直接查询：
+- `ssh HOST __dropbear_win_guide__`（权威内嵌 Agent 上下文与操作规则）
+- `ssh HOST __dropbear_win_skill__`（完整 `SKILL.md`）
+- `ssh HOST __dropbear_win_manifest__`（所有内嵌 Skill/MCP 路径与 SHA-256）
+- `ssh HOST wsl-bridge skill` 与 `ssh HOST wsl-bridge status`（内嵌 `wsl-bridge` 技能指引与实时状态）

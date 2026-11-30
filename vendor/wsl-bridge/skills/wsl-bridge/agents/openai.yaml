@@ -1,0 +1,6 @@
+interface:
+  display_name: "WSL Bridge"
+  short_description: "Run fast lossless Linux/WSL1/WSL2 commands via Rust-mux wsl-bridge"
+  default_prompt: "Use $wsl-bridge to run Linux commands or scripts via wsl-bridge on this Windows host."
+policy:
+  allow_implicit_invocation: true
