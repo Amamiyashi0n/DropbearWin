@@ -165,8 +165,279 @@ fn map_io_err(e: &std::io::Error) -> u32 {
     }
 }
 
+fn is_system_temp_path(p: &Path) -> bool {
+    let lower = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('\\');
+    trimmed.ends_with("\\windows\\temp")
+        || trimmed.ends_with("\\windows\\systemtemp")
+        || trimmed.contains("\\system32\\config\\systemprofile")
+        || trimmed.contains("\\syswow64\\config\\systemprofile")
+}
+
+#[cfg(windows)]
+fn resolve_user_temp_dir() -> Option<PathBuf> {
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSActive, WTSConnected, WTSEnumerateSessionsW, WTSFreeMemory,
+        WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName, WTS_CURRENT_SERVER_HANDLE,
+        WTS_SESSION_INFOW,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        OsString::from_wide(std::slice::from_raw_parts(ptr, len))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn expand_env_vars(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if let Some(end) = input[i + 1..].find('%') {
+                    let var_name = &input[i + 1..i + 1 + end];
+                    if !var_name.is_empty() {
+                        if let Ok(val) = env::var(var_name) {
+                            out.push_str(&val);
+                            i = i + 1 + end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    }
+
+    unsafe fn profile_dir_from_token(tok: HANDLE) -> Option<PathBuf> {
+        type GetUserProfDirFn = unsafe extern "system" fn(HANDLE, *mut u16, *mut u32) -> i32;
+        let ue_w = to_wide("userenv.dll");
+        let ue = LoadLibraryExW(
+            ue_w.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if ue.is_null() {
+            return None;
+        }
+        let mut out: Option<PathBuf> = None;
+        if let Some(sym) = GetProcAddress(ue, b"GetUserProfileDirectoryW\0".as_ptr()) {
+            let get_dir: GetUserProfDirFn = std::mem::transmute(sym);
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            if get_dir(tok, buf.as_mut_ptr(), &mut len) != 0 && len > 1 {
+                let s = OsString::from_wide(&buf[..(len as usize).saturating_sub(1)])
+                    .to_string_lossy()
+                    .into_owned();
+                if !s.is_empty() {
+                    out = Some(PathBuf::from(s));
+                }
+            }
+        }
+        FreeLibrary(ue);
+        out
+    }
+
+    unsafe {
+        // 1. Prefer the active (or any logged-on) interactive user's profile Temp
+        let mut sessions_ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        if WTSEnumerateSessionsW(
+            WTS_CURRENT_SERVER_HANDLE,
+            0,
+            1,
+            &mut sessions_ptr,
+            &mut count,
+        ) != 0
+            && !sessions_ptr.is_null()
+        {
+            let slice = std::slice::from_raw_parts(sessions_ptr, count as usize);
+            let mut active_sid: Option<(u32, String)> = None;
+            let mut fallback_sid: Option<(u32, String)> = None;
+            for s in slice {
+                if s.SessionId == 0 {
+                    continue;
+                }
+                let mut uw: *mut u16 = std::ptr::null_mut();
+                let mut ub: u32 = 0;
+                if WTSQuerySessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    s.SessionId,
+                    WTSUserName,
+                    &mut uw,
+                    &mut ub,
+                ) == 0
+                    || uw.is_null()
+                {
+                    continue;
+                }
+                let uname = wide_ptr_to_string(uw);
+                WTSFreeMemory(uw as *mut c_void);
+                if uname.is_empty() {
+                    continue;
+                }
+                if s.State == WTSActive || s.State == WTSConnected {
+                    active_sid = Some((s.SessionId, uname));
+                    break;
+                }
+                if fallback_sid.is_none() {
+                    fallback_sid = Some((s.SessionId, uname));
+                }
+            }
+            WTSFreeMemory(sessions_ptr as *mut c_void);
+
+            if let Some((sid, uname)) = active_sid.or(fallback_sid) {
+                let mut tok: HANDLE = std::ptr::null_mut();
+                if WTSQueryUserToken(sid, &mut tok) != 0 && !tok.is_null() {
+                    let prof = profile_dir_from_token(tok);
+                    CloseHandle(tok);
+                    if let Some(pdir) = prof {
+                        let tdir = pdir.join("AppData").join("Local").join("Temp");
+                        let _ = fs::create_dir_all(&tdir);
+                        if tdir.is_dir() {
+                            return Some(tdir);
+                        }
+                    }
+                }
+                let guess = PathBuf::from(r"C:\Users")
+                    .join(&uname)
+                    .join("AppData")
+                    .join("Local")
+                    .join("Temp");
+                if guess.parent().map(|p| p.is_dir()).unwrap_or(false) {
+                    let _ = fs::create_dir_all(&guess);
+                    if guess.is_dir() {
+                        return Some(guess);
+                    }
+                }
+            }
+        }
+
+        // 2. Cold-boot fallback (no logged-on user): scan ProfileList for S-1-5-21-* user profiles
+        let plist_w = to_wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+        let mut plist: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, plist_w.as_ptr(), 0, KEY_READ, &mut plist) == 0 {
+            let mut idx: u32 = 0;
+            loop {
+                let mut sid_buf = [0u16; 128];
+                let mut sid_len = sid_buf.len() as u32;
+                if RegEnumKeyExW(
+                    plist,
+                    idx,
+                    sid_buf.as_mut_ptr(),
+                    &mut sid_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    break;
+                }
+                idx += 1;
+                let sid_str = OsString::from_wide(&sid_buf[..sid_len as usize])
+                    .to_string_lossy()
+                    .into_owned();
+                if !sid_str.starts_with("S-1-5-21-") {
+                    continue;
+                }
+                let mut pk: HKEY = std::ptr::null_mut();
+                if RegOpenKeyExW(plist, sid_buf.as_ptr(), 0, KEY_READ, &mut pk) == 0 {
+                    let name_w = to_wide("ProfileImagePath");
+                    let mut rtype: u32 = 0;
+                    let mut cb: u32 = 0;
+                    let mut found_path: Option<PathBuf> = None;
+                    if RegQueryValueExW(
+                        pk,
+                        name_w.as_ptr(),
+                        std::ptr::null_mut(),
+                        &mut rtype,
+                        std::ptr::null_mut(),
+                        &mut cb,
+                    ) == 0
+                        && cb > 0
+                        && (rtype == REG_SZ || rtype == REG_EXPAND_SZ)
+                    {
+                        let mut buf = vec![0u16; (cb as usize + 1) / 2];
+                        if RegQueryValueExW(
+                            pk,
+                            name_w.as_ptr(),
+                            std::ptr::null_mut(),
+                            &mut rtype,
+                            buf.as_mut_ptr() as *mut u8,
+                            &mut cb,
+                        ) == 0
+                        {
+                            while buf.last() == Some(&0) {
+                                buf.pop();
+                            }
+                            let mut s = OsString::from_wide(&buf).to_string_lossy().into_owned();
+                            if rtype == REG_EXPAND_SZ {
+                                s = expand_env_vars(&s);
+                            }
+                            if !s.is_empty() {
+                                found_path = Some(PathBuf::from(s));
+                            }
+                        }
+                    }
+                    RegCloseKey(pk);
+
+                    if let Some(pdir) = found_path {
+                        let local_app = pdir.join("AppData").join("Local");
+                        if local_app.is_dir() {
+                            let tdir = local_app.join("Temp");
+                            let _ = fs::create_dir_all(&tdir);
+                            if tdir.is_dir() {
+                                RegCloseKey(plist);
+                                return Some(tdir);
+                            }
+                        }
+                    }
+                }
+            }
+            RegCloseKey(plist);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn resolve_user_temp_dir() -> Option<PathBuf> {
+    None
+}
+
 pub fn default_transfer_dir() -> PathBuf {
-    let dir = env::temp_dir();
+    let env_tmp = env::temp_dir();
+    let is_sys = is_system_temp_path(&env_tmp)
+        || (cfg!(windows) && crate::sysinfo::runtime_security().session_id == 0);
+    let dir = if is_sys {
+        resolve_user_temp_dir().unwrap_or(env_tmp)
+    } else {
+        env_tmp
+    };
     let _ = fs::create_dir_all(&dir);
     let s = dir.to_string_lossy();
     let trimmed = s.trim_end_matches(|c| c == '\\' || c == '/');
@@ -573,5 +844,10 @@ mod tests {
         assert_eq!(normalize_win_path(".", &def), def);
         assert_eq!(normalize_win_path("~", &def), def);
         assert_eq!(normalize_win_path("upload.bin", &def), def.join("upload.bin"));
+        assert!(is_system_temp_path(Path::new(r"C:\Windows\TEMP")));
+        assert!(is_system_temp_path(Path::new(r"C:\Windows\SystemTemp")));
+        assert!(is_system_temp_path(Path::new(r"C:\WINDOWS\Temp\")));
+        assert!(is_system_temp_path(Path::new(r"C:\Windows\System32\config\systemprofile\AppData\Local\Temp")));
+        assert!(!is_system_temp_path(Path::new(r"C:\Users\Amamiya\AppData\Local\Temp")));
     }
 }

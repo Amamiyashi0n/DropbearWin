@@ -45,7 +45,7 @@ pub fn agent_banner() -> String {
         "\r\n[DropbearWin Agent discovery ({})]\r\n\
 Server capabilities:\r\n\
   - Runtime: Pure Rust SSH2/SFTP server (next branch, no embedded qjs)\r\n\
-  - File transfer: SFTP v3 (`sftp`) and SCP (`scp`) supported natively (default transfer dir: Windows temp dir)\r\n\
+  - File transfer: SFTP v3 (`sftp`) and SCP (`scp`) supported natively (default transfer dir: user AppData\\Local\\Temp)\r\n\
   - Long commands: up to 64 KB per SSH exec (automatically bypasses Windows 8 KB cmd.exe limit)\r\n\
 {}\
   - Live PATH: System + User PATH refreshed automatically on every connection\r\n\
