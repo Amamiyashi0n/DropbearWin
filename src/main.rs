@@ -7,6 +7,7 @@ mod service;
 mod sftp;
 mod sysinfo;
 mod win_runas;
+mod wsl;
 
 use account::AccountStore;
 use std::env;
@@ -27,6 +28,7 @@ Options:\n\
   --uninstall                    Stop and remove Windows SCM service\n\
   --service-name <name>          Override Windows SCM service name\n\
   --desktop-launch [opts] <cmd>  Launch program in interactive desktop user session\n\
+  --wsl-bridge [args...]         Run embedded wsl-bridge (supports --extract / --install-shims)\n\
   --dropbear-win-probe           Print Agent probe JSON and exit\n\
   --dropbear-win-guide           Print Agent guide Markdown and exit\n\
   --dropbear-win-skill           Print embedded SKILL.md and exit\n\
@@ -62,6 +64,10 @@ fn main() {
             }
             "--desktop-launch" => {
                 let code = win_runas::run_desktop_launch(&args[i + 1..]);
+                process::exit(code);
+            }
+            "--wsl-bridge" => {
+                let code = wsl::run_wsl_bridge_cli(&args[i + 1..]);
                 process::exit(code);
             }
             "--dropbear-win-probe" => {

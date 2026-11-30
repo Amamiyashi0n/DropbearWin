@@ -1,7 +1,7 @@
 use crate::account::AccountStore;
 use crate::dbx::{self, DbxEvent};
 use crate::exec::{self, StdinEvent};
-use crate::{agent, sftp};
+use crate::{agent, sftp, wsl::WslSupervisor};
 use russh::keys::ssh_key::PublicKey;
 use russh::server::{Auth, Handler, Msg, Server, Session};
 use russh::{Channel, ChannelId, CryptoVec};
@@ -316,10 +316,11 @@ where
         addr,
         accounts.data_dir.display()
     );
+    let wsl_supervisor = WslSupervisor::start();
     let mut server = DropbearServer { accounts, port };
     let running = server.run_on_socket(config, &listener);
     let shutdown_handle = running.handle();
-    tokio::select! {
+    let result = tokio::select! {
         res = running => {
             res.map_err(|e| format!("ssh server error: {}", e))
         }
@@ -327,7 +328,9 @@ where
             shutdown_handle.shutdown("service stop requested".to_string());
             Ok(())
         }
-    }
+    };
+    wsl_supervisor.stop();
+    result
 }
 
 pub async fn run_ssh_server(

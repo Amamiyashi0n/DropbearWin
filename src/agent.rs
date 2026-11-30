@@ -137,6 +137,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
             "creates_login": false
         },
         "wsl_bridge": wsl_avail,
+        "wsl_bridge_embedded": crate::wsl::has_embedded(),
         "tools": sysinfo::tools_json_value(),
         "agent_discovery": manifest_value(),
     });

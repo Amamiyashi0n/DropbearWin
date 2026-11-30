@@ -155,41 +155,15 @@ pub fn live_path() -> String {
 }
 
 pub fn find_wsl_bridge_exe() -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join("wsl-bridge.exe");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    for fixed in [
-        r"C:\Program Files\DropbearWin\wsl-bridge.exe",
-        r"C:\Program Files\wsl-bridge\wsl-bridge.exe",
-    ] {
-        let p = PathBuf::from(fixed);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    find_in_path("wsl-bridge.exe", &live_path())
+    crate::wsl::resolve_executable()
 }
 
 pub fn wsl_bridge_available() -> bool {
-    find_wsl_bridge_exe().is_some() && Path::new(r"C:\Windows\System32\wsl.exe").is_file()
+    crate::wsl::is_available()
 }
 
 pub fn wsl_distro_name() -> String {
-    if let Ok(text) = std::fs::read_to_string(r"C:\ProgramData\wsl-bridge\broker.json") {
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if let Some(d) = v.get("distro").and_then(|x| x.as_str()) {
-                if !d.is_empty() {
-                    return d.to_string();
-                }
-            }
-        }
-    }
-    env::var("WSL_BRIDGE_DISTRO").unwrap_or_else(|_| "Debian".to_string())
+    crate::wsl::distro_name()
 }
 
 fn find_in_path(exe_name: &str, path_str: &str) -> Option<PathBuf> {
