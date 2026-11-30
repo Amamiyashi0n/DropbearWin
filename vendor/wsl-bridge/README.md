@@ -46,7 +46,7 @@ WSL1 / WSL2 Distro (default: Debian, --user auto uses distro DefaultUid, zero Py
   - Converts Windows paths (`C:\...`, `C:/...`), supports `/c` symlink and `cygpath` compatibility inside WSL.
 - **System-Wide (`HKLM` + `Program Files` + `ProgramData`) & No-Logon Boot Support**:
   - Binaries installed in `C:\Program Files\wsl-bridge\`, prepended to machine `HKLM` `Path` ahead of `C:\Windows\System32`.
-  - Shared broker metadata in `C:\ProgramData\wsl-bridge\broker.json` protected by strict NTFS ACL (`SYSTEM`, `Administrators`, target user only) so **`NT AUTHORITY\SYSTEM` services (such as DropbearWin SSH)** can directly invoke `bash`, `wsl-bridge status`, and `wsl-bridge mcp` without user switching (`su`).
+  - Shared broker metadata in `C:\ProgramData\wsl-bridge\broker.json` protected by strict NTFS ACL (`SYSTEM`, `Administrators`, target user only) so **`NT AUTHORITY\SYSTEM` services (such as DropbearWin SSH)** can directly invoke `bash`, `wsl-bridge status`, and `wsl-bridge mcp` without user switching (`runas-user`).
   - Supervised either automatically by `DropbearWin` (single-service mode) or via `WslBridgeDaemon` Scheduled Task (`BootTrigger` + `LogonType=S4U` + `RunLevel=HighestAvailable` + `HIGH_PRIORITY_CLASS`).
 - **Built-in Zero-Dependency MCP Server (`wsl-bridge mcp`) & Linux MCP Proxy (`wsl-bridge mcp-proxy`)**:
   - Supports both newline-delimited JSON-RPC 2.0 and LSP-style `Content-Length` framing.

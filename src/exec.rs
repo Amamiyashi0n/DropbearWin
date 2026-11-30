@@ -468,11 +468,11 @@ mod tests {
     }
 
     #[test]
-    fn test_runas_user_dispatch_rejects_su() {
+    fn test_runas_user_dispatch() {
         assert!(is_runas_user_command("runas-user"));
         assert!(is_runas_user_command("runas-user --list"));
         assert!(is_runas_user_command("runas-user --active whoami"));
-        assert!(!is_runas_user_command("su"));
-        assert!(!is_runas_user_command("su --list"));
+        assert!(!is_runas_user_command("runas-user2"));
+        assert!(!is_runas_user_command("echo runas-user"));
     }
 }

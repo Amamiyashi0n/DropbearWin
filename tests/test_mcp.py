@@ -364,13 +364,13 @@ async def live():
         remote.exchange = MagicMock(return_value=(b"ok\r\n", b"", 0))
         res = remote.run_as_user("git status", username="Amamiya", admin=True)
         self.assertEqual(res["exit_code"], 0)
-        self.assertEqual(remote.exchange.call_args.kwargs["command"], "su --admin Amamiya git status")
+        self.assertEqual(remote.exchange.call_args.kwargs["command"], "runas-user --admin Amamiya git status")
         remote.run_as_user("whoami", session_id=2, admin=True)
-        self.assertEqual(remote.exchange.call_args.kwargs["command"], "su --admin --session 2 whoami")
+        self.assertEqual(remote.exchange.call_args.kwargs["command"], "runas-user --admin --session 2 whoami")
         remote.run_as_user("whoami", active=True, in_session=True)
-        self.assertEqual(remote.exchange.call_args.kwargs["command"], "su --in-session --active whoami")
+        self.assertEqual(remote.exchange.call_args.kwargs["command"], "runas-user --in-session --active whoami")
         remote.run_as_user("whoami", username="Administrator", password="pw", admin=True)
-        self.assertEqual(remote.exchange.call_args.kwargs["command"], 'su --admin -p "pw" Administrator whoami')
+        self.assertEqual(remote.exchange.call_args.kwargs["command"], 'runas-user --admin -p "pw" Administrator whoami')
         for bad in ({"command": ""}, {"command": "ok", "password": "pw"}, {"command": "ok", "username": "a", "session_id": 1}, {"command": "ok", "timeout": 0}):
             with self.assertRaises(ValueError):
                 remote.run_as_user(**bad)
@@ -384,7 +384,7 @@ async def live():
         self.assertEqual(res["background"]["pid"], 4321)
         self.assertEqual(remote.exchange.call_args.kwargs["command"], 'bg --log "C:\\Temp\\a.log" -- node server.js')
         res2 = remote.bg_start("node server.js", username="Amamiya", in_session=True, log_path="C:\\Temp\\a.log")
-        self.assertEqual(remote.exchange.call_args.kwargs["command"], 'su --in-session --detach --log "C:\\Temp\\a.log" Amamiya node server.js')
+        self.assertEqual(remote.exchange.call_args.kwargs["command"], 'runas-user --in-session --detach --log "C:\\Temp\\a.log" Amamiya node server.js')
         with self.assertRaises(ValueError):
             remote.bg_start("")
 
