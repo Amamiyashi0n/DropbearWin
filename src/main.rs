@@ -78,6 +78,42 @@ fn main() {
                 let code = qjs::run_qjs_cli(&args[i + 1..]);
                 process::exit(code);
             }
+            "--qjs-exec-b64" => {
+                let b64 = match args.get(i + 1) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("dropbear-win: --qjs-exec-b64 requires a base64 argument");
+                        process::exit(2);
+                    }
+                };
+                let bytes = match qjs::b64_decode(b64) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("dropbear-win: invalid --qjs-exec-b64 payload: {}", e);
+                        process::exit(2);
+                    }
+                };
+                let cmd_str = String::from_utf8_lossy(&bytes).into_owned();
+                let mut stdin_bytes = Vec::new();
+                if exec::qjs_command_needs_ssh_stdin(cmd_str.trim()) {
+                    use std::io::Read;
+                    let _ = std::io::stdin().read_to_end(&mut stdin_bytes);
+                }
+                let out = exec::try_execute_qjs_chain_sync(
+                    cmd_str.trim(),
+                    stdin_bytes,
+                    &std::collections::HashMap::new(),
+                )
+                .unwrap_or_else(|| qjs::QjsOutput {
+                    stdout: Vec::new(),
+                    stderr: b"qjs: failed to execute command\n".to_vec(),
+                    exit_code: 1,
+                });
+                use std::io::Write;
+                let _ = std::io::stdout().write_all(&out.stdout);
+                let _ = std::io::stderr().write_all(&out.stderr);
+                process::exit(out.exit_code as i32);
+            }
             "--mcp" | "mcp" => {
                 let code = mcp::run_mcp_cli();
                 process::exit(code);

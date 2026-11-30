@@ -1210,7 +1210,7 @@ pub fn command_contains_qjs(trimmed: &str) -> bool {
     false
 }
 
-fn qjs_command_needs_ssh_stdin(trimmed: &str) -> bool {
+pub fn qjs_command_needs_ssh_stdin(trimmed: &str) -> bool {
     let segments = split_shell_chain(trimmed);
     for (_, seg) in &segments {
         let stages = split_shell_pipeline(seg);

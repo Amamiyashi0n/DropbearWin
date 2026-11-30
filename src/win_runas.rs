@@ -1040,13 +1040,10 @@ fn desktop_launch_win(
 
 fn build_runas_cmdline(command: &str) -> String {
     let trimmed = command.trim();
-    if crate::qjs::is_qjs_command(trimmed) {
-        let rest = trimmed
-            .find(|c: char| c.is_ascii_whitespace())
-            .map(|idx| &trimmed[idx..])
-            .unwrap_or("");
+    if crate::exec::command_contains_qjs(trimmed) {
         if let Ok(exe) = std::env::current_exe() {
-            return format!("\"{}\" --qjs{}", exe.display(), rest);
+            let b64 = crate::qjs::b64_encode(trimmed.as_bytes());
+            return format!("\"{}\" --qjs-exec-b64 {}", exe.display(), b64);
         }
     }
     format!(r#"C:\Windows\System32\cmd.exe /d /c {}"#, command)
@@ -1072,13 +1069,13 @@ mod tests {
 
     #[test]
     fn test_build_runas_cmdline_qjs_bypasses_cmd() {
-        let q = build_runas_cmdline(r#"qjs -e "print(1)""#);
+        let q = build_runas_cmdline(r#"qjs -e 'print("hi")'"#);
         assert!(!q.to_ascii_lowercase().contains("cmd.exe"), "got: {}", q);
-        assert!(q.contains("--qjs -e \"print(1)\""), "got: {}", q);
+        assert!(q.contains("--qjs-exec-b64 "), "got: {}", q);
 
-        let q2 = build_runas_cmdline(r#"QJS.EXE -p "2+2""#);
+        let q2 = build_runas_cmdline(r#"cd C:\Temp && QJS.EXE -p "2+2" > out.txt"#);
         assert!(!q2.to_ascii_lowercase().contains("cmd.exe"), "got: {}", q2);
-        assert!(q2.contains("--qjs -p \"2+2\""), "got: {}", q2);
+        assert!(q2.contains("--qjs-exec-b64 "), "got: {}", q2);
 
         let normal = build_runas_cmdline("whoami");
         assert!(normal.contains("cmd.exe /d /c whoami"));

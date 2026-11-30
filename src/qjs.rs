@@ -344,7 +344,7 @@ const BOOTSTRAP_JS: &str = r#"
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn b64_encode(input: &[u8]) -> String {
+pub fn b64_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
     for chunk in input.chunks(3) {
         let a = chunk[0] as usize;
@@ -366,7 +366,7 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
-fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+pub fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
     let clean: Vec<u8> = input
         .bytes()
         .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -863,6 +863,24 @@ pub fn execute_qjs(
                         .eval::<(), _>("print(__dropbear_fmt(__dropbear_res));")
                         .catch(&ctx);
                 }
+                if let Err(job_err) = ctx.drain_jobs() {
+                    if let Ok(slot) = exit_override.lock() {
+                        if let Some(code) = *slot {
+                            return code;
+                        }
+                    }
+                    if let Ok(mut b) = stderr_buf.lock() {
+                        b.extend_from_slice(
+                            format!("qjs promise error: {}\n", job_err).as_bytes(),
+                        );
+                    }
+                    return 1;
+                }
+                if let Ok(slot) = exit_override.lock() {
+                    if let Some(code) = *slot {
+                        return code;
+                    }
+                }
                 0
             }
             Err(caught) => {
@@ -1016,5 +1034,17 @@ mod tests {
         assert_eq!(out.exit_code, 42, "stderr={}", String::from_utf8_lossy(&out.stderr));
         assert!(out.stderr.is_empty(), "expected clean exit without stderr, got: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "中文|你好世界!|6|255");
+    }
+
+    #[test]
+    fn test_qjs_promise_microtasks_drained() {
+        let args = vec![
+            "-e".to_string(),
+            "Promise.resolve(21).then(v => v * 2).then(v => print('PROMISE=' + v));".to_string(),
+        ];
+        let parsed = parse_qjs_args(&args).unwrap();
+        let out = execute_qjs(&parsed, Vec::new(), &HashMap::new());
+        assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "PROMISE=42");
     }
 }
