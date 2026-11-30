@@ -21,7 +21,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cross-compile DropbearWin (Rust x64) + wsl-bridge (Rust-mux) in Debian trixie
+      - name: Cross-compile DropbearWin (Rust x64/x86) + wsl-bridge (Rust-mux) in Debian trixie
         run: |
           docker run --rm \
             -v "${GITHUB_WORKSPACE}:/work" \
@@ -32,15 +32,17 @@ jobs:
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends \
                 python3 ca-certificates curl file \
-                gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+                gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
+                gcc-mingw-w64-i686 binutils-mingw-w64-i686 \
+                clang libclang-dev
               curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
               sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu
               export PATH="/root/.cargo/bin:${PATH}"
-              rustup target add x86_64-unknown-linux-musl
+              rustup target add x86_64-unknown-linux-musl i686-pc-windows-gnu
               export DROPBEAR_BUILD_ROOT=/tmp/db-target
               export WSL_BRIDGE_TARGET_DIR=/tmp/wb-target
               CARGO_TARGET_DIR=/tmp/db-test cargo test --bins --jobs "$(nproc)"
-              bash scripts/build-cross.sh --architecture x64 --jobs "$(nproc)"
+              bash scripts/build-cross.sh --architecture all --jobs "$(nproc)"
             '
           ls -la dist/
           cat dist/build-manifest.json
@@ -55,7 +57,7 @@ jobs:
               "## DropbearWin — Native Windows Rust SSH2/SFTP/SCP Server",
               "",
               "### Highlights",
-              "- **Rust Single-Binary Core (`russh` + `tokio` + `windows-sys`)**: Native Windows x64 SSH2 / SFTP v3 / SCP server with 3-tier user Temp dir and smart long-command interpreter unwrapping.",
+              "- **Rust Single-Binary Core (`russh` + `tokio` + `windows-sys`)**: Native Windows x64/x86 SSH2 / SFTP v3 / SCP server with 3-tier user Temp dir and smart long-command interpreter unwrapping.",
               "- **Drop-in Compatibility**: Compatible with existing PBKDF2-HMAC-SHA256 `account` files, `authorized_keys`, `dropbear-exec-v1` (DBX1/DBX2), Windows SCM service (`--service` / `--install-autostart` / `--uninstall`), `runas-user` / `bg` / `--desktop-launch`, and live Registry `PATH` refresh.",
               "- **Embedded QuickJS-NG (`qjs`) + Embedded Stdio MCP + In-Binary Skills**: Built-in `qjs` (`-e`/`-p`/`<file>`/`-` with `fs`/`env`/`hash`), native Rust stdio MCP (`--mcp` / `__dropbear_win_mcp_serve__`), and zero-extraction in-binary Skills.",
               "- **Zero-Dependency Rust-Mux `wsl-bridge.exe`**: Companion WSL1/WSL2 bridge with embedded static `x86_64-unknown-linux-musl` Linux broker (zero Python/Perl in WSL).",
@@ -80,8 +82,8 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" dist/dropbear-win-x64.exe dist/wsl-bridge.exe dist/build-manifest.json --clobber
+            gh release upload "$TAG_NAME" dist/dropbear-win-x64.exe dist/dropbear-win-x86.exe dist/wsl-bridge.exe dist/build-manifest.json --clobber
             gh release edit "$TAG_NAME" --title "DropbearWin ${TAG_NAME}" --notes-file release-notes.md
           else
-            gh release create "$TAG_NAME" dist/dropbear-win-x64.exe dist/wsl-bridge.exe dist/build-manifest.json --title "DropbearWin ${TAG_NAME}" --notes-file release-notes.md $PRERELEASE_FLAG
+            gh release create "$TAG_NAME" dist/dropbear-win-x64.exe dist/dropbear-win-x86.exe dist/wsl-bridge.exe dist/build-manifest.json --title "DropbearWin ${TAG_NAME}" --notes-file release-notes.md $PRERELEASE_FLAG
           fi
