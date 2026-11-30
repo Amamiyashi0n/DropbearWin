@@ -2,6 +2,7 @@ mod account;
 mod agent;
 mod dbx;
 mod exec;
+mod qjs;
 mod scp;
 mod server;
 mod service;
@@ -30,6 +31,7 @@ Options:\n\
   --service-name <name>          Override Windows SCM service name\n\
   --desktop-launch [opts] <cmd>  Launch program in interactive desktop user session\n\
   --wsl-bridge [args...]         Run embedded wsl-bridge (supports --extract / --install-shims)\n\
+  --qjs [args...]                Run embedded QuickJS-NG script engine (-e/-p/<file>/-)\n\
   --dropbear-win-probe           Print Agent probe JSON and exit\n\
   --dropbear-win-guide           Print Agent guide Markdown and exit\n\
   --dropbear-win-skill           Print embedded SKILL.md and exit\n\
@@ -69,6 +71,10 @@ fn main() {
             }
             "--wsl-bridge" => {
                 let code = wsl::run_wsl_bridge_cli(&args[i + 1..]);
+                process::exit(code);
+            }
+            "--qjs" => {
+                let code = qjs::run_qjs_cli(&args[i + 1..]);
                 process::exit(code);
             }
             "--dropbear-win-probe" => {

@@ -1,4 +1,4 @@
-use crate::{agent, scp, sysinfo, win_runas};
+use crate::{agent, qjs, scp, sysinfo, win_runas};
 use russh::server::Handle;
 use russh::{ChannelId, CryptoVec};
 use std::collections::HashMap;
@@ -112,6 +112,7 @@ fn is_runas_user_command(trimmed: &str) -> bool {
     trimmed == "runas-user" || trimmed.starts_with("runas-user ")
 }
 
+
 pub async fn run_exec(
     channel_id: ChannelId,
     handle: Handle,
@@ -221,6 +222,65 @@ pub async fn run_exec(
             .unwrap_or_else(|_| win_runas::RunasOutput {
                 stdout: Vec::new(),
                 stderr: b"bg: worker panicked\n".to_vec(),
+                exit_code: 1,
+            });
+        for chunk in res.stdout.chunks(32768) {
+            if handle.data(channel_id, CryptoVec::from_slice(chunk)).await.is_err() {
+                break;
+            }
+        }
+        for chunk in res.stderr.chunks(32768) {
+            if handle.extended_data(channel_id, 1, CryptoVec::from_slice(chunk)).await.is_err() {
+                break;
+            }
+        }
+        let _ = handle.exit_status_request(channel_id, res.exit_code).await;
+        let _ = handle.eof(channel_id).await;
+        let _ = handle.close(channel_id).await;
+        return;
+    }
+
+    // 1c. Built-in embedded QuickJS-NG (`qjs -e/-p/<file>/-`)
+    if qjs::is_qjs_command(trimmed) && !has_unquoted_shell_operator(trimmed) {
+        let parts = split_args(trimmed);
+        let qjs_args = if parts.len() > 1 {
+            parts[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let parsed = match qjs::parse_qjs_args(&qjs_args) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("{}\n", e);
+                let _ = handle
+                    .extended_data(channel_id, 1, CryptoVec::from_slice(msg.as_bytes()))
+                    .await;
+                let _ = handle.exit_status_request(channel_id, 2).await;
+                let _ = handle.eof(channel_id).await;
+                let _ = handle.close(channel_id).await;
+                return;
+            }
+        };
+        let mut stdin_bytes = Vec::new();
+        if parsed.read_stdin {
+            let mut rx = stdin_rx;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    StdinEvent::Data(b) => {
+                        if stdin_bytes.len() + b.len() <= 16 * 1024 * 1024 {
+                            stdin_bytes.extend_from_slice(&b);
+                        }
+                    }
+                    StdinEvent::Eof => break,
+                }
+            }
+        }
+        let env_copy = extra_env.clone();
+        let res = tokio::task::spawn_blocking(move || qjs::execute_qjs(&parsed, stdin_bytes, &env_copy))
+            .await
+            .unwrap_or_else(|_| qjs::QjsOutput {
+                stdout: Vec::new(),
+                stderr: b"qjs: worker panicked\n".to_vec(),
                 exit_code: 1,
             });
         for chunk in res.stdout.chunks(32768) {

@@ -37,7 +37,7 @@ pub fn agent_banner() -> String {
     };
 
     format!(
-        "\r\n[DropbearWin {ver}] rust-next | SFTP/SCP(user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
+        "\r\n[DropbearWin {ver}] rust-next | SFTP/SCP(user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs | qjs | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
 Tools: {tools}\r\n\
 Probe: __dropbear_win_probe__ | __dropbear_win_guide__ | __dropbear_win_skill__ | __dropbear_win_manifest__ | sysinfo | toolsinfo{wsl_probe}\r\n",
         ver = SERVER_VERSION,
@@ -105,7 +105,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         "agent_guide_command": "__dropbear_win_guide__",
         "system_query_commands": ["uname", "sysinfo", "cpuinfo", "meminfo", "diskinfo", "toolsinfo"],
         "script_staging": true,
-        "qjs": false,
+        "qjs": true,
         "user_switch": true,
         "bg_detach": true,
         "path_refreshed": true,
@@ -150,7 +150,7 @@ Rules:\n\
 - Non-PTY exec returns raw bytes; live HKLM+HKCU PATH refreshed per connection.\n\
 - >7.5KB cmds auto-stage natively (PS->BOM .ps1, Py->.py, Node->.js/.mjs, wsl-bash->.sh, else .cmd+chcp 65001).\n\
 - Native SFTP v3 & SCP (-O/-r); relative paths default to 3-tier user Temp (logged-on -> Admin -500 -> ephemeral exe\\temp).\n\
-- Built-ins: `runas-user` (`--list|--active|--session|--admin|--in-session|-p`), `bg`, `dropbear-exec-v1` (DBX1/DBX2), `uname|sysinfo|cpuinfo|meminfo|diskinfo|toolsinfo`.\n\
+- Built-ins: `qjs` (`-e|-p|<file>|-`, QuickJS-NG + `fs/env/hash/stdin`), `runas-user`, `bg`, `dropbear-exec-v1` (DBX1/DBX2), `uname|sysinfo|cpuinfo|meminfo|diskinfo|toolsinfo`.\n\
 - When `wsl_bridge=true`, use `wsl-bridge exec -- <cmd>` or `wsl-bash -c \"<cmd>\"` for POSIX/UTF-8/binary tasks.\n",
         ver = SERVER_VERSION,
         ssh_user = ssh_user,
@@ -217,7 +217,7 @@ mod tests {
 
         let p: Value = serde_json::from_str(&probe_json("tester", "cmd", 22222)).unwrap();
         assert_eq!(p["implementation"], "rust-next");
-        assert_eq!(p["qjs"], false);
+        assert_eq!(p["qjs"], true);
         assert_eq!(p["sftp"], true);
         assert_eq!(p["exec_subsystem"], "dropbear-exec-v1");
         assert_eq!(p["default_port"], 22222);

@@ -26,6 +26,7 @@ Server refreshes merged `HKLM`+`HKCU` `PATH` on every connection and exposes dis
   - `node -e/--eval` -> `.js` / `.mjs`
   - `wsl-bash -c` -> LF `.sh` (`/mnt/<drive>/...`)
   - Other long commands -> `.cmd` with `chcp 65001 >nul`
+- **Embedded `qjs` (QuickJS-NG)**: `qjs -e "<js>"` / `qjs -p "<expr>"` / `qjs <file>` / `qjs -` (stdin, zero temp file). Globals: `console.log/error`, `print`, `scriptArgs`, `fs.{read,write,append,exists,stat,ls,mkdir,rm}`, `env.{get,all,cwd,tempDir}`, `hash.{sha256,sha256File}`, `stdin.read()`, `os.{platform,arch}`.
 - **Structured exec (`dropbear-exec-v1`, DBX1/DBX2)**: Zero shell escaping, exact argv/cwd/UTF-8 env, lossless binary stdin/stdout (used by `dropbear_exec` / `dropbear_run_script`).
 
 ## 4. File Transfer (SFTP v3 & Legacy SCP)
