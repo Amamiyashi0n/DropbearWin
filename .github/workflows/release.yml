@@ -1,4 +1,4 @@
-name: Release Windows Binaries
+name: Release Windows Binaries (Rust next)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create/update (e.g. v2026.94-win.4)'
+        description: 'Release tag to create/update (e.g. v2026.94-next.1)'
         required: true
         type: string
 
@@ -21,7 +21,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cross-compile DropbearWin (x64 with embedded wsl-bridge + x86) in Debian trixie
+      - name: Cross-compile DropbearWin (Rust x64) + wsl-bridge (Rust-mux) in Debian trixie
         run: |
           docker run --rm \
             -v "${GITHUB_WORKSPACE}:/work" \
@@ -31,15 +31,15 @@ jobs:
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends \
-                make python3 ca-certificates curl file \
-                mingw-w64 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
-                binutils-mingw-w64-x86-64 binutils-mingw-w64-i686
-              curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu
+                python3 ca-certificates curl file \
+                gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+              curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+              sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu
               export PATH="/root/.cargo/bin:${PATH}"
               rustup target add x86_64-unknown-linux-musl
-              export DROPBEAR_BUILD_ROOT=/tmp/db-build
+              export DROPBEAR_BUILD_ROOT=/tmp/db-target
               export WSL_BRIDGE_TARGET_DIR=/tmp/wb-target
-              bash scripts/build-cross.sh --architecture all --jobs "$(nproc)"
+              bash scripts/build-cross.sh --architecture x64 --jobs "$(nproc)"
             '
           ls -la dist/
           cat dist/build-manifest.json
@@ -51,13 +51,13 @@ jobs:
 
           manifest = json.loads(pathlib.Path("dist/build-manifest.json").read_text(encoding="utf-8"))
           lines = [
-              "## DropbearWin Release — Embedded `wsl-bridge` & Auto-WSL Single-Service",
+              "## DropbearWin (`next`) — Pure Rust Native Windows SSH2/SFTP Server",
               "",
               "### Highlights",
-              "- **Default Embedded `wsl-bridge` (`x64`)**: `dropbear-win-x64.exe` embeds the zero-dependency Rust `wsl-bridge.exe` binary as a Win32 PE `RCDATA` resource while preserving strict Windows XP/2003 system DLL imports (`ADVAPI32`, `KERNEL32`, `msvcrt`, `WS2_32` only).",
-              "- **Automatic WSL Detection & Single-Service Supervision**: On startup, `DropbearWin` probes the host for WSL; when present, it automatically ensures `LxssManager` is running, secures `C:\\ProgramData\\wsl-bridge`, launches and supervises the `HIGH_PRIORITY_CLASS` zero-dependency Rust-mux broker (compatible with WSL1 & WSL2, zero Python/Perl in WSL, `--user auto`; WTS Session 0 or passwordless `MSV1_0` S4U logon), and exposes `wsl-bridge` / `wsl-bash` / `toolsinfo` / `__dropbear_win_probe__` to agents — no separate bridge daemon needed.",
-              "- **Built-in SSH & MCP Tools**: Direct SSH commands `wsl-bridge <status|exec|bash|path|mcp>` and `wsl-bash -c \"...\"`, local CLI `--wsl-bridge`, and MCP tools `dropbear_wsl_status` / `dropbear_wsl_exec` / `dropbear_wsl_bash`.",
-              "- **WSL Cross-Compilation Primary Pipeline**: Added `scripts/build-via-wsl.ps1` and Debian/MinGW cross-compilation workflow.",
+              "- **100% Pure Rust Core (`russh` + `tokio` + `windows-sys`)**: Replaces the legacy C Dropbear/QuickJS codebase with a memory-safe, async Rust SSH2/SFTP v3 server.",
+              "- **Drop-in Compatibility**: Compatible with existing PBKDF2-HMAC-SHA256 `account` files, `authorized_keys`, `dropbear-exec-v1` (DBX1/DBX2), Windows SCM service (`--service` / `--install-autostart` / `--uninstall`), `su` / `bg` / `--desktop-launch`, and live Registry `PATH` refresh.",
+              "- **Built-in Agent Discovery & Skills**: Embeds `SKILL.md`, `wsl-bridge` `SKILL.md`, and `agent-mcp.json` directly into the binary with `__dropbear_win_probe__`, `__dropbear_win_guide__`, `__dropbear_win_skill__`, `__dropbear_win_manifest__`, and `__dropbear_win_mcp__`.",
+              "- **Zero-Dependency Rust-Mux `wsl-bridge.exe`**: Companion WSL1/WSL2 bridge with embedded static `x86_64-unknown-linux-musl` Linux broker (zero Python/Perl in WSL).",
               "",
               "### Artifacts & SHA-256",
               "| File | Arch | Size (bytes) | Min NT | SHA-256 |",
@@ -65,22 +65,18 @@ jobs:
           ]
           for a in manifest["artifacts"]:
               lines.append(f"| `{a['file']}` | `{a['architecture']}` | {a['bytes']:,} | {a['minimumNt']} | `{a['sha256']}` |")
-              if "embeddedWslBridge" in a:
-                  wb = a["embeddedWslBridge"]
-                  lines.append(f"| *(embedded `wsl-bridge.exe` in x64)* | `x64` | {wb['bytes']:,} | 5.2 | `{wb['sha256']}` |")
-          sep = chr(10)
-          pathlib.Path("release-notes.md").write_text(sep.join(lines) + sep, encoding="utf-8")
+          pathlib.Path("release-notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PYEOF
           cat release-notes.md
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
+          TAG_NAME="${{ github.event.inputs.tag || github.ref_name }}"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" dist/dropbear-win-x64.exe dist/dropbear-win-x86.exe dist/build-manifest.json --clobber
-            gh release edit "$TAG_NAME" --title "Dropbear-win ${TAG_NAME} — 内嵌 wsl-bridge 与自动 WSL 托管" --notes-file release-notes.md
+            gh release upload "$TAG_NAME" dist/dropbear-win-x64.exe dist/wsl-bridge.exe dist/build-manifest.json --clobber
+            gh release edit "$TAG_NAME" --title "DropbearWin ${TAG_NAME} (Pure Rust next)" --notes-file release-notes.md
           else
-            gh release create "$TAG_NAME" dist/dropbear-win-x64.exe dist/dropbear-win-x86.exe dist/build-manifest.json --title "Dropbear-win ${TAG_NAME} — 内嵌 wsl-bridge 与自动 WSL 托管" --notes-file release-notes.md
+            gh release create "$TAG_NAME" dist/dropbear-win-x64.exe dist/wsl-bridge.exe dist/build-manifest.json --title "DropbearWin ${TAG_NAME} (Pure Rust next)" --notes-file release-notes.md
           fi

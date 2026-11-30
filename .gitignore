@@ -9,3 +9,5 @@ __pycache__/
 .vscode/
 *.exe
 *.dll
+target/
+dist/
