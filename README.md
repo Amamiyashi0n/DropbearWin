@@ -19,7 +19,7 @@
   - **静默用户切换与脱离启动**：内置 `su`（`--list`、`--active`、`--session <id>`、`--admin`/`--elevated`、`--in-session`、`-p <pwd>`）、`bg`（`CREATE_BREAKAWAY_FROM_JOB`，断连不退出并返回 JSON `pid`）及本地 `--desktop-launch`。
   - **结构化执行子系统**：内置 `dropbear-exec-v1`（兼容 DBX1 与 Base64 编码的 DBX2，支持原始二进制 `stdin` 透传），与 `tools/dropbear_mcp.py` / `tools/windows_exec.py` 无缝配合。
 - **内嵌 Agent 自发现与 Skill**：
-  - 编译期直接通过 `include_str!` 内嵌 `SKILL.md`、`wsl-bridge` `SKILL.md` 与 `agent-mcp.json`。
+  - 编译期直接通过 `include_str!` 内嵌 `SKILL.md`、`wsl-bridge` `SKILL.md` 与 `agent-mcp.json`，启动时自动原子释放到同目录（`publish_bundle()`）并生成 `bundle-manifest.json`。
   - SSH 登录横幅自动展示 `[DropbearWin Agent discovery]`，并提供 `__dropbear_win_probe__`、`__dropbear_win_guide__`、`__dropbear_win_skill__`、`__dropbear_win_manifest__`、`__dropbear_win_mcp__` 及只读查询命令 `uname`/`sysinfo`/`cpuinfo`/`meminfo`/`diskinfo`/`toolsinfo`。
 - **配套 Rust-mux `wsl-bridge.exe`（WSL1 & WSL2）**：
   - `vendor/wsl-bridge` 随构建脚本一同编译产出 `dist/wsl-bridge.exe`（内嵌静态 `x86_64-unknown-linux-musl` Linux Broker，WSL 内零 Python/Perl 依赖）。
@@ -131,12 +131,14 @@ Windows 侧也可通过 `scripts/build-via-wsl.ps1` 委托 WSL 执行构建；�
 | `src/server.rs` | 基于 `russh` 的 SSH2 服务端与子系统分发 |
 | `src/account.rs` | PBKDF2-HMAC-SHA256 `account.conf`、`authorized_keys` 与 Ed25519 主机密钥 |
 | `src/sftp.rs` | 原生异步 SFTP v3 子系统 |
+| `src/scp.rs` | 原生 Legacy SCP（`scp -t`/`-f`/`-r`）文件与递归目录传输 |
 | `src/dbx.rs` | `dropbear-exec-v1`（DBX1/DBX2）结构化执行子系统 |
 | `src/exec.rs` | 命令执行、>7.5 KB 暂存、`su`/`bg`/`wsl-bridge` 直通 |
 | `src/win_runas.rs` | `su` / `bg` / `--desktop-launch` Windows 令牌与会话引擎 |
 | `src/service.rs` | Windows SCM 服务生命周期与安装/卸载 |
 | `src/agent.rs` / `src/agent-mcp.json` | 内嵌 Skill、发现横幅与 `__dropbear_win_*` 接口 |
 | `src/sysinfo.rs` | 注册表实时 `PATH` 刷新、工具发现与系统信息查询 |
+| `src/wsl.rs` / `build.rs` | 编译期内嵌 `wsl-bridge.exe` 与 `WslSupervisor` 自动探测/监管器（WTS-Session0 / MSV1_0 S4U） |
 | `vendor/wsl-bridge/` | 配套零依赖 Rust-mux WSL1/WSL2 桥接器与静态 musl Linux Broker |
 | `scripts/` | `build-cross.sh` 与 `build-via-wsl.ps1` |
 | `tools/`、`skills/` | `dropbear_mcp.py`、`windows_exec.py`、桌面会话脚本与 Agent Skill |

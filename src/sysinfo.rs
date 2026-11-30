@@ -99,6 +99,7 @@ fn read_reg_string(root: windows_sys::Win32::System::Registry::HKEY, subkey: &st
     }
 }
 
+#[cfg(windows)]
 fn expand_env_vars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();

@@ -1,15 +1,18 @@
 use serde_json::Value;
 use std::env;
 use std::fs;
+#[cfg(windows)]
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 const WSL_SHARED_DIR: &str = r"C:\ProgramData\wsl-bridge";
+#[cfg(windows)]
 const WSL_OWNER_CACHE: &str = r"C:\ProgramData\wsl-bridge\wsl-owner.conf";
 const WSL_BROKER_JSON: &str = r"C:\ProgramData\wsl-bridge\broker.json";
 
@@ -19,6 +22,7 @@ const EMBEDDED_WSL_BRIDGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wsl
 #[cfg(not(has_embedded_wsl_bridge))]
 const EMBEDDED_WSL_BRIDGE: &[u8] = &[];
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct WslHostInfo {
     pub available: bool,
@@ -133,6 +137,7 @@ pub fn resolve_executable() -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
 pub fn broker_is_reachable() -> bool {
     let text = match fs::read_to_string(WSL_BROKER_JSON) {
         Ok(t) => t,
@@ -150,6 +155,7 @@ pub fn broker_is_reachable() -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
+#[cfg(windows)]
 fn save_owner_cache(info: &WslHostInfo) {
     let _ = fs::create_dir_all(WSL_SHARED_DIR);
     let content = format!(
@@ -159,6 +165,7 @@ fn save_owner_cache(info: &WslHostInfo) {
     let _ = fs::write(WSL_OWNER_CACHE, content.as_bytes());
 }
 
+#[cfg(windows)]
 fn load_owner_cache(info: &mut WslHostInfo) -> bool {
     let text = match fs::read_to_string(WSL_OWNER_CACHE) {
         Ok(t) => t,
@@ -288,6 +295,7 @@ impl Drop for WslSupervisor {
     }
 }
 
+#[cfg(windows)]
 fn sleep_interruptible(stop_flag: &AtomicBool, total: Duration) {
     let start = Instant::now();
     while !stop_flag.load(Ordering::Acquire) && start.elapsed() < total {

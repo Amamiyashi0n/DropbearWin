@@ -1,4 +1,6 @@
+#[cfg(windows)]
 use crate::account::AccountStore;
+#[cfg(windows)]
 use crate::server;
 use std::path::PathBuf;
 

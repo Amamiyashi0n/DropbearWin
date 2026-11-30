@@ -45,7 +45,7 @@ pub fn agent_banner() -> String {
         "\r\n[DropbearWin Agent discovery ({})]\r\n\
 Server capabilities:\r\n\
   - Runtime: Pure Rust SSH2/SFTP server (next branch, no embedded qjs)\r\n\
-  - File transfer: SFTP v3 (`sftp`) supported natively\r\n\
+  - File transfer: SFTP v3 (`sftp`) and SCP (`scp`) supported natively\r\n\
   - Long commands: up to 64 KB per SSH exec (automatically bypasses Windows 8 KB cmd.exe limit)\r\n\
 {}\
   - Live PATH: System + User PATH refreshed automatically on every connection\r\n\
@@ -196,4 +196,65 @@ When `wsl_bridge` is `true` in `__dropbear_win_probe__`, prefer `wsl-bridge exec
         shell = shell_backend,
         port = port,
     )
+}
+
+/// Atomically publish embedded Skill/MCP files beside the executable when writable.
+pub fn publish_bundle() {
+    let dir = match env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        Some(d) => d,
+        None => return,
+    };
+    let files: [(&str, &str); 3] = [
+        ("SKILL.md", EMBEDDED_SKILL_MD),
+        ("wsl-bridge-skill.md", EMBEDDED_WSL_SKILL_MD),
+        ("mcp.json", EMBEDDED_MCP_JSON),
+    ];
+    let mut manifest_entries = Vec::new();
+    for (name, content) in files {
+        let bytes = content.as_bytes();
+        manifest_entries.push(json!({
+            "name": name,
+            "size": bytes.len(),
+            "sha256": sha256_hex(content),
+        }));
+        let target = dir.join(name);
+        if std::fs::read(&target).map(|b| b == bytes).unwrap_or(false) {
+            continue;
+        }
+        let _ = std::fs::write(&target, bytes);
+    }
+    let bundle_manifest = json!({
+        "schema_version": 1,
+        "layout": "flat",
+        "embedded": true,
+        "files": manifest_entries,
+    });
+    let bm_text = serde_json::to_string_pretty(&bundle_manifest).unwrap_or_default() + "\n";
+    let bm_path = dir.join("bundle-manifest.json");
+    if !std::fs::read(&bm_path)
+        .map(|b| b == bm_text.as_bytes())
+        .unwrap_or(false)
+    {
+        let _ = std::fs::write(&bm_path, bm_text.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_manifest_and_probe_valid_json() {
+        let m: Value = serde_json::from_str(&manifest_json()).unwrap();
+        assert_eq!(m["schema_version"], 1);
+        assert_eq!(m["skill_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(m["wsl_bridge_skill_sha256"].as_str().unwrap().len(), 64);
+
+        let p: Value = serde_json::from_str(&probe_json("tester", "cmd", 22222)).unwrap();
+        assert_eq!(p["implementation"], "rust-next");
+        assert_eq!(p["qjs"], false);
+        assert_eq!(p["sftp"], true);
+        assert_eq!(p["exec_subsystem"], "dropbear-exec-v1");
+        assert_eq!(p["default_port"], 22222);
+    }
 }

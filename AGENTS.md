@@ -39,6 +39,7 @@ DropbearWin (`next` branch) is a **100% pure Rust** native Windows x64 SSH2 / SF
   - `service.rs` — Windows SCM service runner and `--install-autostart` / `--uninstall`.
   - `agent.rs` & `agent-mcp.json` — Embedded `SKILL.md`, `wsl-bridge` `SKILL.md`, banner, probe, guide, and manifest.
   - `sysinfo.rs` — Live Registry `HKLM`+`HKCU` `PATH` merge, tool discovery, `uname`/`sysinfo`/`cpuinfo`/`meminfo`/`diskinfo`/`toolsinfo`.
+  - `wsl.rs` & `build.rs` — Compile-time embedded `wsl-bridge.exe` and `WslSupervisor` (HKCU/HKEY_USERS/NTUSER.DAT auto-probe, ProgramData ACL, `LxssManager`, WTS-Session0/S4U supervision, `--wsl-bridge` CLI).
 - `vendor/wsl-bridge/`: Companion zero-dependency Rust `wsl-bridge` (`src/broker_linux.rs` → static `x86_64-unknown-linux-musl` ELF + `src/broker_server.rs`).
 - `scripts/build-cross.sh`: Pure Rust 3-step cross-compilation script (no Autoconf, no Makefile, no C Dropbear/QuickJS).
 - `skills/dropbear-win/` & `tools/`: Agent skill docs, `dropbear_mcp.py`, `windows_exec.py`, and desktop session helpers.
@@ -49,6 +50,7 @@ DropbearWin (`next` branch) is a **100% pure Rust** native Windows x64 SSH2 / SF
 ```bash
 # Prerequisites: gcc-mingw-w64-x86-64, binutils-mingw-w64-x86-64, python3, file
 rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-musl
+cargo test --bins
 ./scripts/build-cross.sh --architecture x64
 ```
 Outputs `dist/dropbear-win-x64.exe`, `dist/wsl-bridge.exe`, and `dist/build-manifest.json` (`buildPipeline: "rust-cross-mingw"`).

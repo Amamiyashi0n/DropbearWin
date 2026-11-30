@@ -370,3 +370,45 @@ pub async fn run_dbx_session(
     let _ = handle.eof(channel_id).await;
     let _ = handle.close(channel_id).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_base64() {
+        assert_eq!(decode_base64(b"SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_base64(b"5Lit5paH").unwrap(), "中文".as_bytes());
+        assert!(decode_base64(b"abc").is_err());
+    }
+
+    #[test]
+    fn test_parse_dbx2_with_trailing_stdin() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"DBX2");
+        let put_s = |w: &mut Vec<u8>, b64: &[u8]| {
+            w.extend_from_slice(&(b64.len() as u32).to_be_bytes());
+            w.extend_from_slice(b64);
+        };
+        put_s(&mut wire, b"Y21kLmV4ZQ=="); // cmd.exe
+        put_s(&mut wire, b"");             // cwd
+        wire.extend_from_slice(&1u32.to_be_bytes()); // 1 env
+        put_s(&mut wire, b"Sw==");         // K
+        put_s(&mut wire, b"Vg==");         // V
+        wire.extend_from_slice(&1u32.to_be_bytes()); // 1 arg
+        put_s(&mut wire, b"L2M=");         // /c
+        let hdr_len = wire.len();
+        wire.extend_from_slice(b"RAW_STDIN");
+
+        match try_parse_dbx(&wire) {
+            ParseState::Ready(req, consumed) => {
+                assert_eq!(consumed, hdr_len);
+                assert_eq!(req.program, "cmd.exe");
+                assert_eq!(req.env, vec![("K".to_string(), "V".to_string())]);
+                assert_eq!(req.args, vec!["/c".to_string()]);
+                assert_eq!(&wire[consumed..], b"RAW_STDIN");
+            }
+            _ => panic!("expected ParseState::Ready"),
+        }
+    }
+}

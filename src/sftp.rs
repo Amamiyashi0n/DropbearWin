@@ -181,8 +181,12 @@ fn normalize_win_path(raw: &str, base: &Path) -> PathBuf {
         s
     };
     let replaced = stripped.replace('/', "\\");
+    let is_win_abs = (replaced.len() >= 2
+        && replaced.as_bytes()[0].is_ascii_alphabetic()
+        && replaced.as_bytes()[1] == b':')
+        || replaced.starts_with("\\\\");
     let p = PathBuf::from(&replaced);
-    if p.is_absolute() {
+    if is_win_abs || p.is_absolute() {
         p
     } else {
         base.join(p)
@@ -537,5 +541,18 @@ fn handle_packet(
         }
         SSH_FXP_SETSTAT | SSH_FXP_FSETSTAT => status_packet(req_id, SSH_FX_OK, "ok"),
         _ => status_packet(req_id, SSH_FX_OP_UNSUPPORTED, "unsupported sftp op"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_and_display_win_path() {
+        let base = Path::new(r"C:\Users\Amamiya");
+        let p = normalize_win_path("/C:/Windows/Temp/test.bin", base);
+        assert_eq!(p.to_string_lossy(), r"C:\Windows\Temp\test.bin");
+        assert_eq!(to_sftp_display_path(&p), "/C:/Windows/Temp/test.bin");
     }
 }

@@ -2,6 +2,7 @@ mod account;
 mod agent;
 mod dbx;
 mod exec;
+mod scp;
 mod server;
 mod service;
 mod sftp;

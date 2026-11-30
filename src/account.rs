@@ -275,3 +275,35 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pbkdf2_roundtrip_and_parse() {
+        let dir = env::temp_dir().join(format!("db-win-acc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = AccountStore::new(Some(dir.clone())).unwrap();
+        store.write_account("alice", "s3cr3t!").unwrap();
+        let rec = store.load_account().unwrap();
+        assert_eq!(rec.username, "alice");
+        assert_eq!(rec.iterations, DEFAULT_ITERATIONS);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(store.verify_password("alice", "s3cr3t!")));
+        assert!(!rt.block_on(store.verify_password("alice", "wrong")));
+        assert!(!rt.block_on(store.verify_password("bob", "s3cr3t!")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq(b"hello", b"hello"));
+        assert!(!constant_time_eq(b"hello", b"hellx"));
+        assert!(!constant_time_eq(b"hello", b"hell"));
+    }
+}

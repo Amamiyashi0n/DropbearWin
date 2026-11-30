@@ -1,4 +1,4 @@
-use crate::{agent, sysinfo, win_runas};
+use crate::{agent, scp, sysinfo, win_runas};
 use russh::server::Handle;
 use russh::{ChannelId, CryptoVec};
 use std::collections::HashMap;
@@ -177,6 +177,12 @@ pub async fn run_exec(
             return;
         }
         _ => {}
+    }
+
+    // 1a. Built-in legacy SCP (`scp -t` / `scp -f`)
+    if scp::is_scp_command(trimmed) {
+        scp::run_scp(channel_id, handle, trimmed.to_string(), stdin_rx).await;
+        return;
     }
 
     // 1b. Built-in `su` / `runas-user` and `bg` commands
@@ -449,4 +455,15 @@ fn stage_temp_script(ext: &str, body: &str) -> std::io::Result<PathBuf> {
     ));
     std::fs::write(&path, body.as_bytes())?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_args_quotes_and_utf8() {
+        let args = split_args(r#"wsl-bash -c "echo 'hello 中文' && pwd""#);
+        assert_eq!(args, vec!["wsl-bash", "-c", "echo 'hello 中文' && pwd"]);
+    }
 }
