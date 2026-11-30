@@ -31,7 +31,7 @@ jobs:
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends \
-                python3 ca-certificates curl file \
+                build-essential python3 ca-certificates curl file \
                 gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
                 gcc-mingw-w64-i686 binutils-mingw-w64-i686 \
                 clang libclang-dev
