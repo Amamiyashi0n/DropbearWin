@@ -239,7 +239,8 @@ pub async fn run_exec(
         return;
     }
 
-    // 2. Direct wsl-bridge / wsl-bash pass-through (bypasses cmd.exe)
+    // 2. Direct wsl-bridge / wsl-bash pass-through & smart interpreter unwrapping for long commands
+    let live_path_str = sysinfo::live_path();
     let mut staged_file: Option<PathBuf> = None;
     let mut cmd = if (trimmed == "wsl-bridge"
         || trimmed.starts_with("wsl-bridge ")
@@ -248,20 +249,61 @@ pub async fn run_exec(
         && sysinfo::find_wsl_bridge_exe().is_some()
     {
         let wb_exe = sysinfo::find_wsl_bridge_exe().unwrap();
-        let parts = split_args(trimmed);
-        let mut c = Command::new(wb_exe);
-        if parts.first().map(|s| s.as_str()) == Some("wsl-bash") {
-            c.arg("bash");
-            if parts.len() > 1 {
+        if trimmed.len() > LONG_CMD_THRESHOLD {
+            if let Some(unwrapped) = try_unwrap_wsl_bash(trimmed) {
+                let lf_body = unwrapped.script_body.replace("\r\n", "\n");
+                match stage_temp_script("sh", &lf_body, false) {
+                    Ok(p) => {
+                        let wsl_path = win_path_to_wsl_path(&p);
+                        let mut c = Command::new(&wb_exe);
+                        c.arg("bash");
+                        c.arg(&wsl_path);
+                        if !unwrapped.extra_args.is_empty() {
+                            c.args(&unwrapped.extra_args);
+                        }
+                        staged_file = Some(p);
+                        c
+                    }
+                    Err(e) => {
+                        let msg = format!("failed to stage long wsl-bash script: {}\n", e);
+                        let _ = handle
+                            .extended_data(channel_id, 1, CryptoVec::from_slice(msg.as_bytes()))
+                            .await;
+                        let _ = handle.exit_status_request(channel_id, 1).await;
+                        let _ = handle.eof(channel_id).await;
+                        let _ = handle.close(channel_id).await;
+                        return;
+                    }
+                }
+            } else {
+                let parts = split_args(trimmed);
+                let mut c = Command::new(wb_exe);
+                if parts.first().map(|s| s.as_str()) == Some("wsl-bash") {
+                    c.arg("bash");
+                    if parts.len() > 1 {
+                        c.args(&parts[1..]);
+                    }
+                } else if parts.len() > 1 {
+                    c.args(&parts[1..]);
+                }
+                c
+            }
+        } else {
+            let parts = split_args(trimmed);
+            let mut c = Command::new(wb_exe);
+            if parts.first().map(|s| s.as_str()) == Some("wsl-bash") {
+                c.arg("bash");
+                if parts.len() > 1 {
+                    c.args(&parts[1..]);
+                }
+            } else if parts.len() > 1 {
                 c.args(&parts[1..]);
             }
-        } else if parts.len() > 1 {
-            c.args(&parts[1..]);
+            c
         }
-        c
     } else if backend == "powershell" {
-        if command.len() > 7500 {
-            match stage_temp_script("ps1", &command) {
+        if command.len() > LONG_CMD_THRESHOLD {
+            match stage_temp_script("ps1", &command, true) {
                 Ok(p) => {
                     let mut c = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
                     c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
@@ -285,11 +327,39 @@ pub async fn run_exec(
             c.args(["-NoProfile", "-Command", &command]);
             c
         }
-    } else {
-        // Default: cmd.exe with auto-staging for >7.5KB commands
-        if command.len() > 7500 {
-            let body = format!("@echo off\r\n{}\r\n", command);
-            match stage_temp_script("cmd", &body) {
+    } else if command.len() > LONG_CMD_THRESHOLD {
+        // Smart interpreter unwrapping (Scheme 1): unwrap powershell/pwsh/python/node inline scripts
+        // directly to native temp files, completely bypassing cmd.exe's 8,191-char line limit.
+        if let Some(unwrapped) = try_unwrap_interpreter_command(trimmed) {
+            match stage_temp_script(unwrapped.ext, &unwrapped.script_body, unwrapped.utf8_bom) {
+                Ok(p) => {
+                    let exe_path = resolve_interpreter_exe(&unwrapped.program, &live_path_str);
+                    let mut c = Command::new(exe_path);
+                    if !unwrapped.pre_args.is_empty() {
+                        c.args(&unwrapped.pre_args);
+                    }
+                    c.arg(&p);
+                    if !unwrapped.extra_args.is_empty() {
+                        c.args(&unwrapped.extra_args);
+                    }
+                    staged_file = Some(p);
+                    c
+                }
+                Err(e) => {
+                    let msg = format!("failed to stage long {} script: {}\n", unwrapped.ext, e);
+                    let _ = handle
+                        .extended_data(channel_id, 1, CryptoVec::from_slice(msg.as_bytes()))
+                        .await;
+                    let _ = handle.exit_status_request(channel_id, 1).await;
+                    let _ = handle.eof(channel_id).await;
+                    let _ = handle.close(channel_id).await;
+                    return;
+                }
+            }
+        } else {
+            // Fallback: cmd.exe batch file with UTF-8 codepage
+            let body = format!("@echo off\r\nchcp 65001 >nul\r\n{}\r\n", command);
+            match stage_temp_script("cmd", &body, false) {
                 Ok(p) => {
                     let mut c = Command::new(r"C:\Windows\System32\cmd.exe");
                     c.args(["/d", "/c"]);
@@ -308,25 +378,25 @@ pub async fn run_exec(
                     return;
                 }
             }
-        } else {
-            let mut c = Command::new(r"C:\Windows\System32\cmd.exe");
-            #[cfg(windows)]
-            {
-                // Preserve exact cmd.exe quoting via raw_arg
-                c.arg("/d").arg("/c").raw_arg(&command);
-            }
-            #[cfg(not(windows))]
-            {
-                c.args(["/d", "/c", &command]);
-            }
-            c
         }
+    } else {
+        let mut c = Command::new(r"C:\Windows\System32\cmd.exe");
+        #[cfg(windows)]
+        {
+            // Preserve exact cmd.exe quoting via raw_arg
+            c.arg("/d").arg("/c").raw_arg(&command);
+        }
+        #[cfg(not(windows))]
+        {
+            c.args(["/d", "/c", &command]);
+        }
+        c
     };
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("PATH", sysinfo::live_path())
+        .env("PATH", &live_path_str)
         .env("USER", &ssh_user);
 
     for (k, v) in extra_env {
@@ -445,15 +515,403 @@ pub async fn run_exec(
     let _ = handle.close(channel_id).await;
 }
 
-fn stage_temp_script(ext: &str, body: &str) -> std::io::Result<PathBuf> {
+const LONG_CMD_THRESHOLD: usize = 7500;
+
+#[derive(Debug, PartialEq, Eq)]
+struct UnwrappedScript {
+    program: String,
+    pre_args: Vec<String>,
+    ext: &'static str,
+    utf8_bom: bool,
+    script_body: String,
+    extra_args: Vec<String>,
+}
+
+/// Detect unquoted top-level cmd.exe shell operators (`&`, `|`, `>`, `<`).
+/// If present, we must NOT unwrap the command away from cmd.exe.
+fn has_unquoted_shell_operator(line: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if matches!(chars.peek(), Some('"') | Some('\\')) {
+                    chars.next();
+                }
+            }
+        } else {
+            match c {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '^' => {
+                    chars.next();
+                }
+                '&' | '|' | '>' | '<' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Tokenize a command line into (unquoted_value, start_byte_offset, end_byte_offset).
+fn tokenize_with_spans(line: &str) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut cur = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut chars = line[i..].char_indices().peekable();
+        let mut consumed = 0usize;
+        while let Some((rel, c)) = chars.next() {
+            let next_rel = rel + c.len_utf8();
+            if in_single {
+                if c == '\'' {
+                    in_single = false;
+                } else {
+                    cur.push(c);
+                }
+                consumed = next_rel;
+            } else if in_double {
+                if c == '"' {
+                    in_double = false;
+                } else if c == '\\' {
+                    if let Some(&(_, nc)) = chars.peek() {
+                        if matches!(nc, '"' | '\\') {
+                            let (nrel, nc) = chars.next().unwrap();
+                            cur.push(nc);
+                            consumed = nrel + nc.len_utf8();
+                            continue;
+                        }
+                    }
+                    cur.push(c);
+                } else {
+                    cur.push(c);
+                }
+                consumed = next_rel;
+            } else {
+                match c {
+                    '\'' => {
+                        in_single = true;
+                        consumed = next_rel;
+                    }
+                    '"' => {
+                        in_double = true;
+                        consumed = next_rel;
+                    }
+                    ' ' | '\t' | '\r' | '\n' => {
+                        break;
+                    }
+                    _ => {
+                        cur.push(c);
+                        consumed = next_rel;
+                    }
+                }
+            }
+        }
+        i = start + consumed;
+        out.push((cur, start, i));
+    }
+    out
+}
+
+fn exe_basename_lower(program: &str) -> String {
+    let base = program
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or(program);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn try_unwrap_wsl_bash(trimmed: &str) -> Option<UnwrappedScript> {
+    if has_unquoted_shell_operator(trimmed) {
+        return None;
+    }
+    let parts = split_args(trimmed);
+    if parts.first().map(|s| s.as_str()) != Some("wsl-bash") {
+        return None;
+    }
+    let i = 1usize;
+    if i < parts.len() {
+        let a = &parts[i];
+        if a == "-c" || a == "-lc" {
+            let script = parts.get(i + 1)?;
+            if script.is_empty() {
+                return None;
+            }
+            let mut extra = Vec::new();
+            let mut j = i + 2;
+            if parts.get(j).map(|s| s.as_str()) == Some("--") {
+                j += 1;
+            }
+            if j < parts.len() {
+                extra.extend_from_slice(&parts[j..]);
+            }
+            return Some(UnwrappedScript {
+                program: "wsl-bash".to_string(),
+                pre_args: Vec::new(),
+                ext: "sh",
+                utf8_bom: false,
+                script_body: script.clone(),
+                extra_args: extra,
+            });
+        }
+    }
+    None
+}
+
+/// Scheme 1: Unwrap `powershell`/`pwsh -Command`, `python`/`python3 -c`, and `node -e`
+/// into native temp scripts so they execute directly without hitting cmd.exe limits.
+fn try_unwrap_interpreter_command(trimmed: &str) -> Option<UnwrappedScript> {
+    if has_unquoted_shell_operator(trimmed) {
+        return None;
+    }
+    let tokens = tokenize_with_spans(trimmed);
+    if tokens.len() < 3 {
+        return None;
+    }
+    let prog = &tokens[0].0;
+    let base = exe_basename_lower(prog);
+
+    match base.as_str() {
+        "powershell" | "pwsh" => unwrap_powershell(trimmed, prog, &tokens),
+        "python" | "python3" => unwrap_python(prog, &tokens),
+        "node" => unwrap_node(prog, &tokens),
+        _ => None,
+    }
+}
+
+fn unwrap_powershell(
+    trimmed: &str,
+    prog: &str,
+    tokens: &[(String, usize, usize)],
+) -> Option<UnwrappedScript> {
+    let mut pre_args = Vec::new();
+    let mut i = 1usize;
+    let mut has_ep = false;
+    while i < tokens.len() {
+        let lower = tokens[i].0.to_ascii_lowercase();
+        match lower.as_str() {
+            "-noprofile" | "-nop" | "-noninteractive" | "-noni" | "-nologo" | "-nol"
+            | "-sta" | "-mta" => {
+                pre_args.push(tokens[i].0.clone());
+                i += 1;
+            }
+            "-executionpolicy" | "-ep" => {
+                has_ep = true;
+                pre_args.push(tokens[i].0.clone());
+                i += 1;
+                if i < tokens.len() {
+                    pre_args.push(tokens[i].0.clone());
+                    i += 1;
+                }
+            }
+            "-windowstyle" | "-w" | "-outputformat" | "-of" | "-inputformat" | "-if" => {
+                pre_args.push(tokens[i].0.clone());
+                i += 1;
+                if i < tokens.len() {
+                    pre_args.push(tokens[i].0.clone());
+                    i += 1;
+                }
+            }
+            "-command" | "-c" => {
+                if i + 1 >= tokens.len() {
+                    return None;
+                }
+                // Do not unwrap `-Command -` (reads stdin)
+                if tokens.len() == i + 2 && tokens[i + 1].0 == "-" {
+                    return None;
+                }
+                let script_body = if tokens.len() == i + 2 {
+                    tokens[i + 1].0.clone()
+                } else {
+                    trimmed[tokens[i + 1].1..].to_string()
+                };
+                if script_body.trim().is_empty() {
+                    return None;
+                }
+                if !has_ep {
+                    pre_args.push("-ExecutionPolicy".to_string());
+                    pre_args.push("Bypass".to_string());
+                }
+                pre_args.push("-File".to_string());
+                return Some(UnwrappedScript {
+                    program: prog.to_string(),
+                    pre_args,
+                    ext: "ps1",
+                    utf8_bom: true,
+                    script_body,
+                    extra_args: Vec::new(),
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn unwrap_python(prog: &str, tokens: &[(String, usize, usize)]) -> Option<UnwrappedScript> {
+    let mut pre_args = Vec::new();
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let a = &tokens[i].0;
+        if a == "-c" {
+            let script = tokens.get(i + 1)?;
+            if script.0.is_empty() {
+                return None;
+            }
+            let extra = tokens[i + 2..].iter().map(|t| t.0.clone()).collect();
+            return Some(UnwrappedScript {
+                program: prog.to_string(),
+                pre_args,
+                ext: "py",
+                utf8_bom: false,
+                script_body: script.0.clone(),
+                extra_args: extra,
+            });
+        } else if matches!(
+            a.as_str(),
+            "-u" | "-B" | "-E" | "-s" | "-S" | "-I" | "-O" | "-OO" | "-q" | "-P"
+        ) {
+            pre_args.push(a.clone());
+            i += 1;
+        } else if matches!(a.as_str(), "-W" | "-X") {
+            pre_args.push(a.clone());
+            i += 1;
+            if i < tokens.len() {
+                pre_args.push(tokens[i].0.clone());
+                i += 1;
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn unwrap_node(prog: &str, tokens: &[(String, usize, usize)]) -> Option<UnwrappedScript> {
+    let mut pre_args = Vec::new();
+    let mut is_esm = false;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let a = &tokens[i].0;
+        if a == "-e" || a == "--eval" {
+            let script = tokens.get(i + 1)?;
+            if script.0.is_empty() {
+                return None;
+            }
+            let extra = tokens[i + 2..].iter().map(|t| t.0.clone()).collect();
+            return Some(UnwrappedScript {
+                program: prog.to_string(),
+                pre_args,
+                ext: if is_esm { "mjs" } else { "js" },
+                utf8_bom: false,
+                script_body: script.0.clone(),
+                extra_args: extra,
+            });
+        } else if a == "--input-type=module" {
+            is_esm = true;
+            i += 1;
+        } else if a == "--input-type" {
+            if let Some(val) = tokens.get(i + 1) {
+                if val.0 == "module" {
+                    is_esm = true;
+                }
+                i += 2;
+            } else {
+                return None;
+            }
+        } else if a.starts_with("--no-") || a.starts_with("--experimental-") {
+            pre_args.push(a.clone());
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn resolve_interpreter_exe(prog: &str, live_path: &str) -> PathBuf {
+    let p = PathBuf::from(prog);
+    if p.is_absolute() || prog.contains('\\') || prog.contains('/') {
+        return p;
+    }
+    let lower = prog.to_ascii_lowercase();
+    if lower == "powershell" || lower == "powershell.exe" {
+        let sys_ps = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        if sys_ps.is_file() {
+            return sys_ps;
+        }
+    }
+    let candidates: Vec<String> = if lower.ends_with(".exe") {
+        vec![prog.to_string()]
+    } else if lower == "python3" {
+        vec!["python3.exe".to_string(), "python.exe".to_string()]
+    } else {
+        vec![format!("{}.exe", prog), prog.to_string()]
+    };
+    for dir in live_path.split(';') {
+        let d = dir.trim();
+        if d.is_empty() {
+            continue;
+        }
+        for name in &candidates {
+            let cand = PathBuf::from(d).join(name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    p
+}
+
+fn win_path_to_wsl_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let cleaned = s.strip_prefix("//?/").unwrap_or(&s);
+    if cleaned.len() >= 2 && cleaned.as_bytes()[0].is_ascii_alphabetic() && cleaned.as_bytes()[1] == b':' {
+        let drive = (cleaned.as_bytes()[0] as char).to_ascii_lowercase();
+        let rest = &cleaned[2..];
+        format!("/mnt/{}{}", drive, rest)
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn stage_temp_script(ext: &str, body: &str, utf8_bom: bool) -> std::io::Result<PathBuf> {
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = env::temp_dir().join(format!(
+    let base_dir = crate::sftp::default_transfer_dir();
+    let _ = std::fs::create_dir_all(&base_dir);
+    let path = base_dir.join(format!(
         "dropbear-win-stage-{}-{}.{}",
         std::process::id(),
         seq,
         ext
     ));
-    std::fs::write(&path, body.as_bytes())?;
+    if utf8_bom {
+        let mut bytes = Vec::with_capacity(3 + body.len());
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        bytes.extend_from_slice(body.as_bytes());
+        std::fs::write(&path, &bytes)?;
+    } else {
+        std::fs::write(&path, body.as_bytes())?;
+    }
     Ok(path)
 }
 
@@ -474,5 +932,66 @@ mod tests {
         assert!(is_runas_user_command("runas-user --active whoami"));
         assert!(!is_runas_user_command("runas-user2"));
         assert!(!is_runas_user_command("echo runas-user"));
+    }
+
+    #[test]
+    fn test_unwrap_powershell_command() {
+        let u = try_unwrap_interpreter_command(
+            r#"powershell -NoProfile -Command "Write-Output \"中文测试\"; $x = 1""#,
+        )
+        .unwrap();
+        assert_eq!(u.ext, "ps1");
+        assert!(u.utf8_bom);
+        assert_eq!(
+            u.pre_args,
+            vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        );
+        assert_eq!(u.script_body, r#"Write-Output "中文测试"; $x = 1"#);
+
+        // Must NOT unwrap `-Command -` (reads stdin)
+        assert!(try_unwrap_interpreter_command("powershell -NoProfile -Command -").is_none());
+
+        // Must NOT unwrap compound cmd.exe commands with top-level &&
+        assert!(try_unwrap_interpreter_command(
+            r#"powershell -NoProfile -Command "echo 1" && echo 2"#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_unwrap_python_and_node() {
+        let py = try_unwrap_interpreter_command(
+            r#"C:\Python314\python.exe -u -c "import sys; print(sys.argv[1])" hello_arg"#,
+        )
+        .unwrap();
+        assert_eq!(py.ext, "py");
+        assert!(!py.utf8_bom);
+        assert_eq!(py.pre_args, vec!["-u"]);
+        assert_eq!(py.script_body, "import sys; print(sys.argv[1])");
+        assert_eq!(py.extra_args, vec!["hello_arg"]);
+
+        let js = try_unwrap_interpreter_command(
+            r#"node --input-type=module -e "console.log('esm_ok')""#,
+        )
+        .unwrap();
+        assert_eq!(js.ext, "mjs");
+        assert_eq!(js.script_body, "console.log('esm_ok')");
+
+        // Must NOT unwrap `node -p` (auto-print semantics differ from file execution)
+        assert!(try_unwrap_interpreter_command(r#"node -p "1 + 2""#).is_none());
+    }
+
+    #[test]
+    fn test_unwrap_wsl_bash_and_path_conv() {
+        let w = try_unwrap_wsl_bash(r#"wsl-bash -c "echo 'hello && world'""#).unwrap();
+        assert_eq!(w.ext, "sh");
+        assert_eq!(w.script_body, "echo 'hello && world'");
+
+        assert_eq!(
+            win_path_to_wsl_path(std::path::Path::new(
+                r"C:\Users\Amamiya\AppData\Local\Temp\stage.sh"
+            )),
+            "/mnt/c/Users/Amamiya/AppData/Local/Temp/stage.sh"
+        );
     }
 }
