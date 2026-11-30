@@ -4,6 +4,7 @@ mod dbx;
 mod exec;
 mod mcp;
 mod qjs;
+mod qjs_io;
 mod scp;
 mod server;
 mod service;
@@ -95,11 +96,49 @@ fn main() {
                 };
                 let cmd_str = String::from_utf8_lossy(&bytes).into_owned();
                 let mut stdin_bytes = Vec::new();
-                if exec::qjs_command_needs_ssh_stdin(cmd_str.trim()) {
+                if qjs_io::qjs_command_needs_ssh_stdin(cmd_str.trim()) {
                     use std::io::Read;
                     let _ = std::io::stdin().read_to_end(&mut stdin_bytes);
                 }
-                let out = exec::try_execute_qjs_chain_sync(
+                let out = qjs_io::try_execute_qjs_chain_sync(
+                    cmd_str.trim(),
+                    stdin_bytes,
+                    &std::collections::HashMap::new(),
+                )
+                .unwrap_or_else(|| qjs::QjsOutput {
+                    stdout: Vec::new(),
+                    stderr: b"qjs: failed to execute command\n".to_vec(),
+                    exit_code: 1,
+                });
+                use std::io::Write;
+                let _ = std::io::stdout().write_all(&out.stdout);
+                let _ = std::io::stderr().write_all(&out.stderr);
+                process::exit(out.exit_code as i32);
+            }
+            "--qjs-exec-file" => {
+                let path = match args.get(i + 1) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("dropbear-win: --qjs-exec-file requires a file path");
+                        process::exit(2);
+                    }
+                };
+                let cmd_str = match std::fs::read_to_string(path) {
+                    Ok(v) => {
+                        let _ = std::fs::remove_file(path);
+                        v
+                    }
+                    Err(e) => {
+                        eprintln!("dropbear-win: cannot read --qjs-exec-file '{}': {}", path, e);
+                        process::exit(2);
+                    }
+                };
+                let mut stdin_bytes = Vec::new();
+                if qjs_io::qjs_command_needs_ssh_stdin(cmd_str.trim()) {
+                    use std::io::Read;
+                    let _ = std::io::stdin().read_to_end(&mut stdin_bytes);
+                }
+                let out = qjs_io::try_execute_qjs_chain_sync(
                     cmd_str.trim(),
                     stdin_bytes,
                     &std::collections::HashMap::new(),

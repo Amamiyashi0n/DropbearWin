@@ -1,7 +1,7 @@
 use crate::account::AccountStore;
 use crate::dbx::{self, DbxEvent};
 use crate::exec::{self, StdinEvent};
-use crate::{agent, sftp, wsl::WslSupervisor};
+use crate::{agent, qjs_io, sftp, wsl::WslSupervisor};
 use russh::keys::ssh_key::PublicKey;
 use russh::server::{Auth, Handler, Msg, Server, Session};
 use russh::{Channel, ChannelId, CryptoVec};
@@ -121,9 +121,15 @@ impl Handler for ConnectionHandler {
         };
         let env_map = self.env_vars.clone();
         let port = self.port;
-        tokio::spawn(async move {
-            exec::run_exec(channel, handle, user, port, command, env_map, rx).await;
-        });
+        if qjs_io::command_contains_qjs(command.trim()) {
+            tokio::spawn(async move {
+                qjs_io::run_qjs_exec(channel, handle, user, command, env_map, rx).await;
+            });
+        } else {
+            tokio::spawn(async move {
+                exec::run_exec(channel, handle, user, port, command, env_map, rx).await;
+            });
+        }
         Ok(())
     }
 
@@ -182,6 +188,20 @@ impl Handler for ConnectionHandler {
             let env_map = self.env_vars.clone();
             tokio::spawn(async move {
                 dbx::run_dbx_session(channel, handle, user, env_map, rx).await;
+            });
+        } else if name == "qjs" || name == "dropbear-qjs-v1" {
+            let (tx, rx) = mpsc::channel::<StdinEvent>(64);
+            self.exec_stdin.insert(channel, tx);
+            session.channel_success(channel)?;
+            let handle = session.handle();
+            let user = if self.auth_user.is_empty() {
+                "unknown".to_string()
+            } else {
+                self.auth_user.clone()
+            };
+            let env_map = self.env_vars.clone();
+            tokio::spawn(async move {
+                qjs_io::run_qjs_subsystem(channel, handle, user, env_map, rx).await;
             });
         } else {
             session.channel_failure(channel)?;

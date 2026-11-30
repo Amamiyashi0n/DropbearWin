@@ -17,6 +17,12 @@ pub struct QjsOutput {
     pub exit_code: u32,
 }
 
+#[derive(Clone, Default)]
+pub struct QjsStreamHooks {
+    pub on_stdout: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    pub on_stderr: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum QjsSource {
     Eval { code: String, print_result: bool },
@@ -462,6 +468,15 @@ pub fn execute_qjs(
     stdin_bytes: Vec<u8>,
     extra_env: &HashMap<String, String>,
 ) -> QjsOutput {
+    execute_qjs_streaming(parsed, stdin_bytes, extra_env, None)
+}
+
+pub fn execute_qjs_streaming(
+    parsed: &QjsParsedArgs,
+    stdin_bytes: Vec<u8>,
+    extra_env: &HashMap<String, String>,
+    hooks: Option<QjsStreamHooks>,
+) -> QjsOutput {
     if parsed.show_help {
         return QjsOutput {
             stdout: HELP_TEXT.as_bytes().to_vec(),
@@ -576,21 +591,34 @@ pub fn execute_qjs(
     let exit_code: u32 = ctx.with(|ctx| {
         let globals = ctx.globals();
 
+        let out_hook = hooks.as_ref().and_then(|h| h.on_stdout.clone());
+        let err_hook = if parsed.merge_stderr {
+            out_hook.clone()
+        } else {
+            hooks.as_ref().and_then(|h| h.on_stderr.clone())
+        };
+
         let out_c = stdout_buf.clone();
+        let out_h = out_hook.clone();
         let _ = globals.set(
             "__host_stdout",
             Function::new(ctx.clone(), move |s: String| {
-                if let Ok(mut b) = out_c.lock() {
+                if let Some(ref cb) = out_h {
+                    cb(s.as_bytes());
+                } else if let Ok(mut b) = out_c.lock() {
                     b.extend_from_slice(s.as_bytes());
                 }
             }),
         );
 
         let err_c = stderr_buf.clone();
+        let err_h = err_hook.clone();
         let _ = globals.set(
             "__host_stderr",
             Function::new(ctx.clone(), move |s: String| {
-                if let Ok(mut b) = err_c.lock() {
+                if let Some(ref cb) = err_h {
+                    cb(s.as_bytes());
+                } else if let Ok(mut b) = err_c.lock() {
                     b.extend_from_slice(s.as_bytes());
                 }
             }),
@@ -892,12 +920,27 @@ pub fn execute_qjs(
         }
     });
 
-    let stdout = stdout_buf.lock().map(|v| v.clone()).unwrap_or_default();
-    let stderr = if parsed.merge_stderr {
+    let mut stdout = stdout_buf.lock().map(|v| v.clone()).unwrap_or_default();
+    let mut stderr = if parsed.merge_stderr {
         Vec::new()
     } else {
         stderr_buf.lock().map(|v| v.clone()).unwrap_or_default()
     };
+    if let Some(ref h) = hooks {
+        if !stdout.is_empty() {
+            if let Some(ref cb) = h.on_stdout {
+                cb(&stdout);
+                stdout.clear();
+            }
+        }
+        if !stderr.is_empty() {
+            let cb_opt = if parsed.merge_stderr { &h.on_stdout } else { &h.on_stderr };
+            if let Some(ref cb) = cb_opt {
+                cb(&stderr);
+                stderr.clear();
+            }
+        }
+    }
     QjsOutput {
         stdout,
         stderr,

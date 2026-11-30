@@ -1040,8 +1040,21 @@ fn desktop_launch_win(
 
 fn build_runas_cmdline(command: &str) -> String {
     let trimmed = command.trim();
-    if crate::exec::command_contains_qjs(trimmed) {
+    if crate::qjs_io::command_contains_qjs(trimmed) {
         if let Ok(exe) = std::env::current_exe() {
+            // Avoid Windows CreateProcessW 32,767-char command-line limit when script > 16KB
+            if trimmed.len() > 16_000 {
+                let dir = crate::sftp::default_transfer_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp = dir.join(format!("db-qjs-runas-{}-{}.cmd.txt", std::process::id(), ts));
+                if std::fs::write(&tmp, trimmed.as_bytes()).is_ok() {
+                    return format!("\"{}\" --qjs-exec-file \"{}\"", exe.display(), tmp.display());
+                }
+            }
             let b64 = crate::qjs::b64_encode(trimmed.as_bytes());
             return format!("\"{}\" --qjs-exec-b64 {}", exe.display(), b64);
         }

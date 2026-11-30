@@ -249,7 +249,7 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                 .and_then(|v| v.as_str())
                 .unwrap_or("cmd");
             if shell != "powershell" {
-                if let Some(out) = crate::exec::try_execute_qjs_chain_sync(
+                if let Some(out) = crate::qjs_io::try_execute_qjs_chain_sync(
                     cmd_str.trim(),
                     Vec::new(),
                     &HashMap::new(),

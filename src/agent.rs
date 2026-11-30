@@ -98,6 +98,8 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         "script_staging": true,
         "qjs": true,
         "script_preference": "qjs",
+        "qjs_subsystem": "qjs",
+        "qjs_subsystems": ["qjs", "dropbear-qjs-v1"],
         "user_switch": true,
         "bg_detach": true,
         "path_refreshed": true,
