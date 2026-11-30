@@ -165,6 +165,20 @@ fn map_io_err(e: &std::io::Error) -> u32 {
     }
 }
 
+pub fn default_transfer_dir() -> PathBuf {
+    let dir = env::temp_dir();
+    let _ = fs::create_dir_all(&dir);
+    let s = dir.to_string_lossy();
+    let trimmed = s.trim_end_matches(|c| c == '\\' || c == '/');
+    if trimmed.is_empty() {
+        dir
+    } else if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        PathBuf::from(format!("{}\\", trimmed))
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
 fn normalize_win_path(raw: &str, base: &Path) -> PathBuf {
     let s = raw.trim();
     if s.is_empty() || s == "." || s == "~" {
@@ -217,7 +231,7 @@ pub async fn run_sftp_session(
     handle: Handle,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) {
-    let base_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+    let base_dir = default_transfer_dir();
     let mut handles: HashMap<String, OpenHandle> = HashMap::new();
     let mut next_hid: u64 = 1;
     let mut buf: Vec<u8> = Vec::new();
@@ -554,5 +568,10 @@ mod tests {
         let p = normalize_win_path("/C:/Windows/Temp/test.bin", base);
         assert_eq!(p.to_string_lossy(), r"C:\Windows\Temp\test.bin");
         assert_eq!(to_sftp_display_path(&p), "/C:/Windows/Temp/test.bin");
+
+        let def = default_transfer_dir();
+        assert_eq!(normalize_win_path(".", &def), def);
+        assert_eq!(normalize_win_path("~", &def), def);
+        assert_eq!(normalize_win_path("upload.bin", &def), def.join("upload.bin"));
     }
 }

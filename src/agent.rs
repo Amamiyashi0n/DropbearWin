@@ -45,7 +45,7 @@ pub fn agent_banner() -> String {
         "\r\n[DropbearWin Agent discovery ({})]\r\n\
 Server capabilities:\r\n\
   - Runtime: Pure Rust SSH2/SFTP server (next branch, no embedded qjs)\r\n\
-  - File transfer: SFTP v3 (`sftp`) and SCP (`scp`) supported natively\r\n\
+  - File transfer: SFTP v3 (`sftp`) and SCP (`scp`) supported natively (default transfer dir: Windows temp dir)\r\n\
   - Long commands: up to 64 KB per SSH exec (automatically bypasses Windows 8 KB cmd.exe limit)\r\n\
 {}\
   - Live PATH: System + User PATH refreshed automatically on every connection\r\n\
@@ -106,6 +106,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         "pty": false,
         "transport": "pipes",
         "sftp": true,
+        "sftp_default_dir": crate::sftp::default_transfer_dir().to_string_lossy().into_owned(),
         "exec_encoding": "raw",
         "control_encoding": "base64",
         "exec_protocols": [1, 2],

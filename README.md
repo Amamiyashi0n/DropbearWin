@@ -130,8 +130,8 @@ Windows 侧也可通过 `scripts/build-via-wsl.ps1` 委托 WSL 执行构建；�
 | `src/main.rs` | CLI 参数解析与运行入口 |
 | `src/server.rs` | 基于 `russh` 的 SSH2 服务端与子系统分发 |
 | `src/account.rs` | PBKDF2-HMAC-SHA256 `account.conf`、`authorized_keys` 与 Ed25519 主机密钥 |
-| `src/sftp.rs` | 原生异步 SFTP v3 子系统 |
-| `src/scp.rs` | 原生 Legacy SCP（`scp -t`/`-f`/`-r`）文件与递归目录传输 |
+| `src/sftp.rs` | 原生异步 SFTP v3 子系统（默认传输目录为 Windows 临时目录） |
+| `src/scp.rs` | 原生 Legacy SCP（`scp -t`/`-f`/`-r`）文件与递归目录传输（相对路径默认落盘至 Windows 临时目录） |
 | `src/dbx.rs` | `dropbear-exec-v1`（DBX1/DBX2）结构化执行子系统 |
 | `src/exec.rs` | 命令执行、>7.5 KB 暂存、`runas-user`/`bg`/`wsl-bridge` 直通 |
 | `src/win_runas.rs` | `runas-user` / `bg` / `--desktop-launch` Windows 令牌与会话引擎 |

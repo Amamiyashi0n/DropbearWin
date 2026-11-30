@@ -1,7 +1,6 @@
 use crate::exec::StdinEvent;
 use russh::server::Handle;
 use russh::{ChannelId, CryptoVec};
-use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -123,6 +122,9 @@ pub fn parse_scp_command(cmd: &str) -> Result<ScpArgs, String> {
 
 pub fn normalize_scp_path(raw: &str) -> PathBuf {
     let s = raw.trim();
+    if s.is_empty() || s == "." || s == "~" {
+        return crate::sftp::default_transfer_dir();
+    }
     let stripped = if s.len() >= 3
         && s.as_bytes()[0] == b'/'
         && s.as_bytes()[1].is_ascii_alphabetic()
@@ -141,9 +143,7 @@ pub fn normalize_scp_path(raw: &str) -> PathBuf {
     if is_win_abs || p.is_absolute() {
         p
     } else {
-        env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from(r"C:\"))
-            .join(p)
+        crate::sftp::default_transfer_dir().join(p)
     }
 }
 
@@ -502,5 +502,9 @@ mod tests {
     fn test_normalize_scp_path() {
         let p = normalize_scp_path("/C:/Windows/Temp/a.bin");
         assert_eq!(p.to_string_lossy(), r"C:\Windows\Temp\a.bin");
+
+        let def = crate::sftp::default_transfer_dir();
+        assert_eq!(normalize_scp_path("."), def);
+        assert_eq!(normalize_scp_path("rel.bin"), def.join("rel.bin"));
     }
 }
