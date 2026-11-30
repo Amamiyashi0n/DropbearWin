@@ -1,14 +1,14 @@
-# DropbearWin (`next` — Pure Rust)
+# DropbearWin
 
-`DropbearWin` (`next` 分支) 是使用 **纯 Rust**（`russh` + `tokio` + `windows-sys`）完全重写的原生 Windows x64 SSH2 / SFTP v3 服务端，移除了旧版 C Dropbear 与 QuickJS-ng（`qjs`）依赖，同时保持对既有账号格式、Agent 自发现协议、`dropbear-exec-v1`（DBX1/DBX2）子系统、Windows SCM 服务、`runas-user`/`bg`/`--desktop-launch` 以及 `wsl-bridge`（Rust-mux）的兼容。
+`DropbearWin` 是使用 **Rust**（`russh` + `tokio` + `windows-sys`）构建的原生 Windows x64 单二进制 SSH2 / SFTP v3 / SCP 服务端，内置 QuickJS-NG（`qjs`）、原生 Rust stdio MCP（`--mcp` / `__dropbear_win_mcp_serve__`）、单二进制内嵌 Skill（零磁盘拆包）、三级用户 Temp 默认目录、长指令智能解包以及零依赖 Rust-mux `wsl-bridge`（WSL1/WSL2）。（原 C 版代码已归档在 `legacy` 分支。）
 
 ---
 
 ## 核心特性
 
-- **100% 纯 Rust 异步服务端（无内置 `qjs`）**：
+- **单二进制 Rust 异步服务端（内置 `qjs` + 内置 MCP + 零拆包 Skill）**：
   - 基于 `russh` + `tokio` 实现 SSH2 服务端、密码认证、公钥认证、`exec`/`shell`、`direct-tcpip` 端口转发及原生 **SFTP v3**。
-  - 默认**不内置 QuickJS-ng（`qjs`）**（`__dropbear_win_probe__` 上报 `"qjs": false`），以保持单文件轻量（~2.9 MB）与纯 Rust 构建栈；文件传输优先使用原生 SFTP v3，复杂参数/UTF-8 执行优先使用 `dropbear-exec-v1`（DBX2）或 `wsl-bridge`/`wsl-bash`。
+  - 内置 **QuickJS-NG（`qjs`）**（`"qjs": true`，支持 `-e`/`-p`/`<file>`/`-` stdin 零落盘及 `fs`/`env`/`hash` 宿主 API）与原生 **stdio MCP 服务端**（`--mcp` / `__dropbear_win_mcp_serve__`），所有 Skill 与 MCP 均内嵌于单 exe 中，不在磁盘拆包释放冗余文件。
 - **向下兼容既有账号与密钥**：
   - 直接兼容既有 `account.conf`（也兼容旧 `account`）两行格式：用户名 + `pbkdf2-sha256$<iterations>$<salt_hex>$<digest_hex>`（默认 100,000 次迭代，带并发 `Semaphore` 限流）。
   - 支持 `authorized_keys`（OpenSSH 公钥格式）认证，自动加载或生成 `hostkey_ed25519_openssh`。
@@ -98,7 +98,7 @@ ssh user@windows-host wsl-bash -c "whoami && uname -r"
 
 ## 构建（Pure Rust 交叉编译）
 
-`next` 分支不再依赖 Autoconf、Makefile、C Dropbear 或 QuickJS-ng，仅需 Rust 工具链与 `mingw-w64` 链接器。
+构建仅需 Rust 工具链（`x86_64-pc-windows-gnu` 与 `x86_64-unknown-linux-musl`）及 `mingw-w64` 交叉编译工具链，不再依赖 Autoconf / Makefile / 旧版 C Dropbear。
 
 ### 构建依赖（Debian WSL / Linux 容器）
 

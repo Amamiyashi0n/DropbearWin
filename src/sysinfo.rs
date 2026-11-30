@@ -241,7 +241,7 @@ pub fn toolsinfo_json() -> String {
 pub fn uname_output() -> String {
     let host = env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".to_string());
     let arch = env::consts::ARCH;
-    format!("Windows_NT {} {} (DropbearWin-next Rust)\n", host, arch)
+    format!("Windows_NT {} {} (DropbearWin Rust)\n", host, arch)
 }
 
 #[cfg(windows)]

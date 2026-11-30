@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::env;
 
-pub const SERVER_VERSION: &str = concat!("DropbearWin-next-", env!("CARGO_PKG_VERSION"));
+pub const SERVER_VERSION: &str = concat!("DropbearWin-", env!("CARGO_PKG_VERSION"));
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../skills/dropbear-win/SKILL.md");
 pub const EMBEDDED_WSL_SKILL_MD: &str =
     include_str!("../vendor/wsl-bridge/skills/wsl-bridge/SKILL.md");
@@ -30,7 +30,7 @@ pub fn agent_banner() -> String {
     };
 
     format!(
-        "\r\n[DropbearWin {ver}] rust-next | SFTP/SCP(user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs | mcp | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
+        "\r\n[{ver}] rust | SFTP/SCP(user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs | mcp | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
 Tools: {tools}\r\n\
 Probe: __dropbear_win_probe__ | __dropbear_win_guide__ | __dropbear_win_skill__ | __dropbear_win_manifest__ | sysinfo | toolsinfo{wsl_probe}\r\n",
         ver = SERVER_VERSION,
@@ -73,7 +73,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
     let mut obj = json!({
         "version": 2,
         "agent_context_version": 1,
-        "implementation": "rust-next",
+        "implementation": "rust",
         "os": "windows",
         "shell": shell_backend,
         "pty": false,
@@ -168,7 +168,7 @@ mod tests {
         assert_eq!(m["wsl_bridge_skill_sha256"].as_str().unwrap().len(), 64);
 
         let p: Value = serde_json::from_str(&probe_json("tester", "cmd", 22222)).unwrap();
-        assert_eq!(p["implementation"], "rust-next");
+        assert_eq!(p["implementation"], "rust");
         assert_eq!(p["qjs"], true);
         assert_eq!(p["sftp"], true);
         assert_eq!(p["exec_subsystem"], "dropbear-exec-v1");

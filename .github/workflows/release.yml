@@ -1,4 +1,4 @@
-name: Release Windows Binaries (Rust next)
+name: Release Windows Binaries
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create/update (e.g. v2026.94-next.1)'
+        description: 'Release tag to create/update (e.g. v2026.94.1)'
         required: true
         type: string
 
@@ -52,12 +52,12 @@ jobs:
 
           manifest = json.loads(pathlib.Path("dist/build-manifest.json").read_text(encoding="utf-8"))
           lines = [
-              "## DropbearWin (`next`) — Pure Rust Native Windows SSH2/SFTP Server",
+              "## DropbearWin — Native Windows Rust SSH2/SFTP/SCP Server",
               "",
               "### Highlights",
-              "- **100% Pure Rust Core (`russh` + `tokio` + `windows-sys`)**: Replaces the legacy C Dropbear/QuickJS codebase with a memory-safe, async Rust SSH2/SFTP v3 server.",
+              "- **Rust Single-Binary Core (`russh` + `tokio` + `windows-sys`)**: Native Windows x64 SSH2 / SFTP v3 / SCP server with 3-tier user Temp dir and smart long-command interpreter unwrapping.",
               "- **Drop-in Compatibility**: Compatible with existing PBKDF2-HMAC-SHA256 `account` files, `authorized_keys`, `dropbear-exec-v1` (DBX1/DBX2), Windows SCM service (`--service` / `--install-autostart` / `--uninstall`), `runas-user` / `bg` / `--desktop-launch`, and live Registry `PATH` refresh.",
-              "- **Built-in Agent Discovery & Skills**: Embeds `SKILL.md`, `wsl-bridge` `SKILL.md`, and `agent-mcp.json` directly into the binary with `__dropbear_win_probe__`, `__dropbear_win_guide__`, `__dropbear_win_skill__`, `__dropbear_win_manifest__`, and `__dropbear_win_mcp__`.",
+              "- **Embedded QuickJS-NG (`qjs`) + Embedded Stdio MCP + In-Binary Skills**: Built-in `qjs` (`-e`/`-p`/`<file>`/`-` with `fs`/`env`/`hash`), native Rust stdio MCP (`--mcp` / `__dropbear_win_mcp_serve__`), and zero-extraction in-binary Skills.",
               "- **Zero-Dependency Rust-Mux `wsl-bridge.exe`**: Companion WSL1/WSL2 bridge with embedded static `x86_64-unknown-linux-musl` Linux broker (zero Python/Perl in WSL).",
               "",
               "### Artifacts & SHA-256",
@@ -81,7 +81,7 @@ jobs:
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" dist/dropbear-win-x64.exe dist/wsl-bridge.exe dist/build-manifest.json --clobber
-            gh release edit "$TAG_NAME" --title "DropbearWin ${TAG_NAME} (Pure Rust next)" --notes-file release-notes.md
+            gh release edit "$TAG_NAME" --title "DropbearWin ${TAG_NAME}" --notes-file release-notes.md
           else
-            gh release create "$TAG_NAME" dist/dropbear-win-x64.exe dist/wsl-bridge.exe dist/build-manifest.json --title "DropbearWin ${TAG_NAME} (Pure Rust next)" --notes-file release-notes.md $PRERELEASE_FLAG
+            gh release create "$TAG_NAME" dist/dropbear-win-x64.exe dist/wsl-bridge.exe dist/build-manifest.json --title "DropbearWin ${TAG_NAME}" --notes-file release-notes.md $PRERELEASE_FLAG
           fi

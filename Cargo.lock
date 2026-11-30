@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "dropbear-win"
-version = "0.1.0-next.1"
+version = "2026.94.1"
 dependencies = [
  "hex",
  "hmac",

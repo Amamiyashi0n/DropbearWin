@@ -32,7 +32,7 @@ done
 case "$ARCH" in
   x64|all) ;;
   *)
-    echo "Unsupported architecture '$ARCH' on pure-Rust next branch (supported: x64, all)" >&2
+    echo "Unsupported architecture '$ARCH' (supported: x64, all)" >&2
     exit 2
     ;;
 esac
@@ -45,9 +45,10 @@ DROPBEAR_TARGET_DIR="${DROPBEAR_BUILD_ROOT:-${HOME}/.cache/dropbear-win-rs-targe
 WSL_BRIDGE_DIR="$PROJECT_ROOT/vendor/wsl-bridge"
 WSL_BRIDGE_TARGET="${WSL_BRIDGE_TARGET_DIR:-${HOME}/.cache/wsl-bridge-target}"
 
+rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR" "$DROPBEAR_TARGET_DIR" "$WSL_BRIDGE_TARGET"
 
-echo "=== DropbearWin (next) Pure Rust Cross-Compilation ==="
+echo "=== DropbearWin Rust Cross-Compilation ==="
 echo "  rustc : $(rustc --version)"
 echo "  cargo : $(cargo --version)"
 echo "  mingw : $(x86_64-w64-mingw32-gcc --version | head -n 1)"
