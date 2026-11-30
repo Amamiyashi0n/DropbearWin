@@ -174,8 +174,24 @@ fn is_system_temp_path(p: &Path) -> bool {
         || trimmed.contains("\\syswow64\\config\\systemprofile")
 }
 
+/// Path to the ephemeral fallback `<exe_dir>\temp` directory.
+pub fn ephemeral_temp_dir() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("temp")))
+}
+
+/// Remove `<exe_dir>\temp` so ephemeral fallback files are never preserved across restarts.
+pub fn cleanup_ephemeral_temp_dir() {
+    if let Some(dir) = ephemeral_temp_dir() {
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 #[cfg(windows)]
-fn resolve_user_temp_dir() -> Option<PathBuf> {
+fn resolve_preferred_user_temp_dir() -> Option<PathBuf> {
     use std::ffi::{c_void, OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE};
@@ -262,7 +278,7 @@ fn resolve_user_temp_dir() -> Option<PathBuf> {
     }
 
     unsafe {
-        // 1. Prefer the active (or any logged-on) interactive user's profile Temp
+        // Tier 1: Active or logged-on interactive user's AppData\Local\Temp
         let mut sessions_ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
         let mut count: u32 = 0;
         if WTSEnumerateSessionsW(
@@ -336,7 +352,7 @@ fn resolve_user_temp_dir() -> Option<PathBuf> {
             }
         }
 
-        // 2. Cold-boot fallback (no logged-on user): scan ProfileList for S-1-5-21-* user profiles
+        // Tier 2: Built-in Administrator profile (RID -500 in ProfileList, or existing C:\Users\Administrator)
         let plist_w = to_wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
         let mut plist: HKEY = std::ptr::null_mut();
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, plist_w.as_ptr(), 0, KEY_READ, &mut plist) == 0 {
@@ -361,7 +377,7 @@ fn resolve_user_temp_dir() -> Option<PathBuf> {
                 let sid_str = OsString::from_wide(&sid_buf[..sid_len as usize])
                     .to_string_lossy()
                     .into_owned();
-                if !sid_str.starts_with("S-1-5-21-") {
+                if !sid_str.starts_with("S-1-5-21-") || !sid_str.ends_with("-500") {
                     continue;
                 }
                 let mut pk: HKEY = std::ptr::null_mut();
@@ -406,9 +422,8 @@ fn resolve_user_temp_dir() -> Option<PathBuf> {
                     RegCloseKey(pk);
 
                     if let Some(pdir) = found_path {
-                        let local_app = pdir.join("AppData").join("Local");
-                        if local_app.is_dir() {
-                            let tdir = local_app.join("Temp");
+                        if pdir.is_dir() {
+                            let tdir = pdir.join("AppData").join("Local").join("Temp");
                             let _ = fs::create_dir_all(&tdir);
                             if tdir.is_dir() {
                                 RegCloseKey(plist);
@@ -420,21 +435,44 @@ fn resolve_user_temp_dir() -> Option<PathBuf> {
             }
             RegCloseKey(plist);
         }
+
+        let admin_profile = Path::new(r"C:\Users\Administrator");
+        if admin_profile.is_dir() {
+            let tdir = admin_profile.join("AppData").join("Local").join("Temp");
+            let _ = fs::create_dir_all(&tdir);
+            if tdir.is_dir() {
+                return Some(tdir);
+            }
+        }
     }
     None
 }
 
 #[cfg(not(windows))]
-fn resolve_user_temp_dir() -> Option<PathBuf> {
+fn resolve_preferred_user_temp_dir() -> Option<PathBuf> {
     None
 }
 
+/// Resolve default SFTP/SCP transfer directory:
+/// 1. Logged-on / active user's `AppData\Local\Temp` (or `%TEMP%` when running as regular user)
+/// 2. Built-in Administrator (`RID -500`) `AppData\Local\Temp`
+/// 3. Ephemeral `<exe_dir>\temp` (created on demand, wiped on startup/shutdown)
 pub fn default_transfer_dir() -> PathBuf {
     let env_tmp = env::temp_dir();
     let is_sys = is_system_temp_path(&env_tmp)
         || (cfg!(windows) && crate::sysinfo::runtime_security().session_id == 0);
     let dir = if is_sys {
-        resolve_user_temp_dir().unwrap_or(env_tmp)
+        resolve_preferred_user_temp_dir()
+            .or_else(|| {
+                let ephem = ephemeral_temp_dir()?;
+                let _ = fs::create_dir_all(&ephem);
+                if ephem.is_dir() {
+                    Some(ephem)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(env_tmp)
     } else {
         env_tmp
     };
