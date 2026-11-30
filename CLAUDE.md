@@ -13,8 +13,9 @@ DropbearWin is a native Windows x64 SSH2 / SFTP v3 / SCP server built in Rust (`
    - `ssh HOST __dropbear_win_probe__` (live JSON: `implementation: "rust"`, `qjs: true`, `sftp_default_dir`, `wsl_bridge`, `tools`, Windows token/session)
    - `ssh HOST __dropbear_win_guide__` | `__dropbear_win_skill__` | `__dropbear_win_manifest__` | `__dropbear_win_mcp__`
    - `ssh HOST __dropbear_win_mcp_serve__` (native stdio MCP server over SSH)
-2. **Use `qjs` for fast local JSON/file/hash scripting** (no PowerShell startup overhead):
-   - `ssh HOST qjs -e "print(env.temp())"` or pipe scripts via `ssh HOST qjs -`
+2. **Prefer `qjs` whenever writing scripts or editing files** (zero temp files, instant startup, UTF-8 safe):
+   - Pipe multi-line scripts via `ssh HOST qjs - [args...]` or run `ssh HOST qjs -e "..."` / `qjs -p "..."` using `fs`/`env`/`hash`/`ARGS`/`STDIN` instead of PowerShell/Python temp scripts.
+   - Fall back to PowerShell/Python/WSL only when Windows-specific APIs (SCM/WMI/COM) or external toolchains are needed.
 3. **Use `wsl-bridge` when `wsl_bridge` is `true`** (WSL1 & WSL2, zero Python/Perl):
    - `ssh HOST wsl-bridge status` | `wsl-bridge skill` | `wsl-bridge exec -- <cmd>` | `wsl-bash -c "<script>"`
 

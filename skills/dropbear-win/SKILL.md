@@ -18,7 +18,8 @@ Never hardcode credentials; use connection env or secret store.
 Run standalone via SSH exec: `uname [-a|-n|-r|-v|-m|-o]`, `sysinfo`, `cpuinfo`, `meminfo`, `diskinfo`, `toolsinfo`.
 Server refreshes merged `HKLM`+`HKCU` `PATH` on every connection and exposes discovered paths in `probe.tools`.
 
-## 3. Execution & Long Commands
+## 3. Execution & Scripting (Prefer `qjs`)
+- **Prefer built-in `qjs` (QuickJS-NG) whenever writing/running scripts or editing files**: pipe multi-line scripts via `qjs - [args...]` (zero temp files, instant startup, UTF-8 safe) or run `qjs -e "<js>"` / `qjs -p "<expr>"` / `qjs --stdin -e "<js>"` / `qjs <file>` instead of spawning PowerShell/Python or dropping temporary `.ps1`/`.py`/`.cmd` scripts. Globals: `print`, `console.{log,info,warn,error}`, `ARGS`, `STDIN`, `fs.{read,write,append,exists,ls,stat,mkdir,rm}`, `env.{get,all,cwd,temp}`, `hash.{sha256,sha256File}`. Fall back to PowerShell/Python/WSL only for Windows-only APIs (COM/WMI/SCM) or external toolchains.
 - Default shell is `cmd.exe` (non-PTY raw bytes); avoid PTY for automation.
 - **Auto-staging (>7.5 KB)**: Commands >7.5 KB without top-level `& | > <` are automatically unwrapped and staged to temp scripts:
   - `powershell`/`pwsh -Command` -> UTF-8 BOM `.ps1` (`-ExecutionPolicy Bypass -File`)
@@ -26,7 +27,6 @@ Server refreshes merged `HKLM`+`HKCU` `PATH` on every connection and exposes dis
   - `node -e/--eval` -> `.js` / `.mjs`
   - `wsl-bash -c` -> LF `.sh` (`/mnt/<drive>/...`)
   - Other long commands -> `.cmd` with `chcp 65001 >nul`
-- **Embedded `qjs` (QuickJS-NG)**: `qjs -e "<js>"` / `qjs -p "<expr>"` / `qjs <file>` / `qjs -` (stdin, zero temp file). Globals: `console.log/error`, `print`, `scriptArgs`, `fs.{read,write,append,exists,stat,ls,mkdir,rm}`, `env.{get,all,cwd,tempDir}`, `hash.{sha256,sha256File}`, `stdin.read()`, `os.{platform,arch}`.
 - **Structured exec (`dropbear-exec-v1`, DBX1/DBX2)**: Zero shell escaping, exact argv/cwd/UTF-8 env, lossless binary stdin/stdout (used by `dropbear_exec` / `dropbear_run_script`).
 
 ## 4. File Transfer (SFTP v3 & Legacy SCP)
