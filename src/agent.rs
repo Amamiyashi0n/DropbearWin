@@ -25,43 +25,25 @@ fn bundle_directory() -> String {
 pub fn agent_banner() -> String {
     let tools = sysinfo::tools_summary_line();
     let wsl_avail = sysinfo::wsl_bridge_available();
-    let wsl_distro = sysinfo::wsl_distro_name();
-    let wsl_line = if wsl_avail {
-        format!(
-            "  - Built-in WSL bridge ({}): `wsl-bridge <status|exec|bash|path|skill|mcp>` or `wsl-bash -c \"<cmd>\"` (rust-mux WSL1/WSL2, zero Python/Perl, ~1-27ms)\r\n",
-            wsl_distro
-        )
+    let wsl_cap = if wsl_avail {
+        format!(" | wsl-bridge({})/wsl-bash", sysinfo::wsl_distro_name())
     } else {
         String::new()
     };
-    let wsl_query = if wsl_avail {
-        "  ssh HOST wsl-bridge status           (live WSL user/sudo/tools/mounts JSON)\r\n\
-         ssh HOST wsl-bridge skill            (embedded wsl-bridge SKILL.md 鈥?read for Linux/WSL usage)\r\n"
+    let wsl_probe = if wsl_avail {
+        " | wsl-bridge status|skill"
     } else {
         ""
     };
 
     format!(
-        "\r\n[DropbearWin Agent discovery ({})]\r\n\
-Server capabilities:\r\n\
-  - Runtime: Pure Rust SSH2/SFTP server (next branch, no embedded qjs)\r\n\
-  - File transfer: SFTP v3 (`sftp`) and SCP (`scp`) supported natively (default transfer dir: user AppData\\Local\\Temp)\r\n\
-  - Long commands: up to 64 KB per SSH exec (automatically bypasses Windows 8 KB cmd.exe limit)\r\n\
-{}\
-  - Live PATH: System + User PATH refreshed automatically on every connection\r\n\
-  - User switch: `runas-user --list`, `runas-user [--admin] [--in-session] <user|--active> <cmd>`, `runas-user --session <id> <cmd>`, or `runas-user -p <pwd> <user> <cmd>`\r\n\
-  - Detached background: `bg [--log <file>] [--active|--user <u|id>|--admin|--in-session] <cmd>` (survives SSH disconnect, returns JSON pid)\r\n\
-  - Structured exec subsystem: `dropbear-exec-v1` (DBX1 & DBX2)\r\n\
-Available tools on this host:\r\n\
-  {}\r\n\
-Embedded Agent Skills & query commands (AI agents: query these first before planning work):\r\n\
-  ssh HOST __dropbear_win_guide__      (authoritative embedded DropbearWin + WSL agent guide)\r\n\
-  ssh HOST __dropbear_win_skill__      (full embedded DropbearWin SKILL.md)\r\n\
-{}\
-  ssh HOST __dropbear_win_probe__      (JSON capabilities, Windows token/session, and tools)\r\n\
-  ssh HOST __dropbear_win_manifest__   (embedded SKILL.md / wsl-bridge-skill.md / mcp.json paths & SHA-256)\r\n\
-  ssh HOST toolsinfo / sysinfo         (discovered tool paths / OS, CPU, memory, disk summary)\r\n\r\n",
-        SERVER_VERSION, wsl_line, tools, wsl_query
+        "\r\n[DropbearWin {ver}] rust-next | SFTP/SCP(user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
+Tools: {tools}\r\n\
+Probe: __dropbear_win_probe__ | __dropbear_win_guide__ | __dropbear_win_skill__ | __dropbear_win_manifest__ | sysinfo | toolsinfo{wsl_probe}\r\n",
+        ver = SERVER_VERSION,
+        wsl_cap = wsl_cap,
+        tools = tools,
+        wsl_probe = wsl_probe,
     )
 }
 
@@ -83,7 +65,7 @@ pub fn manifest_value() -> Value {
         "guide_command": "__dropbear_win_guide__",
         "skill_command": "__dropbear_win_skill__",
         "mcp_command": "__dropbear_win_mcp__",
-        "refresh": "Check on every connection; reload skill/MCP content when its SHA-256 changes"
+        "refresh": "Reload when sha256 changes"
     })
 }
 
@@ -119,7 +101,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         "access_token": sec.access_token,
         "server_executable": exe,
         "session_id": sec.session_id,
-        "identity_rule": "SSH user is a DropbearWin authentication label; ordinary commands inherit the server process Windows token",
+        "identity_rule": "SSH user is auth label; exec inherits server Windows token",
         "agent_guide_command": "__dropbear_win_guide__",
         "system_query_commands": ["uname", "sysinfo", "cpuinfo", "meminfo", "diskinfo", "toolsinfo"],
         "script_staging": true,
@@ -159,36 +141,17 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
 
 pub fn guide_markdown(ssh_user: &str, shell_backend: &str, port: u16) -> String {
     let sec = sysinfo::runtime_security();
+    let sftp_dir = crate::sftp::default_transfer_dir();
     format!(
-        "---\n\
-name: dropbear-win-agent-context\n\
-description: Authoritative connection, identity, and execution rules for DropbearWin (Rust next).\n\
-context_version: 1\n\
----\n\n\
-# DropbearWin Agent Context ({ver})\n\n\
-This embedded guide is authoritative for this server binary. Read `__dropbear_win_probe__` first when machine-readable context is needed.\n\n\
-## Current connection security context\n\n\
-- SSH authentication name: `{ssh_user}` (DropbearWin label only; not a Windows account)\n\
-- Effective Windows identity: `{win_user}`\n\
-- Access token: `{token}`\n\
-- Windows Session ID: `{sid}`\n\
-- Command shell: `{shell}` (not a POSIX shell)\n\
-- Listening port: `{port}`\n\n\
-## Required agent discovery\n\n\
-```text\n\
-ssh user@host __dropbear_win_probe__\n\
-ssh user@host __dropbear_win_guide__\n\
-ssh user@host __dropbear_win_skill__\n\
-ssh user@host wsl-bridge status\n\
-ssh user@host wsl-bridge skill\n\
-```\n\n\
-## Execution rules\n\n\
-- Prefer non-PTY exec for automation; stdout/stderr remain raw bytes.\n\
-- Commands longer than 7.5 KB are automatically staged to a temporary script file to bypass the 8 KB `cmd.exe` limit.\n\
-- Native SFTP v3 is built-in; use SFTP for binary/multiline file transfers.\n\
-- Built-in read-only commands: `uname`, `sysinfo`, `cpuinfo`, `meminfo`, `diskinfo`, `toolsinfo`.\n\n\
-## Embedded wsl-bridge (WSL1 & WSL2 Rust-Mux)\n\n\
-When `wsl_bridge` is `true` in `__dropbear_win_probe__`, prefer `wsl-bridge exec -- <cmd> [args...]` or `wsl-bash -c \"<script>\"` for POSIX/Linux tooling, UTF-8 text processing, and binary pipelines.\n",
+        "# DropbearWin ({ver})\n\
+Context: ssh_user=`{ssh_user}` (auth label) | win_user=`{win_user}` | token=`{token}` | session=`{sid}` | shell=`{shell}` | port=`{port}` | sftp_dir=`{sftp_dir}`\n\
+Discover: `__dropbear_win_probe__`, `__dropbear_win_manifest__`, `__dropbear_win_skill__`, `wsl-bridge status`, `wsl-bridge skill`\n\
+Rules:\n\
+- Non-PTY exec returns raw bytes; live HKLM+HKCU PATH refreshed per connection.\n\
+- >7.5KB cmds auto-stage natively (PS->BOM .ps1, Py->.py, Node->.js/.mjs, wsl-bash->.sh, else .cmd+chcp 65001).\n\
+- Native SFTP v3 & SCP (-O/-r); relative paths default to 3-tier user Temp (logged-on -> Admin -500 -> ephemeral exe\\temp).\n\
+- Built-ins: `runas-user` (`--list|--active|--session|--admin|--in-session|-p`), `bg`, `dropbear-exec-v1` (DBX1/DBX2), `uname|sysinfo|cpuinfo|meminfo|diskinfo|toolsinfo`.\n\
+- When `wsl_bridge=true`, use `wsl-bridge exec -- <cmd>` or `wsl-bash -c \"<cmd>\"` for POSIX/UTF-8/binary tasks.\n",
         ver = SERVER_VERSION,
         ssh_user = ssh_user,
         win_user = sec.windows_user,
@@ -196,6 +159,7 @@ When `wsl_bridge` is `true` in `__dropbear_win_probe__`, prefer `wsl-bridge exec
         sid = sec.session_id,
         shell = shell_backend,
         port = port,
+        sftp_dir = sftp_dir.display(),
     )
 }
 
@@ -257,5 +221,10 @@ mod tests {
         assert_eq!(p["sftp"], true);
         assert_eq!(p["exec_subsystem"], "dropbear-exec-v1");
         assert_eq!(p["default_port"], 22222);
+
+        let b = agent_banner();
+        assert!(b.len() < 600, "banner too verbose: {} bytes", b.len());
+        let g = guide_markdown("tester", "cmd", 22222);
+        assert!(g.len() < 1100, "guide too verbose: {} bytes", g.len());
     }
 }
