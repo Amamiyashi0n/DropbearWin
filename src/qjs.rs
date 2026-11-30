@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -28,7 +28,9 @@ pub enum QjsSource {
 pub struct QjsParsedArgs {
     pub source: QjsSource,
     pub script_args: Vec<String>,
+    pub cwd: Option<PathBuf>,
     pub read_stdin: bool,
+    pub merge_stderr: bool,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -40,6 +42,7 @@ pub fn is_qjs_command(trimmed: &str) -> bool {
 pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
     let mut i = 0usize;
     let mut read_stdin = false;
+    let mut cwd: Option<PathBuf> = None;
     let mut source: Option<QjsSource> = None;
     let mut script_args: Vec<String> = Vec::new();
 
@@ -55,7 +58,9 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
                 return Ok(QjsParsedArgs {
                     source: QjsSource::Stdin,
                     script_args: Vec::new(),
+                    cwd: None,
                     read_stdin: false,
+                    merge_stderr: false,
                     show_help: true,
                     show_version: false,
                 });
@@ -64,7 +69,9 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
                 return Ok(QjsParsedArgs {
                     source: QjsSource::Stdin,
                     script_args: Vec::new(),
+                    cwd: None,
                     read_stdin: false,
+                    merge_stderr: false,
                     show_help: false,
                     show_version: true,
                 });
@@ -72,6 +79,13 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
             "--stdin" => {
                 read_stdin = true;
                 i += 1;
+            }
+            "-C" | "--cwd" => {
+                let dir = args
+                    .get(i + 1)
+                    .ok_or_else(|| "qjs: --cwd requires a directory argument".to_string())?;
+                cwd = Some(PathBuf::from(dir));
+                i += 2;
             }
             "-e" | "--eval" => {
                 let code = args
@@ -131,20 +145,22 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
     Ok(QjsParsedArgs {
         source: final_source,
         script_args,
+        cwd,
         read_stdin,
+        merge_stderr: false,
         show_help: false,
         show_version: false,
     })
 }
 
 const HELP_TEXT: &str = "\
-DropbearWin built-in QuickJS-NG (qjs)\n\
+DropbearWin built-in QuickJS-NG (qjs) — in-process, no 8KB cmd.exe limit\n\
 Usage:\n\
-  qjs -e \"<js>\" [args...]          Evaluate JS code\n\
-  qjs -p \"<expr>\" [args...]        Evaluate JS expression and print result\n\
-  qjs <file.js> [args...]          Execute JS file\n\
-  qjs - [args...]                  Read JS script from stdin (zero temp files)\n\
-  qjs --stdin -e \"<js>\"            Read stdin into global STDIN string\n\
+  qjs [-C|--cwd <dir>] -e \"<js>\" [args...]   Evaluate JS code\n\
+  qjs [-C|--cwd <dir>] -p \"<expr>\" [args...] Evaluate JS expression and print result\n\
+  qjs [-C|--cwd <dir>] <file.js> [args...]    Execute JS file\n\
+  qjs [-C|--cwd <dir>] - [args...]            Read JS script from stdin (up to 16MB, zero temp files)\n\
+  qjs --stdin -e \"<js>\"                      Read stdin into global STDIN string\n\
 Host globals:\n\
   print(...), console.log/error/warn, ARGS, STDIN\n\
   fs:   read(p), write(p,s), append(p,s), exists(p), ls(p), stat(p), mkdir(p), rm(p)\n\
@@ -223,6 +239,15 @@ fn err_str(e: impl std::fmt::Display) -> String {
     format!("\0ERR:{}", e)
 }
 
+fn resolve_path(base: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
 pub fn execute_qjs(
     parsed: &QjsParsedArgs,
     stdin_bytes: Vec<u8>,
@@ -237,12 +262,38 @@ pub fn execute_qjs(
     }
     if parsed.show_version {
         return QjsOutput {
-            stdout: format!("DropbearWin qjs (QuickJS-NG / rquickjs) {}\n", crate::agent::SERVER_VERSION)
-                .into_bytes(),
+            stdout: format!(
+                "DropbearWin qjs (QuickJS-NG / rquickjs) {}\n",
+                crate::agent::SERVER_VERSION
+            )
+            .into_bytes(),
             stderr: Vec::new(),
             exit_code: 0,
         };
     }
+
+    let process_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let base_cwd = match &parsed.cwd {
+        Some(dir) => {
+            let resolved = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                process_cwd.join(dir)
+            };
+            if !resolved.is_dir() {
+                let err = format!("qjs: cannot chdir '{}': directory not found\n", dir.display())
+                    .into_bytes();
+                return if parsed.merge_stderr {
+                    QjsOutput { stdout: err, stderr: Vec::new(), exit_code: 1 }
+                } else {
+                    QjsOutput { stdout: Vec::new(), stderr: err, exit_code: 1 }
+                };
+            }
+            resolved
+        }
+        None => process_cwd,
+    };
+    let cwd_arc = Arc::new(base_cwd);
 
     let (script_code, print_result, stdin_str) = match &parsed.source {
         QjsSource::Eval { code, print_result } => (
@@ -250,20 +301,24 @@ pub fn execute_qjs(
             *print_result,
             String::from_utf8_lossy(&stdin_bytes).into_owned(),
         ),
-        QjsSource::File(path) => match fs::read_to_string(path) {
-            Ok(content) => (
-                content,
-                false,
-                String::from_utf8_lossy(&stdin_bytes).into_owned(),
-            ),
-            Err(e) => {
-                return QjsOutput {
-                    stdout: Vec::new(),
-                    stderr: format!("qjs: cannot read '{}': {}\n", path, e).into_bytes(),
-                    exit_code: 1,
-                };
+        QjsSource::File(path) => {
+            let full_path = resolve_path(&cwd_arc, path);
+            match fs::read_to_string(&full_path) {
+                Ok(content) => (
+                    content,
+                    false,
+                    String::from_utf8_lossy(&stdin_bytes).into_owned(),
+                ),
+                Err(e) => {
+                    let err = format!("qjs: cannot read '{}': {}\n", path, e).into_bytes();
+                    return if parsed.merge_stderr {
+                        QjsOutput { stdout: err, stderr: Vec::new(), exit_code: 1 }
+                    } else {
+                        QjsOutput { stdout: Vec::new(), stderr: err, exit_code: 1 }
+                    };
+                }
             }
-        },
+        }
         QjsSource::Stdin => (
             String::from_utf8_lossy(&stdin_bytes).into_owned(),
             false,
@@ -296,7 +351,11 @@ pub fn execute_qjs(
     };
 
     let stdout_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf: Arc<Mutex<Vec<u8>>> = if parsed.merge_stderr {
+        stdout_buf.clone()
+    } else {
+        Arc::new(Mutex::new(Vec::new()))
+    };
 
     let mut merged_env: HashMap<String, String> = env::vars().collect();
     for (k, v) in extra_env {
@@ -327,24 +386,35 @@ pub fn execute_qjs(
             }),
         );
 
+        let c_read = cwd_arc.clone();
         let _ = globals.set(
             "__host_fs_read",
-            Function::new(ctx.clone(), |p: String| match fs::read_to_string(&p) {
-                Ok(s) => ok_str(s),
-                Err(e) => err_str(e),
+            Function::new(ctx.clone(), move |p: String| {
+                match fs::read_to_string(resolve_path(&c_read, &p)) {
+                    Ok(s) => ok_str(s),
+                    Err(e) => err_str(e),
+                }
             }),
         );
+        let c_write = cwd_arc.clone();
         let _ = globals.set(
             "__host_fs_write",
-            Function::new(ctx.clone(), |p: String, s: String| match fs::write(&p, s.as_bytes()) {
-                Ok(()) => ok_str(String::new()),
-                Err(e) => err_str(e),
+            Function::new(ctx.clone(), move |p: String, s: String| {
+                match fs::write(resolve_path(&c_write, &p), s.as_bytes()) {
+                    Ok(()) => ok_str(String::new()),
+                    Err(e) => err_str(e),
+                }
             }),
         );
+        let c_append = cwd_arc.clone();
         let _ = globals.set(
             "__host_fs_append",
-            Function::new(ctx.clone(), |p: String, s: String| {
-                match OpenOptions::new().create(true).append(true).open(&p) {
+            Function::new(ctx.clone(), move |p: String, s: String| {
+                match OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(resolve_path(&c_append, &p))
+                {
                     Ok(mut f) => match f.write_all(s.as_bytes()) {
                         Ok(()) => ok_str(String::new()),
                         Err(e) => err_str(e),
@@ -353,54 +423,65 @@ pub fn execute_qjs(
                 }
             }),
         );
+        let c_exists = cwd_arc.clone();
         let _ = globals.set(
             "__host_fs_exists",
-            Function::new(ctx.clone(), |p: String| Path::new(&p).exists()),
+            Function::new(ctx.clone(), move |p: String| resolve_path(&c_exists, &p).exists()),
         );
+        let c_ls = cwd_arc.clone();
         let _ = globals.set(
             "__host_fs_ls",
-            Function::new(ctx.clone(), |p: String| match fs::read_dir(&p) {
-                Ok(rd) => {
-                    let mut names: Vec<String> = rd
-                        .filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .collect();
-                    names.sort();
-                    ok_str(serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string()))
+            Function::new(ctx.clone(), move |p: String| {
+                match fs::read_dir(resolve_path(&c_ls, &p)) {
+                    Ok(rd) => {
+                        let mut names: Vec<String> = rd
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect();
+                        names.sort();
+                        ok_str(serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string()))
+                    }
+                    Err(e) => err_str(e),
                 }
-                Err(e) => err_str(e),
             }),
         );
+        let c_stat = cwd_arc.clone();
         let _ = globals.set(
             "__host_fs_stat",
-            Function::new(ctx.clone(), |p: String| match fs::metadata(&p) {
-                Ok(m) => ok_str(
-                    json!({
-                        "is_file": m.is_file(),
-                        "is_dir": m.is_dir(),
-                        "size": m.len(),
-                        "readonly": m.permissions().readonly(),
-                    })
-                    .to_string(),
-                ),
-                Err(e) => err_str(e),
+            Function::new(ctx.clone(), move |p: String| {
+                match fs::metadata(resolve_path(&c_stat, &p)) {
+                    Ok(m) => ok_str(
+                        json!({
+                            "is_file": m.is_file(),
+                            "is_dir": m.is_dir(),
+                            "size": m.len(),
+                            "readonly": m.permissions().readonly(),
+                        })
+                        .to_string(),
+                    ),
+                    Err(e) => err_str(e),
+                }
             }),
         );
+        let c_mkdir = cwd_arc.clone();
         let _ = globals.set(
             "__host_fs_mkdir",
-            Function::new(ctx.clone(), |p: String| match fs::create_dir_all(&p) {
-                Ok(()) => ok_str(String::new()),
-                Err(e) => err_str(e),
+            Function::new(ctx.clone(), move |p: String| {
+                match fs::create_dir_all(resolve_path(&c_mkdir, &p)) {
+                    Ok(()) => ok_str(String::new()),
+                    Err(e) => err_str(e),
+                }
             }),
         );
+        let c_rm = cwd_arc.clone();
         let _ = globals.set(
             "__host_fs_rm",
-            Function::new(ctx.clone(), |p: String| {
-                let path = Path::new(&p);
+            Function::new(ctx.clone(), move |p: String| {
+                let path = resolve_path(&c_rm, &p);
                 let res = if path.is_dir() {
-                    fs::remove_dir_all(path)
+                    fs::remove_dir_all(&path)
                 } else {
-                    fs::remove_file(path)
+                    fs::remove_file(&path)
                 };
                 match res {
                     Ok(()) => ok_str(String::new()),
@@ -416,7 +497,6 @@ pub fn execute_qjs(
                 if let Some(v) = em1.get(&k) {
                     format!("1{}", v)
                 } else {
-                    // Case-insensitive fallback on Windows
                     let kl = k.to_ascii_lowercase();
                     for (ek, ev) in em1.iter() {
                         if ek.to_ascii_lowercase() == kl {
@@ -434,13 +514,10 @@ pub fn execute_qjs(
                 serde_json::to_string(&*em2).unwrap_or_else(|_| "{}".to_string())
             }),
         );
+        let c_cwd = cwd_arc.clone();
         let _ = globals.set(
             "__host_env_cwd",
-            Function::new(ctx.clone(), || {
-                env::current_dir()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            }),
+            Function::new(ctx.clone(), move || c_cwd.to_string_lossy().into_owned()),
         );
         let _ = globals.set(
             "__host_env_temp",
@@ -459,19 +536,23 @@ pub fn execute_qjs(
                 hex::encode(h.finalize())
             }),
         );
+        let c_hash = cwd_arc.clone();
         let _ = globals.set(
             "__host_hash_sha256_file",
-            Function::new(ctx.clone(), |p: String| match fs::read(&p) {
-                Ok(bytes) => {
-                    let mut h = Sha256::new();
-                    h.update(&bytes);
-                    ok_str(hex::encode(h.finalize()))
+            Function::new(ctx.clone(), move |p: String| {
+                match fs::read(resolve_path(&c_hash, &p)) {
+                    Ok(bytes) => {
+                        let mut h = Sha256::new();
+                        h.update(&bytes);
+                        ok_str(hex::encode(h.finalize()))
+                    }
+                    Err(e) => err_str(e),
                 }
-                Err(e) => err_str(e),
             }),
         );
 
-        let args_json = serde_json::to_string(&parsed.script_args).unwrap_or_else(|_| "[]".to_string());
+        let args_json =
+            serde_json::to_string(&parsed.script_args).unwrap_or_else(|_| "[]".to_string());
         let _ = globals.set("__host_args_json", args_json);
         let _ = globals.set("STDIN", stdin_str);
 
@@ -481,7 +562,12 @@ pub fn execute_qjs(
             }
             return 1;
         }
-        if let Err(e) = ctx.eval::<(), _>("globalThis.ARGS = JSON.parse(__host_args_json); delete globalThis.__host_args_json;").catch(&ctx) {
+        if let Err(e) = ctx
+            .eval::<(), _>(
+                "globalThis.ARGS = JSON.parse(__host_args_json); delete globalThis.__host_args_json;",
+            )
+            .catch(&ctx)
+        {
             if let Ok(mut b) = stderr_buf.lock() {
                 b.extend_from_slice(format!("qjs args init error: {}\n", e).as_bytes());
             }
@@ -493,7 +579,9 @@ pub fn execute_qjs(
             Ok(val) => {
                 if print_result {
                     let _ = globals.set("__dropbear_res", val);
-                    let _ = ctx.eval::<(), _>("print(__dropbear_fmt(__dropbear_res));").catch(&ctx);
+                    let _ = ctx
+                        .eval::<(), _>("print(__dropbear_fmt(__dropbear_res));")
+                        .catch(&ctx);
                 }
                 0
             }
@@ -507,7 +595,11 @@ pub fn execute_qjs(
     });
 
     let stdout = stdout_buf.lock().map(|v| v.clone()).unwrap_or_default();
-    let stderr = stderr_buf.lock().map(|v| v.clone()).unwrap_or_default();
+    let stderr = if parsed.merge_stderr {
+        Vec::new()
+    } else {
+        stderr_buf.lock().map(|v| v.clone()).unwrap_or_default()
+    };
     QjsOutput {
         stdout,
         stderr,
@@ -572,5 +664,31 @@ mod tests {
         let out = execute_qjs(&parsed, script.into_bytes(), &extra);
         assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "中文123|true|val99|arg0");
+    }
+
+    #[test]
+    fn test_qjs_cwd_and_large_inline_over_8kb() {
+        let dir = env::temp_dir().join(format!("db-qjs-cwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pad = "X".repeat(16000);
+        let code = format!(
+            "fs.write('rel.txt', '{}'); console.error('E'); print(fs.read('rel.txt').length + '|' + env.cwd());",
+            pad
+        );
+        let args = vec![
+            "-C".to_string(),
+            dir.to_string_lossy().into_owned(),
+            "-e".to_string(),
+            code,
+        ];
+        let mut parsed = parse_qjs_args(&args).unwrap();
+        parsed.merge_stderr = true;
+        let out = execute_qjs(&parsed, Vec::new(), &HashMap::new());
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stderr.is_empty());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("E\n16000|"), "unexpected output: {}", text);
     }
 }

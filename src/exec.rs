@@ -334,15 +334,9 @@ pub async fn run_exec(
         return;
     }
 
-    // 1c. Built-in embedded QuickJS-NG (`qjs -e/-p/<file>/-`)
-    if qjs::is_qjs_command(trimmed) && !has_unquoted_shell_operator(trimmed) {
-        let parts = split_args(trimmed);
-        let qjs_args = if parts.len() > 1 {
-            parts[1..].to_vec()
-        } else {
-            Vec::new()
-        };
-        let parsed = match qjs::parse_qjs_args(&qjs_args) {
+    // 1c. Built-in embedded QuickJS-NG (`qjs -e/-p/<file>/-`, optional `cd [/d] <dir> &&` and trailing `2>&1`)
+    if let Some(parsed_res) = try_parse_direct_qjs_command(trimmed) {
+        let parsed = match parsed_res {
             Ok(p) => p,
             Err(e) => {
                 let msg = format!("{}\n", e);
@@ -679,6 +673,141 @@ struct UnwrappedScript {
     utf8_bom: bool,
     script_body: String,
     extra_args: Vec<String>,
+}
+
+/// Split an optional leading `cd [/d] <dir> && <rest>` prefix when `&&` is unquoted.
+fn split_leading_cd_and(line: &str) -> Option<(PathBuf, &str)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = line.char_indices().peekable();
+    let mut and_pos: Option<usize> = None;
+
+    while let Some((idx, c)) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&(_, next)) = chars.peek() {
+                    if matches!(next, '"' | '\\') {
+                        chars.next();
+                    }
+                }
+            }
+        } else {
+            match c {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '^' => {
+                    chars.next();
+                }
+                '&' => {
+                    if let Some(&(_, '&')) = chars.peek() {
+                        and_pos = Some(idx);
+                        break;
+                    }
+                    return None;
+                }
+                '|' | '>' | '<' => return None,
+                _ => {}
+            }
+        }
+    }
+
+    let pos = and_pos?;
+    let lhs = line[..pos].trim();
+    let rhs = line[pos + 2..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
+    }
+
+    let tokens = split_args(lhs);
+    if tokens.len() == 2 && (tokens[0].eq_ignore_ascii_case("cd") || tokens[0].eq_ignore_ascii_case("chdir")) {
+        Some((PathBuf::from(&tokens[1]), rhs))
+    } else if tokens.len() == 3
+        && (tokens[0].eq_ignore_ascii_case("cd") || tokens[0].eq_ignore_ascii_case("chdir"))
+        && tokens[1].eq_ignore_ascii_case("/d")
+    {
+        Some((PathBuf::from(&tokens[2]), rhs))
+    } else {
+        None
+    }
+}
+
+/// Strip an unquoted trailing `2>&1` redirection if present.
+fn strip_trailing_merge_stderr(line: &str) -> (&str, bool) {
+    let s = line.trim_end();
+    if s.len() <= 4 || !s.ends_with("2>&1") {
+        return (s, false);
+    }
+    let prefix = &s[..s.len() - 4];
+    if !prefix.ends_with(' ') && !prefix.ends_with('\t') {
+        return (s, false);
+    }
+    // Verify the trailing `2>&1` is outside quotes
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = prefix.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if matches!(chars.peek(), Some('"') | Some('\\')) {
+                    chars.next();
+                }
+            }
+        } else {
+            match c {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '^' => {
+                    chars.next();
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_single || in_double {
+        return (s, false);
+    }
+    (prefix.trim_end(), true)
+}
+
+/// Parse a direct in-process `qjs` invocation (with optional leading `cd [/d] <dir> &&`
+/// and trailing `2>&1`), bypassing cmd.exe's 8,191-char command line limit.
+fn try_parse_direct_qjs_command(trimmed: &str) -> Option<Result<qjs::QjsParsedArgs, String>> {
+    let (prefix_cwd, rest) = match split_leading_cd_and(trimmed) {
+        Some((dir, r)) => (Some(dir), r),
+        None => (None, trimmed),
+    };
+    if !qjs::is_qjs_command(rest) {
+        return None;
+    }
+    let (qjs_cmd, merge_stderr) = strip_trailing_merge_stderr(rest);
+    if has_unquoted_shell_operator(qjs_cmd) {
+        return None;
+    }
+    let parts = split_args(qjs_cmd);
+    let qjs_args = if parts.len() > 1 {
+        &parts[1..]
+    } else {
+        &[]
+    };
+    Some(qjs::parse_qjs_args(qjs_args).map(|mut parsed| {
+        if parsed.cwd.is_none() {
+            parsed.cwd = prefix_cwd;
+        }
+        parsed.merge_stderr = merge_stderr;
+        parsed
+    }))
 }
 
 /// Detect unquoted top-level cmd.exe shell operators (`&`, `|`, `>`, `<`).
@@ -1147,5 +1276,36 @@ mod tests {
             )),
             "/mnt/c/Users/Amamiya/AppData/Local/Temp/stage.sh"
         );
+    }
+
+    #[test]
+    fn test_direct_qjs_cd_and_merge_stderr_bypass_8kb() {
+        let pad = "Z".repeat(16000);
+        let cmd = format!(
+            r#"cd /d "C:\Windows\Temp" && qjs -e "const s='{}'; print(s.length);" 2>&1"#,
+            pad
+        );
+        let parsed = try_parse_direct_qjs_command(&cmd).unwrap().unwrap();
+        assert_eq!(parsed.cwd, Some(PathBuf::from(r"C:\Windows\Temp")));
+        assert!(parsed.merge_stderr);
+        match parsed.source {
+            qjs::QjsSource::Eval { code, print_result } => {
+                assert!(!print_result);
+                assert!(code.len() > 16000);
+            }
+            _ => panic!("expected Eval source"),
+        }
+
+        // Plain cd + qjs -
+        let p2 = try_parse_direct_qjs_command(r#"cd C:\Temp && qjs - arg1"#).unwrap().unwrap();
+        assert_eq!(p2.cwd, Some(PathBuf::from(r"C:\Temp")));
+        assert!(!p2.merge_stderr);
+        assert!(p2.read_stdin);
+        assert_eq!(p2.script_args, vec!["arg1"]);
+
+        // Must NOT hijack real shell pipes or redirections
+        assert!(try_parse_direct_qjs_command(r#"qjs -e "print(1)" | findstr 1"#).is_none());
+        assert!(try_parse_direct_qjs_command(r#"qjs -e "print(1)" > out.txt"#).is_none());
+        assert!(try_parse_direct_qjs_command(r#"cd C:\Temp && qjs -e "print(1)" && echo done"#).is_none());
     }
 }
