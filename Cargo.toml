@@ -35,6 +35,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_Networking_WinHttp",
+    "Win32_System_Console",
 ] }
 
 [profile.release]

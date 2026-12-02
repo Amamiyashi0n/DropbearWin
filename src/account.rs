@@ -163,6 +163,56 @@ impl AccountStore {
         false
     }
 
+    pub fn has_account(&self) -> bool {
+        self.load_account().is_ok()
+    }
+
+    /// Interactive first-run account & password setup (compatible with legacy C DropbearWin).
+    /// Masks password input when stdin is an interactive Windows console; supports piped stdin for tests.
+    pub fn prompt_first_run_setup(&self) -> Result<String, String> {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let stdout = std::io::stdout();
+        let mut writer = stdout.lock();
+        self.prompt_first_run_setup_with_io(&mut reader, &mut writer, true)
+    }
+
+    pub fn prompt_first_run_setup_with_io<R: std::io::BufRead, W: std::io::Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+        mask_console: bool,
+    ) -> Result<String, String> {
+        let _ = write!(writer, "Dropbear for Windows first-run setup\nSSH username: ");
+        let _ = writer.flush();
+        let username = read_trimmed_line(reader)?
+            .ok_or_else(|| "setup cancelled: no username provided".to_string())?;
+        if username.is_empty() || username.contains('\n') || username.contains('\r') {
+            return Err("invalid or empty username".to_string());
+        }
+
+        loop {
+            let _ = write!(writer, "SSH password: ");
+            let _ = writer.flush();
+            let password = read_secret_line(reader, writer, mask_console)?
+                .ok_or_else(|| "setup cancelled: no password provided".to_string())?;
+            if password.is_empty() {
+                let _ = writeln!(writer, "Password cannot be empty. Please try again.");
+                continue;
+            }
+            let _ = write!(writer, "Confirm SSH password: ");
+            let _ = writer.flush();
+            let confirm = read_secret_line(reader, writer, mask_console)?
+                .ok_or_else(|| "setup cancelled: password confirmation aborted".to_string())?;
+            if password == confirm {
+                self.write_account(&username, &password)?;
+                let _ = writeln!(writer, "Configuration created in {}", self.data_dir.display());
+                return Ok(username);
+            }
+            let _ = writeln!(writer, "Passwords do not match. Please try again.");
+        }
+    }
+
     pub fn load_or_create_hostkey(&self) -> Result<PrivateKey, String> {
         let path = self.hostkey_path();
         if path.is_file() {
@@ -237,7 +287,7 @@ pub fn resolve_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     Ok(env::temp_dir().join("DropbearWin"))
 }
 
-fn installed_data_path() -> Option<PathBuf> {
+pub fn installed_data_path() -> Option<PathBuf> {
     if let Ok(pd) = env::var("ProgramData") {
         if !pd.is_empty() {
             return Some(Path::new(&pd).join("DropbearWin"));
@@ -276,6 +326,55 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn read_trimmed_line<R: std::io::BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read input: {}", e))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
+fn read_secret_line<R: std::io::BufRead, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    mask_console: bool,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        if mask_console {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::System::Console::{
+                GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+            };
+            let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            let mut prev_mode: u32 = 0;
+            let is_con = !h.is_null()
+                && h != INVALID_HANDLE_VALUE
+                && unsafe { GetConsoleMode(h, &mut prev_mode) != 0 };
+            if is_con {
+                unsafe {
+                    let _ = SetConsoleMode(h, prev_mode & !ENABLE_ECHO_INPUT);
+                }
+                let res = read_trimmed_line(reader);
+                unsafe {
+                    let _ = SetConsoleMode(h, prev_mode);
+                }
+                let _ = writeln!(writer);
+                let _ = writer.flush();
+                return res;
+            }
+        }
+    }
+    let _ = (writer, mask_console);
+    read_trimmed_line(reader)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +404,32 @@ mod tests {
         assert!(constant_time_eq(b"hello", b"hello"));
         assert!(!constant_time_eq(b"hello", b"hellx"));
         assert!(!constant_time_eq(b"hello", b"hell"));
+    }
+
+    #[test]
+    fn test_interactive_first_run_setup_with_retry() {
+        let dir = env::temp_dir().join(format!("db-win-setup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = AccountStore::new(Some(dir.clone())).unwrap();
+        assert!(!store.has_account());
+
+        let input = b"admin\npass1\npass2\nsecret99\nsecret99\n";
+        let mut cursor = std::io::Cursor::new(&input[..]);
+        let mut out = Vec::new();
+        let user = store
+            .prompt_first_run_setup_with_io(&mut cursor, &mut out, false)
+            .unwrap();
+        assert_eq!(user, "admin");
+        assert!(store.has_account());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Passwords do not match"));
+        assert!(text.contains("Configuration created in"));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(store.verify_password("admin", "secret99")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

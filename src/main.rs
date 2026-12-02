@@ -27,11 +27,14 @@ Options:\n\
   -p, --port <port>              Listen port (default: 22)\n\
   -b, --bind <addr>              Bind address (default: 0.0.0.0)\n\
   --data-dir <dir>               Override data directory (account, authorized_keys, hostkey)\n\
+  --setup                        Interactive first-run SSH account & password setup\n\
   --set-account <user> <pass>    Create/update PBKDF2-SHA256 account file and exit\n\
   --service [name]               Run as Windows SCM service (default name: DropbearWin)\n\
-  --install-autostart            Install and start Windows SCM service\n\
-  --uninstall                    Stop and remove Windows SCM service\n\
+  --install-autostart            Install to Program Files, migrate data, and register AUTO_START service\n\
+  --uninstall [--purge-data]     Stop and remove Windows SCM service (optionally purge data)\n\
   --service-name <name>          Override Windows SCM service name\n\
+  -K <secs>                      Legacy keepalive interval flag (accepted for compatibility)\n\
+  --mcp                          Run embedded stdio MCP server\n\
   --desktop-launch [opts] <cmd>  Launch program in interactive desktop user session\n\
   --wsl-bridge [args...]         Run embedded wsl-bridge (supports --extract / --install-shims)\n\
   --qjs [args...]                Run embedded QuickJS-NG script engine (-e/-p/<file>/-)\n\
@@ -52,9 +55,11 @@ fn main() {
     let mut bind_addr = "0.0.0.0".to_string();
     let mut data_dir: Option<PathBuf> = None;
     let mut set_account: Option<(String, String)> = None;
+    let mut do_setup = false;
     let mut run_as_service = false;
     let mut do_install = false;
     let mut do_uninstall = false;
+    let mut purge_data = false;
     let mut service_name = service::DEFAULT_SERVICE_NAME.to_string();
 
     let mut i = 0;
@@ -202,6 +207,18 @@ fn main() {
             "--uninstall" => {
                 do_uninstall = true;
             }
+            "--purge-data" => {
+                purge_data = true;
+            }
+            "--setup" => {
+                do_setup = true;
+            }
+            "-K" => {
+                // Legacy Dropbear keepalive flag — accepted for SCM command-line compatibility
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 1;
+                }
+            }
             "-p" | "--port" => {
                 i += 1;
                 if i >= args.len() {
@@ -245,24 +262,8 @@ fn main() {
         i += 1;
     }
 
-    if do_install {
-        match service::install_service(&service_name, port) {
-            Ok(()) => {
-                println!(
-                    "Installed and started Windows service '{}' on port {}",
-                    service_name, port
-                );
-                return;
-            }
-            Err(e) => {
-                eprintln!("install error: {}", e);
-                process::exit(1);
-            }
-        }
-    }
-
     if do_uninstall {
-        match service::uninstall_service(&service_name) {
+        match service::uninstall_service(&service_name, purge_data, data_dir.as_deref()) {
             Ok(()) => {
                 println!("Stopped and removed Windows service '{}'", service_name);
                 return;
@@ -282,7 +283,7 @@ fn main() {
         return;
     }
 
-    let accounts = match AccountStore::new(data_dir) {
+    let accounts = match AccountStore::new(data_dir.clone()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -296,15 +297,80 @@ fn main() {
             process::exit(1);
         }
         println!("Account '{}' saved to {}", u, accounts.account_path().display());
-        return;
+        if !do_install {
+            return;
+        }
     }
 
-    if let Err(e) = accounts.load_account() {
-        eprintln!(
-            "error: {} (use --set-account <user> <password> to initialize)",
-            e
-        );
-        process::exit(1);
+    if do_setup {
+        if let Err(e) = accounts.prompt_first_run_setup() {
+            eprintln!("setup error: {}", e);
+            process::exit(1);
+        }
+        if !do_install {
+            return;
+        }
+    }
+
+    let install_opts = service::InstallOptions {
+        service_name: service_name.clone(),
+        port,
+        bind_addr: bind_addr.clone(),
+        data_dir: data_dir.clone(),
+    };
+
+    if do_install {
+        if !accounts.has_account() {
+            if let Err(e) = accounts.prompt_first_run_setup() {
+                eprintln!(
+                    "setup error: {} (or run --set-account <user> <password> first)",
+                    e
+                );
+                process::exit(1);
+            }
+        }
+        match service::install_service(&install_opts, &accounts.data_dir) {
+            Ok(()) => {
+                println!(
+                    "Installed and started Windows service '{}' on port {}",
+                    service_name, port
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("install error: {}", e);
+                process::exit(1);
+            }
+        }
+    }
+
+    if !accounts.has_account() {
+        if service::is_interactive_console() {
+            if let Err(e) = accounts.prompt_first_run_setup() {
+                eprintln!("setup error: {}", e);
+                process::exit(1);
+            }
+        } else if let Err(e) = accounts.load_account() {
+            eprintln!(
+                "error: {} (use --setup or --set-account <user> <password> to initialize)",
+                e
+            );
+            process::exit(1);
+        }
+    }
+
+    match service::prompt_register_autostart_if_interactive(&install_opts, &accounts.data_dir) {
+        Ok(true) => {
+            println!(
+                "Installed and started Windows service '{}' on port {}",
+                service_name, port
+            );
+            return;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("autostart registration skipped: {}", e);
+        }
     }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
