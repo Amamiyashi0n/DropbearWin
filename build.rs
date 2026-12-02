@@ -16,10 +16,15 @@ fn main() {
         println!("cargo:rerun-if-changed={}", c.display());
     }
 
-    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
-        fs::copy(found, &out_bin).expect("failed to copy embedded wsl-bridge.exe to OUT_DIR");
-        println!("cargo:rustc-cfg=has_embedded_wsl_bridge");
-    } else {
-        fs::write(&out_bin, &[]).expect("failed to write empty wsl-bridge placeholder");
+    let is_windows_target = env::var("CARGO_CFG_TARGET_OS")
+        .map(|v| v == "windows")
+        .unwrap_or(false);
+    if is_windows_target {
+        if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+            fs::copy(found, &out_bin).expect("failed to copy embedded wsl-bridge.exe to OUT_DIR");
+            println!("cargo:rustc-cfg=has_embedded_wsl_bridge");
+            return;
+        }
     }
+    fs::write(&out_bin, &[]).expect("failed to write empty wsl-bridge placeholder");
 }

@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use serde_json::Value;
 use std::env;
 use std::fs;
@@ -11,9 +12,11 @@ use std::thread::{self, JoinHandle};
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 const WSL_SHARED_DIR: &str = r"C:\ProgramData\wsl-bridge";
 #[cfg(windows)]
 const WSL_OWNER_CACHE: &str = r"C:\ProgramData\wsl-bridge\wsl-owner.conf";
+#[cfg(windows)]
 const WSL_BROKER_JSON: &str = r"C:\ProgramData\wsl-bridge\broker.json";
 
 #[cfg(has_embedded_wsl_bridge)]
@@ -80,6 +83,12 @@ pub fn extract_to_dir(dir: &Path, also_shims: bool) -> Result<PathBuf, String> {
     Ok(main_exe)
 }
 
+#[cfg(not(windows))]
+pub fn resolve_executable() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
 pub fn resolve_executable() -> Option<PathBuf> {
     // 1. Auto-extract beside current DropbearWin executable when embedded
     if has_embedded() {
@@ -200,6 +209,7 @@ pub fn is_available() -> bool {
 }
 
 pub fn distro_name() -> String {
+    #[cfg(windows)]
     if let Ok(text) = fs::read_to_string(WSL_BROKER_JSON) {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
             if let Some(d) = v.get("distro").and_then(|x| x.as_str()) {
