@@ -14,12 +14,34 @@ pub const INSTALLED_MARKER_FILE: &str = "dropbear-win.installed";
 #[allow(dead_code)]
 pub const UNINSTALL_SCRIPT_FILE: &str = "uninstall-dropbear-service.cmd";
 
+pub const KNOWN_DATA_FILES: &[&str] = &[
+    "account.conf",
+    "account",
+    "account.tmp",
+    "hostkey_ed25519_openssh",
+    "hostkey_ed25519",
+    "authorized_keys",
+    "service.log",
+    "dropbear.pid",
+];
+
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
     pub service_name: String,
     pub port: u16,
     pub bind_addr: String,
     pub data_dir: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub elevated_relaunch: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceInstallState {
+    NotInstalled,
+    ManagedCurrent,
+    MigratingCurrent,
+    UpgradingManaged,
+    ReplacingOther,
 }
 
 pub fn build_service_binary_path(exe: &Path, opts: &InstallOptions) -> String {
@@ -60,70 +82,133 @@ pub fn parse_yes_no(line: &str) -> bool {
     matches!(trimmed.chars().next(), Some('y' | 'Y'))
 }
 
+pub fn prompt_text_for_state(state: ServiceInstallState, service_name: &str) -> String {
+    match state {
+        ServiceInstallState::MigratingCurrent => format!(
+            "\nA service named \"{}\" points to this EXE, but this copy is not a managed installation.\n             Installing will migrate the EXE to the system drive's Program Files\\DropbearWin directory,\n             move its data to the installed ProgramData directory, and update the service for automatic startup.\n             Continue with the installation? [y/N] ",
+            service_name
+        ),
+        ServiceInstallState::UpgradingManaged => format!(
+            "\nAn existing {} installation was found.\n             Installing this version will remove the old installed program and replace its service configuration.\n             The installed SSH account and host key will be preserved.\n             Continue with the upgrade? [y/N] ",
+            service_name
+        ),
+        ServiceInstallState::ReplacingOther => format!(
+            "\nA service named \"{}\" already exists and points to another program.\n             Installing this version will stop that service and replace its service configuration.\n             Continue with the replacement? [y/N] ",
+            service_name
+        ),
+        ServiceInstallState::NotInstalled | ServiceInstallState::ManagedCurrent => format!(
+            "\nRegister this server as the Windows service \"{}\"? [y/N] ",
+            service_name
+        ),
+    }
+}
+
 #[allow(dead_code)]
 pub fn default_install_dir() -> PathBuf {
+    if let Ok(sd) = std::env::var("SystemDrive") {
+        let trimmed = sd.trim();
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            return Path::new(trimmed)
+                .join("Program Files")
+                .join("DropbearWin");
+        }
+    }
     if let Ok(pf) = std::env::var("ProgramFiles") {
         if !pf.trim().is_empty() {
             return Path::new(&pf).join("DropbearWin");
         }
     }
-    if let Ok(sd) = std::env::var("SystemDrive") {
-        if !sd.trim().is_empty() {
-            return Path::new(&sd).join("Program Files").join("DropbearWin");
-        }
-    }
     PathBuf::from(r"C:Program FilesDropbearWin")
 }
 
-/// Migrate known DropbearWin state files (account, hostkey, authorized_keys)
-/// from `src_dir` into `dst_dir` when they differ, preserving any existing
-/// files already present in `dst_dir`.
-pub fn migrate_data_files(src_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
+pub fn same_file_bytes(left: &Path, right: &Path) -> bool {
+    let Ok(a) = fs::read(left) else {
+        return false;
+    };
+    let Ok(b) = fs::read(right) else {
+        return false;
+    };
+    a == b
+}
+
+/// Strictly migrate known DropbearWin state files (account, hostkey, authorized_keys)
+/// from `src_dir` into `dst_dir` matching legacy C `install_data_file`:
+/// - Never overwrites an existing, different file; aborts with a clear conflict error.
+/// - Returns the list of newly created destination files so callers can roll back on failure.
+pub fn migrate_data_files_strict(src_dir: &Path, dst_dir: &Path) -> Result<Vec<PathBuf>, String> {
     if paths_equivalent(src_dir, dst_dir) {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    fs::create_dir_all(dst_dir)
-        .map_err(|e| format!("failed to create installed data dir {}: {}", dst_dir.display(), e))?;
-    let mut copied = 0usize;
+    fs::create_dir_all(dst_dir).map_err(|e| {
+        format!(
+            "failed to create installed data dir {}: {}",
+            dst_dir.display(),
+            e
+        )
+    })?;
+
+    let mut created: Vec<PathBuf> = Vec::new();
     for name in [
         "account.conf",
         "account",
         "hostkey_ed25519_openssh",
+        "hostkey_ed25519",
         "authorized_keys",
     ] {
         let src = src_dir.join(name);
         let dst = dst_dir.join(name);
-        if src.is_file() && !dst.is_file() {
-            fs::copy(&src, &dst).map_err(|e| {
-                format!(
-                    "failed to migrate {} -> {}: {}",
-                    src.display(),
-                    dst.display(),
-                    e
-                )
-            })?;
-            copied += 1;
+        if !src.exists() {
+            continue;
         }
+        if src.is_dir() {
+            rollback_files(&created);
+            return Err(format!("invalid portable data entry (directory): {}", name));
+        }
+        if dst.exists() {
+            if dst.is_dir() || !same_file_bytes(&src, &dst) {
+                rollback_files(&created);
+                return Err(format!(
+                    "Installed {} differs from the portable copy; preserving both.",
+                    name
+                ));
+            }
+            continue;
+        }
+        if let Err(e) = fs::copy(&src, &dst) {
+            let _ = fs::remove_file(&dst);
+            rollback_files(&created);
+            return Err(format!(
+                "failed to migrate {} -> {}: {}",
+                src.display(),
+                dst.display(),
+                e
+            ));
+        }
+        if !same_file_bytes(&src, &dst) {
+            let _ = fs::remove_file(&dst);
+            rollback_files(&created);
+            return Err(format!(
+                "migrated {} failed byte verification; rolled back.",
+                name
+            ));
+        }
+        created.push(dst);
     }
-    Ok(copied)
+    Ok(created)
+}
+
+fn rollback_files(files: &[PathBuf]) {
+    for p in files {
+        let _ = fs::remove_file(p);
+    }
 }
 
 pub fn purge_known_data_files(dir: &Path) -> Result<usize, String> {
     if !dir.is_dir() {
         return Ok(0);
     }
-    let known = [
-        "account.conf",
-        "account",
-        "account.tmp",
-        "hostkey_ed25519_openssh",
-        "hostkey_ed25519",
-        "authorized_keys",
-        "service.log",
-        "dropbear.pid",
-    ];
     let mut removed = 0usize;
-    for name in known {
+    for name in KNOWN_DATA_FILES {
         let p = dir.join(name);
         if p.is_file() {
             fs::remove_file(&p)
@@ -160,6 +245,18 @@ pub fn is_interactive_console() -> bool {
     }
 }
 
+fn read_yes_confirmation(prompt: &str) -> Result<bool, String> {
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let stdin = io::stdin();
+    let n = stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read confirmation: {}", e))?;
+    Ok(n > 0 && parse_yes_no(&line))
+}
+
 pub fn prompt_register_autostart_if_interactive(
     opts: &InstallOptions,
     source_data_dir: &Path,
@@ -173,30 +270,24 @@ pub fn prompt_register_autostart_if_interactive(
     {
         return Ok(false);
     }
-    #[cfg(windows)]
-    {
-        if win_scm::service_registered_for_current_exe(&opts.service_name) {
-            win_scm::ensure_uninstall_script_if_installed(&opts.service_name);
-            return Ok(false);
-        }
-    }
 
-    print!(
-        "Register this server as the Windows service \"{}\"? [y/N] ",
-        opts.service_name
-    );
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    let stdin = io::stdin();
-    let n = stdin
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| format!("failed to read confirmation: {}", e))?;
-    if n == 0 || !parse_yes_no(&line) {
+    #[cfg(windows)]
+    let state = win_scm::inspect_existing_service_state(&opts.service_name);
+    #[cfg(not(windows))]
+    let state = ServiceInstallState::NotInstalled;
+
+    if state == ServiceInstallState::ManagedCurrent {
+        #[cfg(windows)]
+        win_scm::ensure_uninstall_script_if_installed(&opts.service_name);
         return Ok(false);
     }
 
-    install_service(opts, source_data_dir)?;
+    let prompt = prompt_text_for_state(state, &opts.service_name);
+    if !read_yes_confirmation(&prompt)? {
+        return Ok(false);
+    }
+
+    install_service(opts, source_data_dir, true)?;
     Ok(true)
 }
 
@@ -211,7 +302,11 @@ pub fn run_service(
 }
 
 #[cfg(not(windows))]
-pub fn install_service(_opts: &InstallOptions, _source_data_dir: &Path) -> Result<(), String> {
+pub fn install_service(
+    _opts: &InstallOptions,
+    _source_data_dir: &Path,
+    _already_confirmed: bool,
+) -> Result<(), String> {
     Err("Windows SCM service installation is only supported on Windows".to_string())
 }
 
@@ -224,20 +319,32 @@ pub fn uninstall_service(
     Err("Windows SCM service removal is only supported on Windows".to_string())
 }
 
+#[cfg(not(windows))]
+pub fn run_cleanup_portable(_args: &[String]) -> i32 {
+    1
+}
+
 #[cfg(windows)]
 mod win_scm {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use tokio::sync::oneshot;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FreeLibrary, GetLastError, BOOL, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS,
-        HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+        CloseHandle, FreeLibrary, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED,
+        ERROR_INVALID_PARAMETER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, HANDLE,
+        INVALID_HANDLE_VALUE, NO_ERROR, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        AllocateAndInitializeSid, CheckTokenMembership, FreeSid, PSID, SECURITY_NT_AUTHORITY,
+        AllocateAndInitializeSid, CheckTokenMembership, FreeSid, SetFileSecurityW,
+        DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_NT_AUTHORITY,
     };
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
     use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
@@ -249,18 +356,20 @@ mod win_scm {
         StartServiceW, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
         SC_MANAGER_CONNECT, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
         SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
-        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
-        SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_CONFIG, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
+        SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE,
+        GetExitCodeProcess, OpenProcess, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB,
+        CREATE_NO_WINDOW, INFINITE,
     };
 
     const SECURITY_BUILTIN_DOMAIN_RID: u32 = 32;
     const DOMAIN_ALIAS_RID_ADMINS: u32 = 544;
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
     const SW_SHOWNORMAL: i32 = 1;
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 
     #[repr(C)]
     struct ShellExecuteInfoW {
@@ -334,6 +443,52 @@ mod win_scm {
         }
     }
 
+    /// Apply SYSTEM + Administrators-only DACL matching legacy C `secure_installed_data_directory`
+    /// and `secure_installed_data_file`.
+    fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), String> {
+        let sddl_w = to_wide(sddl);
+        let path_w = to_wide(&path.to_string_lossy());
+        unsafe {
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: error {}",
+                    GetLastError()
+                ));
+            }
+            let ok = SetFileSecurityW(path_w.as_ptr(), DACL_SECURITY_INFORMATION, sd);
+            let err = GetLastError();
+            LocalFree(sd);
+            if ok == 0 {
+                return Err(format!(
+                    "SetFileSecurityW('{}') failed: error {}",
+                    path.display(),
+                    err
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn secure_installed_data_dir(dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create {}: {}", dir.display(), e))?;
+        apply_sddl_dacl(dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    }
+
+    fn secure_installed_data_file(file: &Path) -> Result<(), String> {
+        if !file.is_file() {
+            return Ok(());
+        }
+        apply_sddl_dacl(file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+    }
+
     fn quote_win_arg(arg: &str) -> String {
         if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
             return arg.to_string();
@@ -404,7 +559,7 @@ mod win_scm {
                 let err = GetLastError();
                 FreeLibrary(hmod);
                 return Err(format!(
-                    "Administrator elevation failed or was cancelled (Windows error {})",
+                    "Administrator request failed or was cancelled: Windows error {}",
                     err
                 ));
             }
@@ -426,50 +581,21 @@ mod win_scm {
         }
     }
 
-    fn wait_service_stopped(svc: SC_HANDLE, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-        while Instant::now() < deadline {
-            if unsafe { QueryServiceStatus(svc, &mut st) } != 0
-                && st.dwCurrentState == SERVICE_STOPPED
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-
-    pub fn service_registered_for_current_exe(service_name: &str) -> bool {
-        let Ok(cur_exe) = std::env::current_exe() else {
-            return false;
-        };
-        let name_w = to_wide(service_name);
+    fn query_service_exe_path(svc: SC_HANDLE) -> Option<PathBuf> {
         unsafe {
-            let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
-            if scm.is_null() {
-                return false;
-            }
-            let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_CONFIG);
-            CloseServiceHandle(scm);
-            if svc.is_null() {
-                return false;
-            }
             let mut needed: u32 = 0;
             let _ = QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut needed);
             if needed == 0 {
-                CloseServiceHandle(svc);
-                return false;
+                return None;
             }
             let mut buf = vec![0u8; needed as usize];
             let cfg_ptr = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
-            let ok = QueryServiceConfigW(svc, cfg_ptr, needed, &mut needed);
-            CloseServiceHandle(svc);
-            if ok == 0 {
-                return false;
+            if QueryServiceConfigW(svc, cfg_ptr, needed, &mut needed) == 0 {
+                return None;
             }
             let bin_ptr = (*cfg_ptr).lpBinaryPathName;
             if bin_ptr.is_null() {
-                return false;
+                return None;
             }
             let mut len = 0usize;
             while *bin_ptr.add(len) != 0 {
@@ -482,7 +608,111 @@ mod win_scm {
             } else {
                 trimmed.split_whitespace().next().unwrap_or("")
             };
-            paths_equivalent(Path::new(exe_part), &cur_exe)
+            if exe_part.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(exe_part))
+            }
+        }
+    }
+
+    pub fn inspect_existing_service_state(service_name: &str) -> ServiceInstallState {
+        let Ok(cur_exe) = std::env::current_exe() else {
+            return ServiceInstallState::NotInstalled;
+        };
+        let exe_name = cur_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dropbear-win-x64.exe");
+        let install_dir = default_install_dir();
+        let installed_exe = install_dir.join(exe_name);
+        let marker_ok = install_dir.join(INSTALLED_MARKER_FILE).is_file();
+
+        let name_w = to_wide(service_name);
+        let svc_exe = unsafe {
+            let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                return ServiceInstallState::NotInstalled;
+            }
+            let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_CONFIG);
+            CloseServiceHandle(scm);
+            if svc.is_null() {
+                return ServiceInstallState::NotInstalled;
+            }
+            let p = query_service_exe_path(svc);
+            CloseServiceHandle(svc);
+            p
+        };
+
+        let Some(svc_exe) = svc_exe else {
+            return ServiceInstallState::ReplacingOther;
+        };
+
+        let current_match = paths_equivalent(&svc_exe, &cur_exe);
+        let installed_match = paths_equivalent(&svc_exe, &installed_exe);
+        let valid_install = installed_match && marker_ok;
+
+        if current_match && valid_install && paths_equivalent(&cur_exe, &installed_exe) {
+            ServiceInstallState::ManagedCurrent
+        } else if current_match {
+            ServiceInstallState::MigratingCurrent
+        } else if valid_install {
+            ServiceInstallState::UpgradingManaged
+        } else {
+            ServiceInstallState::ReplacingOther
+        }
+    }
+
+    fn stop_service_for_replacement(svc: SC_HANDLE, service_name: &str) -> Result<(), String> {
+        unsafe {
+            let mut st: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(svc, &mut st) == 0 {
+                return Err(format!(
+                    "Could not query status of service '{}': error {}",
+                    service_name,
+                    GetLastError()
+                ));
+            }
+            if st.dwCurrentState == SERVICE_STOPPED {
+                return Ok(());
+            }
+            if std::env::var("SSH_CONNECTION")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+            {
+                return Err(
+                    "Run the replacement from a local Windows console; stopping the SSH service would end this command."
+                        .to_string(),
+                );
+            }
+            if st.dwCurrentState != SERVICE_STOP_PENDING
+                && ControlService(svc, SERVICE_CONTROL_STOP, &mut st) == 0
+                && GetLastError() != ERROR_SERVICE_NOT_ACTIVE
+            {
+                return Err(format!(
+                    "Could not stop the existing {} service: error {}",
+                    service_name,
+                    GetLastError()
+                ));
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                if QueryServiceStatus(svc, &mut st) == 0 {
+                    return Err(format!(
+                        "Could not query status while stopping '{}': error {}",
+                        service_name,
+                        GetLastError()
+                    ));
+                }
+                if st.dwCurrentState == SERVICE_STOPPED {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(format!(
+                "The existing {} service did not stop within 30 seconds.",
+                service_name
+            ))
         }
     }
 
@@ -502,6 +732,185 @@ mod win_scm {
                 let _ = fs::write(&script_path, build_uninstall_cmd(fname, service_name));
             }
         }
+    }
+
+    fn remove_installed_file(path: &Path, restart_required: &mut bool) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        if path.is_dir() {
+            return Err(format!("expected file, found directory: {}", path.display()));
+        }
+        if fs::remove_file(path).is_ok() {
+            return Ok(());
+        }
+        let w = to_wide(&path.to_string_lossy());
+        if unsafe { MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) } != 0 {
+            *restart_required = true;
+            return Ok(());
+        }
+        Err(format!(
+            "failed to remove or schedule removal of {}: error {}",
+            path.display(),
+            unsafe { GetLastError() }
+        ))
+    }
+
+    fn clean_portable_data(source_exe: &Path, portable_data: &Path, installed_data: &Path) {
+        if paths_equivalent(portable_data, installed_data) {
+            return;
+        }
+        let Some(src_parent) = source_exe.parent() else {
+            return;
+        };
+        let expected_portable = src_parent.join("dropbear-win-data");
+        if !paths_equivalent(portable_data, &expected_portable) {
+            return;
+        }
+        for name in KNOWN_DATA_FILES {
+            let p = portable_data.join(name);
+            if p.is_file() {
+                if let Err(e) = fs::remove_file(&p) {
+                    eprintln!("Installed, but could not remove portable {}: {}", p.display(), e);
+                    return;
+                }
+            }
+        }
+        if portable_data.is_dir() && fs::remove_dir(portable_data).is_err() {
+            eprintln!(
+                "Installed; portable data directory is not empty: {}",
+                portable_data.display()
+            );
+        }
+    }
+
+    /// Spawn the newly installed EXE with `--cleanup-portable <pid> <source_exe> <portable_data>`
+    /// so it waits for this portable process to exit and deletes the portable EXE & known data files.
+    fn launch_portable_cleanup(
+        installed_exe: &Path,
+        source_exe: &Path,
+        portable_data: &Path,
+    ) -> bool {
+        let Some(work_dir) = installed_exe.parent() else {
+            return false;
+        };
+        let pid_str = std::process::id().to_string();
+        let mut cmd = std::process::Command::new(installed_exe);
+        cmd.arg("--cleanup-portable")
+            .arg(&pid_str)
+            .arg(source_exe)
+            .arg(portable_data)
+            .current_dir(work_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+
+        match cmd.spawn() {
+            Ok(_) => {
+                println!(
+                    "Portable cleanup will finish after this process exits: {}",
+                    source_exe.display()
+                );
+                true
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                let mut fallback = std::process::Command::new(installed_exe);
+                fallback
+                    .arg("--cleanup-portable")
+                    .arg(&pid_str)
+                    .arg(source_exe)
+                    .arg(portable_data)
+                    .current_dir(work_dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                if fallback.spawn().is_ok() {
+                    println!(
+                        "Portable cleanup will finish after this process exits: {}",
+                        source_exe.display()
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn run_cleanup_portable(args: &[String]) -> i32 {
+        if args.len() != 3 {
+            return 1;
+        }
+        let Ok(parent_pid) = args[0].parse::<u32>() else {
+            return 1;
+        };
+        if parent_pid == 0 {
+            return 1;
+        }
+        let source_exe = PathBuf::from(&args[1]);
+        let requested_data = PathBuf::from(&args[2]);
+
+        let Ok(current) = std::env::current_exe() else {
+            return 1;
+        };
+        let install_dir = default_install_dir();
+        let Some(cur_name) = current.file_name().and_then(|n| n.to_str()) else {
+            return 1;
+        };
+        let installed_exe = install_dir.join(cur_name);
+        if !paths_equivalent(&current, &installed_exe) {
+            return 1;
+        }
+        if !install_dir.join(INSTALLED_MARKER_FILE).is_file() {
+            return 1;
+        }
+        if paths_equivalent(&source_exe, &current) {
+            return 1;
+        }
+        let Some(src_name) = source_exe.file_name().and_then(|n| n.to_str()) else {
+            return 1;
+        };
+        if !src_name.eq_ignore_ascii_case(cur_name) {
+            return 1;
+        }
+        let Some(src_dir) = source_exe.parent() else {
+            return 1;
+        };
+        let expected_data = src_dir.join("dropbear-win-data");
+        let Some(installed_data) = account::installed_data_path() else {
+            return 1;
+        };
+        if !paths_equivalent(&expected_data, &requested_data)
+            || paths_equivalent(&requested_data, &installed_data)
+        {
+            return 1;
+        }
+
+        unsafe {
+            let parent = OpenProcess(SYNCHRONIZE_ACCESS, 0, parent_pid);
+            if !parent.is_null() {
+                let waited = WaitForSingleObject(parent, 60_000);
+                CloseHandle(parent);
+                if waited != WAIT_OBJECT_0 {
+                    return 1;
+                }
+            } else if GetLastError() != ERROR_INVALID_PARAMETER {
+                return 1;
+            }
+        }
+
+        clean_portable_data(&source_exe, &requested_data, &installed_data);
+        for _ in 0..40 {
+            if !source_exe.exists() || fs::remove_file(&source_exe).is_ok() {
+                let _ = fs::remove_dir(src_dir);
+                return 0;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        1
     }
 
     fn log_service_error(data_dir: Option<&Path>, msg: &str) {
@@ -679,9 +1088,19 @@ mod win_scm {
         Ok(())
     }
 
-    pub fn install_service(opts: &InstallOptions, source_data_dir: &Path) -> Result<(), String> {
+    pub fn install_service(
+        opts: &InstallOptions,
+        source_data_dir: &Path,
+        already_confirmed: bool,
+    ) -> Result<(), String> {
         if !is_current_process_admin() {
-            let mut relaunch = vec!["--install-autostart".to_string()];
+            if opts.elevated_relaunch {
+                return Err(
+                    "Administrator rights are required to install the automatic Windows service."
+                        .to_string(),
+                );
+            }
+            let mut relaunch = vec!["--install-autostart-elevated".to_string()];
             if opts.service_name != DEFAULT_SERVICE_NAME {
                 relaunch.push("--service-name".to_string());
                 relaunch.push(opts.service_name.clone());
@@ -701,6 +1120,20 @@ mod win_scm {
             return request_uac_elevation(&relaunch);
         }
 
+        let state = inspect_existing_service_state(&opts.service_name);
+        if !already_confirmed
+            && is_interactive_console()
+            && matches!(
+                state,
+                ServiceInstallState::UpgradingManaged | ServiceInstallState::ReplacingOther
+            )
+        {
+            let prompt = prompt_text_for_state(state, &opts.service_name);
+            if !read_yes_confirmation(&prompt)? {
+                return Err("Installation cancelled by user.".to_string());
+            }
+        }
+
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("failed to resolve current_exe: {}", e))?;
         let exe_name = current_exe
@@ -717,13 +1150,35 @@ mod win_scm {
             .or_else(account::installed_data_path)
             .unwrap_or_else(|| source_data_dir.to_path_buf());
 
-        // 1. Migrate account & hostkey into installed data dir (%ProgramData%DropbearWin)
-        let _ = migrate_data_files(source_data_dir, &target_data_dir)?;
+        // When upgrading an existing managed installation, preserve the already-installed ProgramData files
+        let migration_source = if state == ServiceInstallState::UpgradingManaged
+            && target_data_dir.join("account.conf").is_file()
+        {
+            target_data_dir.as_path()
+        } else {
+            source_data_dir
+        };
+
+        // 1. Harden %ProgramData%DropbearWin ACL (SYSTEM + Administrators only) & strictly migrate data
+        secure_installed_data_dir(&target_data_dir)?;
+        let created_data_files = migrate_data_files_strict(migration_source, &target_data_dir)?;
+        for name in ["account.conf", "account", "hostkey_ed25519_openssh", "hostkey_ed25519"] {
+            let f = target_data_dir.join(name);
+            if let Err(e) = secure_installed_data_file(&f) {
+                rollback_files(&created_data_files);
+                return Err(e);
+            }
+        }
 
         let name_w = to_wide(&opts.service_name);
         let disp_w = to_wide(SERVICE_DISPLAY_NAME);
+        let backup_exe = install_dir.join(format!("{}.install-backup-{}", exe_name, std::process::id()));
+        let mut backed_up_exe = false;
+        let mut copied_exe = false;
+        let marker_path = install_dir.join(INSTALLED_MARKER_FILE);
+        let had_marker = marker_path.is_file();
 
-        unsafe {
+        let scm_result: Result<(), String> = (|| unsafe {
             let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS);
             if scm.is_null() {
                 return Err(format!(
@@ -732,37 +1187,46 @@ mod win_scm {
                 ));
             }
 
-            // 2. If an existing service is running, stop it first so we can replace the installed EXE cleanly
+            // 2. If an existing service exists, stop it cleanly (refusing inside SSH_CONNECTION)
             let existing = OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS);
             if !existing.is_null() {
-                let mut st: SERVICE_STATUS = std::mem::zeroed();
-                let _ = ControlService(existing, SERVICE_CONTROL_STOP, &mut st);
-                wait_service_stopped(existing, Duration::from_secs(10));
+                if let Err(e) = stop_service_for_replacement(existing, &opts.service_name) {
+                    CloseServiceHandle(existing);
+                    CloseServiceHandle(scm);
+                    return Err(e);
+                }
+            } else {
+                let open_err = GetLastError();
+                if open_err != ERROR_SERVICE_DOES_NOT_EXIST {
+                    CloseServiceHandle(scm);
+                    return Err(format!(
+                        "Could not inspect {}: error {}",
+                        opts.service_name, open_err
+                    ));
+                }
             }
 
-            // 3. Copy executable to %ProgramFiles%DropbearWin if running from elsewhere
-            fs::create_dir_all(&install_dir).map_err(|e| {
+            // 3. Copy executable to %ProgramFiles%DropbearWin with atomic backup/rollback
+            if let Err(e) = fs::create_dir_all(&install_dir) {
                 if !existing.is_null() {
                     CloseServiceHandle(existing);
                 }
                 CloseServiceHandle(scm);
-                format!(
+                return Err(format!(
                     "failed to create install directory {}: {}",
                     install_dir.display(),
                     e
-                )
-            })?;
+                ));
+            }
 
             if !paths_equivalent(&current_exe, &installed_exe) {
-                let backup = install_dir.join(format!("{}.old", exe_name));
                 if installed_exe.is_file() {
-                    let _ = fs::remove_file(&backup);
-                    let _ = fs::rename(&installed_exe, &backup);
+                    let _ = fs::remove_file(&backup_exe);
+                    if fs::rename(&installed_exe, &backup_exe).is_ok() {
+                        backed_up_exe = true;
+                    }
                 }
                 if let Err(e) = fs::copy(&current_exe, &installed_exe) {
-                    if backup.is_file() && !installed_exe.is_file() {
-                        let _ = fs::rename(&backup, &installed_exe);
-                    }
                     if !existing.is_null() {
                         CloseServiceHandle(existing);
                     }
@@ -773,11 +1237,13 @@ mod win_scm {
                         e
                     ));
                 }
-                let _ = fs::remove_file(&backup);
+                copied_exe = true;
             }
 
             // 4. Write installed marker & companion uninstall-dropbear-service.cmd
-            let _ = fs::write(install_dir.join(INSTALLED_MARKER_FILE), b"installed\n");
+            if !had_marker {
+                let _ = fs::write(&marker_path, b"installed\n");
+            }
             let _ = fs::write(
                 install_dir.join(UNINSTALL_SCRIPT_FILE),
                 build_uninstall_cmd(&exe_name, &opts.service_name),
@@ -870,6 +1336,25 @@ mod win_scm {
                     opts.service_name
                 ));
             }
+            Ok(())
+        })();
+
+        if let Err(e) = scm_result {
+            if copied_exe {
+                let _ = fs::remove_file(&installed_exe);
+            }
+            if backed_up_exe && !installed_exe.is_file() {
+                let _ = fs::rename(&backup_exe, &installed_exe);
+            }
+            if !had_marker {
+                let _ = fs::remove_file(&marker_path);
+            }
+            rollback_files(&created_data_files);
+            return Err(e);
+        }
+
+        if backed_up_exe {
+            let _ = fs::remove_file(&backup_exe);
         }
 
         println!("Installed executable: {}", installed_exe.display());
@@ -878,6 +1363,26 @@ mod win_scm {
             "Uninstall script    : {}",
             install_dir.join(UNINSTALL_SCRIPT_FILE).display()
         );
+
+        // 6. Post-install portable cleanup matching legacy C `launch_portable_cleanup`
+        if !paths_equivalent(&current_exe, &installed_exe) {
+            if !launch_portable_cleanup(&installed_exe, &current_exe, source_data_dir) {
+                clean_portable_data(&current_exe, source_data_dir, &target_data_dir);
+                let src_w = to_wide(&current_exe.to_string_lossy());
+                if unsafe {
+                    MoveFileExW(src_w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT)
+                } != 0
+                {
+                    println!(
+                        "Portable EXE scheduled for removal at next restart: {}",
+                        current_exe.display()
+                    );
+                } else {
+                    eprintln!("Installed, but the portable EXE must be removed manually.");
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -886,6 +1391,15 @@ mod win_scm {
         purge_data: bool,
         explicit_data_dir: Option<&Path>,
     ) -> Result<(), String> {
+        if std::env::var("SSH_CONNECTION")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            return Err(
+                "Run uninstall from a local Windows console; stopping SSH would end this command."
+                    .to_string(),
+            );
+        }
         if !is_current_process_admin() {
             let mut relaunch = vec!["--uninstall".to_string()];
             if service_name != DEFAULT_SERVICE_NAME {
@@ -912,63 +1426,108 @@ mod win_scm {
                 ));
             }
             let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS);
-            if svc.is_null() {
+            if !svc.is_null() {
+                if let Err(e) = stop_service_for_replacement(svc, service_name) {
+                    CloseServiceHandle(svc);
+                    CloseServiceHandle(scm);
+                    return Err(e);
+                }
+                let ok = DeleteService(svc);
+                let err = GetLastError();
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                if ok == 0 && err != ERROR_SERVICE_MARKED_FOR_DELETE {
+                    return Err(format!("DeleteService failed: error {}", err));
+                }
+            } else {
                 let err = GetLastError();
                 CloseServiceHandle(scm);
-                return Err(format!(
-                    "OpenServiceW('{}') failed: error {}",
-                    service_name, err
-                ));
-            }
-            let mut st: SERVICE_STATUS = std::mem::zeroed();
-            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
-            wait_service_stopped(svc, Duration::from_secs(10));
-            let ok = DeleteService(svc);
-            let err = GetLastError();
-            CloseServiceHandle(svc);
-            CloseServiceHandle(scm);
-            if ok == 0 {
-                return Err(format!("DeleteService failed: error {}", err));
-            }
-        }
-
-        // Remove installation marker & uninstall script in install dir if present
-        let install_dir = default_install_dir();
-        let _ = fs::remove_file(install_dir.join(UNINSTALL_SCRIPT_FILE));
-        let _ = fs::remove_file(install_dir.join(INSTALLED_MARKER_FILE));
-
-        if let Ok(cur_exe) = std::env::current_exe() {
-            if let Some(dir) = cur_exe.parent() {
-                if paths_equivalent(dir, &install_dir) {
-                    let exe_w = to_wide(&cur_exe.to_string_lossy());
-                    unsafe {
-                        let _ = MoveFileExW(
-                            exe_w.as_ptr(),
-                            std::ptr::null(),
-                            MOVEFILE_DELAY_UNTIL_REBOOT,
-                        );
-                    }
+                if err != ERROR_SERVICE_DOES_NOT_EXIST {
+                    return Err(format!(
+                        "OpenServiceW('{}') failed: error {}",
+                        service_name, err
+                    ));
                 }
             }
         }
 
+        let target_data_dir = explicit_data_dir
+            .map(|p| p.to_path_buf())
+            .or_else(account::installed_data_path);
+        let mut purge_failed = false;
         if purge_data {
-            let target_dir = explicit_data_dir
-                .map(|p| p.to_path_buf())
-                .or_else(account::installed_data_path);
-            if let Some(dir) = target_dir {
-                let n = purge_known_data_files(&dir)?;
-                println!("Purged {} data file(s) from {}", n, dir.display());
+            if let Some(ref dir) = target_data_dir {
+                if let Err(e) = purge_known_data_files(dir) {
+                    eprintln!(
+                        "Installed data could not be fully deleted ({}); continuing program removal.",
+                        e
+                    );
+                    purge_failed = true;
+                }
             }
         }
 
-        let _ = SERVICE_NO_CHANGE;
-        Ok(())
+        let install_dir = default_install_dir();
+        let mut restart_required = false;
+        for name in [
+            UNINSTALL_SCRIPT_FILE,
+            "wsl-bridge.exe",
+            "dropbear-win-x64.exe",
+            "dropbear-win-x86.exe",
+            INSTALLED_MARKER_FILE,
+        ] {
+            let p = install_dir.join(name);
+            let _ = remove_installed_file(&p, &mut restart_required);
+        }
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if let Some(dir) = cur_exe.parent() {
+                if paths_equivalent(dir, &install_dir) {
+                    let _ = remove_installed_file(&cur_exe, &mut restart_required);
+                }
+            }
+        }
+        if install_dir.is_dir() && fs::remove_dir(&install_dir).is_err() {
+            let dir_w = to_wide(&install_dir.to_string_lossy());
+            if unsafe {
+                MoveFileExW(dir_w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT)
+            } != 0
+            {
+                restart_required = true;
+            }
+        }
+
+        let data_desc = target_data_dir
+            .as_ref()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        println!(
+            "{} uninstalled. Data {}: {}",
+            service_name,
+            if purge_data {
+                if purge_failed {
+                    "partly removed"
+                } else {
+                    "removed"
+                }
+            } else {
+                "preserved"
+            },
+            data_desc
+        );
+        if restart_required {
+            println!("Restart Windows to finish removing in-use files.");
+        }
+
+        if purge_failed {
+            Err("Installed data could not be fully removed".to_string())
+        } else {
+            Ok(())
+        }
     }
 }
 
 #[cfg(windows)]
-pub use win_scm::{install_service, run_service, uninstall_service};
+pub use win_scm::{install_service, run_cleanup_portable, run_service, uninstall_service};
 
 #[cfg(test)]
 mod tests {
@@ -981,8 +1540,12 @@ mod tests {
             port: 22,
             bind_addr: "0.0.0.0".to_string(),
             data_dir: None,
+            elevated_relaunch: false,
         };
-        let p = build_service_binary_path(Path::new(r"C:Program FilesDropbearWindropbear-win-x64.exe"), &opts);
+        let p = build_service_binary_path(
+            Path::new(r"C:Program FilesDropbearWindropbear-win-x64.exe"),
+            &opts,
+        );
         assert_eq!(
             p,
             r#""C:Program FilesDropbearWindropbear-win-x64.exe" "--service" "DropbearWin""#
@@ -993,8 +1556,12 @@ mod tests {
             port: 2222,
             bind_addr: "127.0.0.1".to_string(),
             data_dir: Some(PathBuf::from(r"C:DataDB")),
+            elevated_relaunch: false,
         };
-        let p2 = build_service_binary_path(Path::new(r"C:Program FilesDropbearWindropbear-win-x64.exe"), &opts2);
+        let p2 = build_service_binary_path(
+            Path::new(r"C:Program FilesDropbearWindropbear-win-x64.exe"),
+            &opts2,
+        );
         assert!(p2.contains(r#""--service" "DropbearCustom""#));
         assert!(p2.contains(r#""--port" "2222""#));
         assert!(p2.contains(r#""--bind" "127.0.0.1""#));
@@ -1007,28 +1574,43 @@ mod tests {
         assert!(parse_yes_no("  Yes\n"));
         assert!(!parse_yes_no("n"));
         assert!(!parse_yes_no(""));
+
+        assert!(prompt_text_for_state(ServiceInstallState::ReplacingOther, "DropbearWin")
+            .contains("points to another program"));
+        assert!(prompt_text_for_state(ServiceInstallState::UpgradingManaged, "DropbearWin")
+            .contains("Continue with the upgrade"));
+        assert!(prompt_text_for_state(ServiceInstallState::MigratingCurrent, "DropbearWin")
+            .contains("not a managed installation"));
     }
 
     #[test]
-    fn test_migrate_and_purge_data_files() {
+    fn test_strict_migrate_conflict_and_purge() {
         let base = std::env::temp_dir().join(format!("db-svc-mig-{}", std::process::id()));
         let src = base.join("src");
         let dst = base.join("dst");
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("account.conf"), b"u\nh\n").unwrap();
+        fs::write(src.join("account.conf"), b"u\nh1\n").unwrap();
         fs::write(src.join("authorized_keys"), b"ssh-ed25519 AAAA\n").unwrap();
         fs::write(src.join("unrelated.txt"), b"keep").unwrap();
 
-        let copied = migrate_data_files(&src, &dst).unwrap();
-        assert_eq!(copied, 2);
+        // 1. Fresh migration succeeds and copies only known files
+        let created = migrate_data_files_strict(&src, &dst).unwrap();
+        assert_eq!(created.len(), 2);
         assert!(dst.join("account.conf").is_file());
         assert!(dst.join("authorized_keys").is_file());
         assert!(!dst.join("unrelated.txt").is_file());
 
-        // Second migration does not overwrite existing files
-        assert_eq!(migrate_data_files(&src, &dst).unwrap(), 0);
+        // 2. Identical bytes on second run succeeds with 0 new files
+        assert_eq!(migrate_data_files_strict(&src, &dst).unwrap().len(), 0);
 
+        // 3. Different bytes in target aborts with conflict error and preserves both
+        fs::write(src.join("account.conf"), b"u\nh2_different\n").unwrap();
+        let err = migrate_data_files_strict(&src, &dst).unwrap_err();
+        assert!(err.contains("differs from the portable copy"), "err={}", err);
+        assert_eq!(fs::read(dst.join("account.conf")).unwrap(), b"u\nh1\n");
+
+        // 4. Purge removes known files cleanly
         let purged = purge_known_data_files(&dst).unwrap();
         assert_eq!(purged, 2);
         assert!(!dst.exists());

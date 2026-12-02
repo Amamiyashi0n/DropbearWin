@@ -23,6 +23,7 @@ rquickjs = "0.15"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Threading",
     "Win32_System_Services",
     "Win32_System_SystemInformation",

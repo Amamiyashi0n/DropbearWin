@@ -58,6 +58,7 @@ fn main() {
     let mut do_setup = false;
     let mut run_as_service = false;
     let mut do_install = false;
+    let mut elevated_relaunch = false;
     let mut do_uninstall = false;
     let mut purge_data = false;
     let mut service_name = service::DEFAULT_SERVICE_NAME.to_string();
@@ -204,6 +205,14 @@ fn main() {
             "--install-autostart" => {
                 do_install = true;
             }
+            "--install-autostart-elevated" => {
+                do_install = true;
+                elevated_relaunch = true;
+            }
+            "--cleanup-portable" => {
+                let code = service::run_cleanup_portable(&args[i + 1..]);
+                process::exit(code);
+            }
             "--uninstall" => {
                 do_uninstall = true;
             }
@@ -283,6 +292,12 @@ fn main() {
         return;
     }
 
+    // Explicit --install-autostart must read portable data beside this EXE rather than
+    // inheriting DROPBEAR_WIN_DATA_DIR from a parent SSH service session (matching legacy C).
+    if do_install && data_dir.is_none() {
+        env::remove_var("DROPBEAR_WIN_DATA_DIR");
+    }
+
     let accounts = match AccountStore::new(data_dir.clone()) {
         Ok(a) => a,
         Err(e) => {
@@ -317,6 +332,7 @@ fn main() {
         port,
         bind_addr: bind_addr.clone(),
         data_dir: data_dir.clone(),
+        elevated_relaunch,
     };
 
     if do_install {
@@ -329,7 +345,7 @@ fn main() {
                 process::exit(1);
             }
         }
-        match service::install_service(&install_opts, &accounts.data_dir) {
+        match service::install_service(&install_opts, &accounts.data_dir, false) {
             Ok(()) => {
                 println!(
                     "Installed and started Windows service '{}' on port {}",
