@@ -108,9 +108,7 @@ pub fn default_install_dir() -> PathBuf {
     if let Ok(sd) = std::env::var("SystemDrive") {
         let trimmed = sd.trim();
         if trimmed.len() == 2 && trimmed.ends_with(':') {
-            return Path::new(trimmed)
-                .join("Program Files")
-                .join("DropbearWin");
+            return PathBuf::from(format!("{}\\Program Files\\DropbearWin", trimmed));
         }
     }
     if let Ok(pf) = std::env::var("ProgramFiles") {
@@ -118,7 +116,7 @@ pub fn default_install_dir() -> PathBuf {
             return Path::new(&pf).join("DropbearWin");
         }
     }
-    PathBuf::from(r"C:Program FilesDropbearWin")
+    PathBuf::from(r"C:\Program Files\DropbearWin")
 }
 
 pub fn same_file_bytes(left: &Path, right: &Path) -> bool {
@@ -1159,7 +1157,7 @@ mod win_scm {
             source_data_dir
         };
 
-        // 1. Harden %ProgramData%DropbearWin ACL (SYSTEM + Administrators only) & strictly migrate data
+        // 1. Harden %ProgramData%\DropbearWin ACL (SYSTEM + Administrators only) & strictly migrate data
         secure_installed_data_dir(&target_data_dir)?;
         let created_data_files = migrate_data_files_strict(migration_source, &target_data_dir)?;
         for name in ["account.conf", "account", "hostkey_ed25519_openssh", "hostkey_ed25519"] {
@@ -1206,7 +1204,7 @@ mod win_scm {
                 }
             }
 
-            // 3. Copy executable to %ProgramFiles%DropbearWin with atomic backup/rollback
+            // 3. Copy executable to %ProgramFiles%\DropbearWin\ with atomic backup/rollback
             if let Err(e) = fs::create_dir_all(&install_dir) {
                 if !existing.is_null() {
                     CloseServiceHandle(existing);
@@ -1543,29 +1541,38 @@ mod tests {
             elevated_relaunch: false,
         };
         let p = build_service_binary_path(
-            Path::new(r"C:Program FilesDropbearWindropbear-win-x64.exe"),
+            Path::new(r"C:\Program Files\DropbearWin\dropbear-win-x64.exe"),
             &opts,
         );
         assert_eq!(
             p,
-            r#""C:Program FilesDropbearWindropbear-win-x64.exe" "--service" "DropbearWin""#
+            r#""C:\Program Files\DropbearWin\dropbear-win-x64.exe" "--service" "DropbearWin""#
         );
 
         let opts2 = InstallOptions {
             service_name: "DropbearCustom".to_string(),
             port: 2222,
             bind_addr: "127.0.0.1".to_string(),
-            data_dir: Some(PathBuf::from(r"C:DataDB")),
+            data_dir: Some(PathBuf::from(r"C:\Data\DB")),
             elevated_relaunch: false,
         };
         let p2 = build_service_binary_path(
-            Path::new(r"C:Program FilesDropbearWindropbear-win-x64.exe"),
+            Path::new(r"C:\Program Files\DropbearWin\dropbear-win-x64.exe"),
             &opts2,
         );
         assert!(p2.contains(r#""--service" "DropbearCustom""#));
         assert!(p2.contains(r#""--port" "2222""#));
         assert!(p2.contains(r#""--bind" "127.0.0.1""#));
-        assert!(p2.contains(r#""--data-dir" "C:DataDB""#));
+        assert!(p2.contains(r#""--data-dir" "C:\Data\DB""#));
+
+        let inst = default_install_dir();
+        let inst_s = inst.to_string_lossy();
+        assert!(
+            inst_s.ends_with(r":\Program Files\DropbearWin") || inst_s.ends_with("DropbearWin"),
+            "unexpected install dir: {}",
+            inst_s
+        );
+        assert!(!inst_s.contains("C:Program"), "drive-relative path bug: {}", inst_s);
 
         let cmd = build_uninstall_cmd("dropbear-win-x64.exe", DEFAULT_SERVICE_NAME);
         assert!(cmd.contains(r#""%~dp0dropbear-win-x64.exe" --uninstall %*"#));
