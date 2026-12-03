@@ -30,7 +30,7 @@ pub fn agent_banner() -> String {
     };
 
     format!(
-        "\r\n[{ver}] rust | SFTP/SCP(user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs(script-first) | mcp | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
+        "\r\n[{ver}] rust | SFTP/SCP(-z compressed-stage preferred, user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs(script-first) | mcp | runas-user | bg | dropbear-exec-v1{wsl_cap}\r\n\
 Tools: {tools}\r\n\
 Probe: __dropbear_win_probe__ | __dropbear_win_guide__ | __dropbear_win_skill__ | __dropbear_win_manifest__ | sysinfo | toolsinfo{wsl_probe}\r\n",
         ver = SERVER_VERSION,
@@ -118,6 +118,12 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         "tools": sysinfo::tools_json_value(),
         "agent_discovery": manifest_value(),
     });
+    if let Some(m) = obj.as_object_mut() {
+        m.insert("scp_compressed".to_string(), Value::Bool(true));
+        m.insert("scp_compression".to_string(), Value::String("gzip-stage".to_string()));
+        m.insert("transfer_preference".to_string(), Value::String("scp -z (compress-to-disk before transfer) / scp -O -C".to_string()));
+        m.insert("hot_upgrade".to_string(), Value::Bool(true));
+    }
     if wsl_avail {
         if let Some(m) = obj.as_object_mut() {
             m.insert(

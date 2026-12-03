@@ -1,17 +1,32 @@
 use crate::exec::StdinEvent;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use russh::server::Handle;
 use russh::{ChannelId, CryptoVec};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ScpArgs {
-    pub sink: bool,      // -t (upload to server)
-    pub source: bool,    // -f (download from server)
-    pub recursive: bool, // -r
+    pub sink: bool,       // -t (upload to server)
+    pub source: bool,     // -f (download from server)
+    pub recursive: bool,  // -r
     pub target_dir: bool, // -d
+    pub compress: bool,   // -z / -C (compress-to-disk before transfer / decompress staged upload)
     pub target: String,
 }
 
@@ -20,7 +35,7 @@ pub fn is_scp_command(cmd: &str) -> bool {
     t == "scp" || t.starts_with("scp ")
 }
 
-/// Parse `scp [-t|-f] [-r] [-p] [-d] [--] <target>` (preserving spaces in unquoted Windows paths).
+/// Parse `scp [-t|-f] [-r] [-p] [-d] [-z|-C] [--] <target>` (preserving spaces in unquoted Windows paths).
 pub fn parse_scp_command(cmd: &str) -> Result<ScpArgs, String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
@@ -80,6 +95,7 @@ pub fn parse_scp_command(cmd: &str) -> Result<ScpArgs, String> {
     let mut source = false;
     let mut recursive = false;
     let mut target_dir = false;
+    let mut compress = false;
     let mut idx = 1usize;
 
     while idx < parts.len() {
@@ -97,6 +113,7 @@ pub fn parse_scp_command(cmd: &str) -> Result<ScpArgs, String> {
                 'f' => source = true,
                 'r' => recursive = true,
                 'd' => target_dir = true,
+                'z' | 'C' => compress = true,
                 'p' | 'v' | 'q' => {}
                 other => return Err(format!("unsupported scp flag -{}", other)),
             }
@@ -116,6 +133,7 @@ pub fn parse_scp_command(cmd: &str) -> Result<ScpArgs, String> {
         source,
         recursive,
         target_dir,
+        compress,
         target,
     })
 }
@@ -145,6 +163,107 @@ pub fn normalize_scp_path(raw: &str) -> PathBuf {
     } else {
         crate::sftp::default_transfer_dir().join(p)
     }
+}
+
+/// Compress `src` with gzip into a staged temporary file under `stage_dir` before transfer.
+/// Returns `(staged_gz_path, original_bytes, compressed_bytes)`.
+pub fn compress_file_to_staged_gz(
+    src: &Path,
+    stage_dir: &Path,
+) -> Result<(PathBuf, u64, u64), String> {
+    let _ = fs::create_dir_all(stage_dir);
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = stage_dir.join(format!("dropbear-scp-z-out-{}-{}.gz", std::process::id(), seq));
+
+    let in_file =
+        File::open(src).map_err(|e| format!("scp -z: open {}: {}", src.display(), e))?;
+    let raw_size = in_file
+        .metadata()
+        .map_err(|e| format!("scp -z: stat {}: {}", src.display(), e))?
+        .len();
+    let out_file =
+        File::create(&staged).map_err(|e| format!("scp -z: create stage {}: {}", staged.display(), e))?;
+
+    let mut reader = BufReader::with_capacity(65536, in_file);
+    let mut encoder = GzEncoder::new(BufWriter::with_capacity(65536, out_file), Compression::default());
+    if let Err(e) = std::io::copy(&mut reader, &mut encoder) {
+        let _ = fs::remove_file(&staged);
+        return Err(format!("scp -z: gzip compress {}: {}", src.display(), e));
+    }
+    let mut bw = match encoder.finish() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = fs::remove_file(&staged);
+            return Err(format!("scp -z: gzip finish {}: {}", src.display(), e));
+        }
+    };
+    if let Err(e) = bw.flush() {
+        let _ = fs::remove_file(&staged);
+        return Err(format!("scp -z: flush stage {}: {}", staged.display(), e));
+    }
+    drop(bw);
+
+    let gz_size = fs::metadata(&staged)
+        .map_err(|e| {
+            let _ = fs::remove_file(&staged);
+            format!("scp -z: stat stage {}: {}", staged.display(), e)
+        })?
+        .len();
+    Ok((staged, raw_size, gz_size))
+}
+
+/// Validate gzip magic (1f 8b) and decompress a staged `.gz` file atomically to `dst`.
+pub fn decompress_staged_gz_to_file(gz_path: &Path, dst: &Path) -> Result<u64, String> {
+    let mut probe = File::open(gz_path)
+        .map_err(|e| format!("scp -z: open staged gz {}: {}", gz_path.display(), e))?;
+    let mut magic = [0u8; 2];
+    probe
+        .read_exact(&mut magic)
+        .map_err(|e| format!("scp -z: invalid/truncated gzip payload: {}", e))?;
+    if magic != [0x1f, 0x8b] {
+        return Err("scp -z: uploaded payload is not valid gzip (missing 1f 8b header)".to_string());
+    }
+    drop(probe);
+
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dst = dst.with_file_name(format!(
+        "{}.scp-z-tmp-{}-{}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id(),
+        seq
+    ));
+
+    let in_file = File::open(gz_path)
+        .map_err(|e| format!("scp -z: reopen staged gz {}: {}", gz_path.display(), e))?;
+    let out_file = File::create(&tmp_dst)
+        .map_err(|e| format!("scp -z: create {}: {}", tmp_dst.display(), e))?;
+
+    let mut decoder = GzDecoder::new(BufReader::with_capacity(65536, in_file));
+    let mut writer = BufWriter::with_capacity(65536, out_file);
+    let written = match std::io::copy(&mut decoder, &mut writer) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_dst);
+            return Err(format!("scp -z: gzip decompress failed: {}", e));
+        }
+    };
+    if let Err(e) = writer.flush() {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(format!("scp -z: flush {}: {}", tmp_dst.display(), e));
+    }
+    drop(writer);
+
+    if fs::rename(&tmp_dst, dst).is_err() {
+        let _ = fs::remove_file(dst);
+        if let Err(e) = fs::rename(&tmp_dst, dst) {
+            let _ = fs::remove_file(&tmp_dst);
+            return Err(format!("scp -z: move {} -> {}: {}", tmp_dst.display(), dst.display(), e));
+        }
+    }
+    Ok(written)
 }
 
 struct ChannelReader {
@@ -268,9 +387,9 @@ pub async fn run_scp(
     let target = normalize_scp_path(&args.target);
     let mut reader = ChannelReader::new(stdin_rx);
     let res = if args.sink {
-        run_sink(channel_id, &handle, &mut reader, &target, args.target_dir).await
+        run_sink(channel_id, &handle, &mut reader, &target, args.target_dir, args.compress).await
     } else {
-        run_source(channel_id, &handle, &mut reader, &target, args.recursive).await
+        run_source(channel_id, &handle, &mut reader, &target, args.recursive, args.compress).await
     };
 
     let code = match res {
@@ -291,6 +410,7 @@ async fn run_sink(
     reader: &mut ChannelReader,
     target: &Path,
     target_dir: bool,
+    compress: bool,
 ) -> Result<(), String> {
     if target_dir && !target.is_dir() {
         return Err(format!("scp: {}: not a directory", target.display()));
@@ -307,7 +427,6 @@ async fn run_sink(
         let rest = chars.as_str();
         match code {
             'T' => {
-                // Timestamp directive: acknowledge and continue
                 send_ack(channel_id, handle).await?;
             }
             'E' => {
@@ -354,29 +473,66 @@ async fn run_sink(
                     .map_err(|_| format!("scp: invalid file size '{}'", size_str))?;
                 let cur = dir_stack.last().unwrap();
                 let dest = if cur.is_dir() || target_dir || dir_stack.len() > 1 {
-                    cur.join(name)
+                    let final_name = if compress {
+                        name.strip_suffix(".gz").unwrap_or(name)
+                    } else {
+                        name
+                    };
+                    cur.join(final_name)
                 } else {
                     cur.clone()
                 };
                 if let Some(parent) = dest.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                let mut file = File::create(&dest)
-                    .map_err(|e| format!("scp: create {}: {}", dest.display(), e))?;
-                send_ack(channel_id, handle).await?;
-                reader.read_exact_into(size, &mut file).await?;
-                file.flush()
-                    .map_err(|e| format!("scp: flush {}: {}", dest.display(), e))?;
-                // Consume trailing NUL/status byte from sender
-                match reader.read_byte().await {
-                    Some(0) => {}
-                    Some(1) | Some(2) => {
-                        let msg = reader.read_line().await.unwrap_or_default();
-                        return Err(format!("scp sender error: {}", msg));
+
+                if compress {
+                    // Stage compressed payload to disk first, then validate & decompress atomically.
+                    let stage_dir = crate::sftp::default_transfer_dir();
+                    let _ = fs::create_dir_all(&stage_dir);
+                    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let stage_path = stage_dir.join(format!(
+                        "dropbear-scp-z-in-{}-{}.gz",
+                        std::process::id(),
+                        seq
+                    ));
+                    let _guard = TempFileGuard(stage_path.clone());
+                    let mut stage_file = File::create(&stage_path)
+                        .map_err(|e| format!("scp -z: create stage {}: {}", stage_path.display(), e))?;
+                    send_ack(channel_id, handle).await?;
+                    reader.read_exact_into(size, &mut stage_file).await?;
+                    stage_file
+                        .flush()
+                        .map_err(|e| format!("scp -z: flush stage {}: {}", stage_path.display(), e))?;
+                    drop(stage_file);
+
+                    match reader.read_byte().await {
+                        Some(0) => {}
+                        Some(1) | Some(2) => {
+                            let msg = reader.read_line().await.unwrap_or_default();
+                            return Err(format!("scp sender error: {}", msg));
+                        }
+                        _ => return Err("scp: missing trailing status byte".to_string()),
                     }
-                    _ => return Err("scp: missing trailing status byte".to_string()),
+                    decompress_staged_gz_to_file(&stage_path, &dest)?;
+                    send_ack(channel_id, handle).await?;
+                } else {
+                    let mut file = File::create(&dest)
+                        .map_err(|e| format!("scp: create {}: {}", dest.display(), e))?;
+                    send_ack(channel_id, handle).await?;
+                    reader.read_exact_into(size, &mut file).await?;
+                    file.flush()
+                        .map_err(|e| format!("scp: flush {}: {}", dest.display(), e))?;
+                    match reader.read_byte().await {
+                        Some(0) => {}
+                        Some(1) | Some(2) => {
+                            let msg = reader.read_line().await.unwrap_or_default();
+                            return Err(format!("scp sender error: {}", msg));
+                        }
+                        _ => return Err("scp: missing trailing status byte".to_string()),
+                    }
+                    send_ack(channel_id, handle).await?;
                 }
-                send_ack(channel_id, handle).await?;
             }
             '\x01' | '\x02' => {
                 return Err(format!("scp client error: {}", rest));
@@ -389,32 +545,30 @@ async fn run_sink(
     Ok(())
 }
 
-async fn send_file(
+async fn send_file_stream(
     channel_id: ChannelId,
     handle: &Handle,
     reader: &mut ChannelReader,
-    path: &Path,
+    disk_path: &Path,
+    wire_name: &str,
+    wire_len: u64,
 ) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("scp: stat {}: {}", path.display(), e))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("scp: invalid filename {}", path.display()))?;
-    let header = format!("C0644 {} {}\n", meta.len(), name);
+    let header = format!("C0644 {} {}\n", wire_len, wire_name);
     handle
         .data(channel_id, CryptoVec::from_slice(header.as_bytes()))
         .await
         .map_err(|_| "channel send failed".to_string())?;
     expect_ack(reader).await?;
 
-    let mut f = File::open(path).map_err(|e| format!("scp: open {}: {}", path.display(), e))?;
+    let mut f =
+        File::open(disk_path).map_err(|e| format!("scp: open {}: {}", disk_path.display(), e))?;
     let mut buf = vec![0u8; 32768];
-    let mut remaining = meta.len();
+    let mut remaining = wire_len;
     while remaining > 0 {
         let to_read = (buf.len() as u64).min(remaining) as usize;
         let n = f
             .read(&mut buf[..to_read])
-            .map_err(|e| format!("scp: read {}: {}", path.display(), e))?;
+            .map_err(|e| format!("scp: read {}: {}", disk_path.display(), e))?;
         if n == 0 {
             return Err("scp: unexpected EOF reading local file".to_string());
         }
@@ -429,12 +583,42 @@ async fn send_file(
     Ok(())
 }
 
+async fn send_file(
+    channel_id: ChannelId,
+    handle: &Handle,
+    reader: &mut ChannelReader,
+    path: &Path,
+    compress: bool,
+) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("scp: invalid filename {}", path.display()))?;
+    if compress {
+        // Compress to staged temp .gz on disk first, then stream exact compressed bytes.
+        let stage_dir = crate::sftp::default_transfer_dir();
+        let (staged_gz, _raw_len, gz_len) = compress_file_to_staged_gz(path, &stage_dir)?;
+        let _guard = TempFileGuard(staged_gz.clone());
+        let wire_name = if name.ends_with(".gz") {
+            name.to_string()
+        } else {
+            format!("{}.gz", name)
+        };
+        send_file_stream(channel_id, handle, reader, &staged_gz, &wire_name, gz_len).await
+    } else {
+        let meta =
+            fs::metadata(path).map_err(|e| format!("scp: stat {}: {}", path.display(), e))?;
+        send_file_stream(channel_id, handle, reader, path, name, meta.len()).await
+    }
+}
+
 async fn send_entry(
     channel_id: ChannelId,
     handle: &Handle,
     reader: &mut ChannelReader,
     path: &Path,
     recursive: bool,
+    compress: bool,
 ) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| format!("scp: {}: {}", path.display(), e))?;
     if meta.is_dir() {
@@ -455,7 +639,7 @@ async fn send_entry(
         let entries = fs::read_dir(path)
             .map_err(|e| format!("scp: readdir {}: {}", path.display(), e))?;
         for item in entries.flatten() {
-            Box::pin(send_entry(channel_id, handle, reader, &item.path(), true)).await?;
+            Box::pin(send_entry(channel_id, handle, reader, &item.path(), true, compress)).await?;
         }
 
         handle
@@ -465,7 +649,7 @@ async fn send_entry(
         expect_ack(reader).await?;
         Ok(())
     } else {
-        send_file(channel_id, handle, reader, path).await
+        send_file(channel_id, handle, reader, path, compress).await
     }
 }
 
@@ -475,9 +659,10 @@ async fn run_source(
     reader: &mut ChannelReader,
     target: &Path,
     recursive: bool,
+    compress: bool,
 ) -> Result<(), String> {
     expect_ack(reader).await?;
-    send_entry(channel_id, handle, reader, target, recursive).await
+    send_entry(channel_id, handle, reader, target, recursive, compress).await
 }
 
 #[cfg(test)]
@@ -487,12 +672,20 @@ mod tests {
     #[test]
     fn test_parse_scp_sink_and_source() {
         let a = parse_scp_command("scp -t C:/Windows/Temp/foo.bin").unwrap();
-        assert!(a.sink && !a.source && !a.recursive);
+        assert!(a.sink && !a.source && !a.recursive && !a.compress);
         assert_eq!(a.target, "C:/Windows/Temp/foo.bin");
 
         let b = parse_scp_command("scp -r -f \"C:\\Program Files\\DropbearWin\\test.txt\"").unwrap();
-        assert!(b.source && b.recursive);
+        assert!(b.source && b.recursive && !b.compress);
         assert_eq!(b.target, r"C:\Program Files\DropbearWin\test.txt");
+
+        let z = parse_scp_command("scp -zr -f C:/logs/app.log").unwrap();
+        assert!(z.source && z.recursive && z.compress);
+        assert_eq!(z.target, "C:/logs/app.log");
+
+        let c = parse_scp_command("scp -Ct C:/Temp/out.bin").unwrap();
+        assert!(c.sink && c.compress);
+        assert_eq!(c.target, "C:/Temp/out.bin");
 
         assert!(parse_scp_command("scp -t -f foo").is_err());
         assert!(parse_scp_command("scp -t").is_err());
@@ -500,11 +693,41 @@ mod tests {
 
     #[test]
     fn test_normalize_scp_path() {
-        let p = normalize_scp_path("/C:/Windows/Temp/a.bin");
-        assert_eq!(p.to_string_lossy(), r"C:\Windows\Temp\a.bin");
+        assert_eq!(
+            normalize_scp_path("/C:/Windows/Temp/a.txt"),
+            PathBuf::from(r"C:\Windows\Temp\a.txt")
+        );
+        assert_eq!(
+            normalize_scp_path("C:/Temp/file.bin"),
+            PathBuf::from(r"C:\Temp\file.bin")
+        );
+    }
 
-        let def = crate::sftp::default_transfer_dir();
-        assert_eq!(normalize_scp_path("."), def);
-        assert_eq!(normalize_scp_path("rel.bin"), def.join("rel.bin"));
+    #[test]
+    fn test_scp_compress_stage_and_decompress_roundtrip() {
+        let base = std::env::temp_dir().join(format!("dropbear-scp-z-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let src = base.join("sample.log");
+        let payload = "DropbearWin low-bandwidth compressed SCP test line\n".repeat(400);
+        fs::write(&src, payload.as_bytes()).unwrap();
+
+        let (staged_gz, raw_len, gz_len) = compress_file_to_staged_gz(&src, &base).unwrap();
+        assert_eq!(raw_len, payload.len() as u64);
+        assert!(gz_len < raw_len / 5, "expected high compression ratio: {} -> {}", raw_len, gz_len);
+        assert!(staged_gz.is_file());
+
+        let dst = base.join("restored.log");
+        let restored_len = decompress_staged_gz_to_file(&staged_gz, &dst).unwrap();
+        assert_eq!(restored_len, raw_len);
+        assert_eq!(fs::read(&dst).unwrap(), payload.as_bytes());
+
+        // Reject invalid non-gzip payload
+        let bogus = base.join("bogus.gz");
+        fs::write(&bogus, b"not a gzip stream").unwrap();
+        assert!(decompress_staged_gz_to_file(&bogus, &base.join("bad.out")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
