@@ -48,6 +48,24 @@ if ($Deploy) {
         throw "Built x64 release EXE not found: $srcExe"
     }
 
+    # Prefer zero-downtime rolling --hot-upgrade when DropbearWin Supervisor is active
+    if (Test-Path -LiteralPath $dstExe) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $null = & $dstExe --hot-status 2>$null
+        $hasSupervisor = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = $prevEap
+        if ($hasSupervisor) {
+            Write-Output '=== Zero-Downtime Rolling Hot-Upgrade via --hot-upgrade ==='
+            & $dstExe --hot-upgrade $srcExe
+            if ($LASTEXITCODE -ne 0) {
+                throw "hot-upgrade failed with exit code $LASTEXITCODE"
+            }
+            Write-Output 'DEPLOY_HOT_OK'
+            return
+        }
+    }
+
     Write-Output "=== Deploying Release EXE to $dstDir ==="
     New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
     if (Test-Path -LiteralPath $dstExe) {
