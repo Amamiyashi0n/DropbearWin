@@ -1,7 +1,11 @@
-# Native Windows build outputs and machine-local state
+# Build outputs and caches
 /build/
 /dist/
+/target/
+/release-notes.md
 /dropbear-win-data/
+
+# Python / editor / local state
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -9,5 +13,4 @@ __pycache__/
 .vscode/
 *.exe
 *.dll
-target/
-dist/
+*.bak*

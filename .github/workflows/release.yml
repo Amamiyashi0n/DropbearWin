@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create/update (e.g. v2026.94.1)'
+        description: 'Release tag to create/update (e.g. v2026.94.8)'
         required: true
         type: string
 
@@ -39,10 +39,8 @@ jobs:
               sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu
               export PATH="/root/.cargo/bin:${PATH}"
               rustup target add x86_64-unknown-linux-musl i686-pc-windows-gnu
-              export DROPBEAR_BUILD_ROOT=/tmp/db-target
-              export WSL_BRIDGE_TARGET_DIR=/tmp/wb-target
-              CARGO_TARGET_DIR=/tmp/db-test cargo test --bins --jobs "$(nproc)"
-              bash scripts/build-cross.sh --architecture all --jobs "$(nproc)"
+              export DROPBEAR_BUILD_ROOT=/tmp/dropbear-win-build
+              bash scripts/build-cross.sh --test --architecture all --jobs "$(nproc)"
             '
           ls -la dist/
           cat dist/build-manifest.json
@@ -54,13 +52,15 @@ jobs:
 
           manifest = json.loads(pathlib.Path("dist/build-manifest.json").read_text(encoding="utf-8"))
           lines = [
-              "## DropbearWin — Native Windows Rust SSH2/SFTP/SCP Server",
+              "## DropbearWin -- Native Windows Rust SSH2/SFTP/SCP Server",
               "",
               "### Highlights",
               "- **Rust Single-Binary Core (`russh` + `tokio` + `windows-sys`)**: Native Windows x64/x86 SSH2 / SFTP v3 / SCP server with 3-tier user Temp dir and smart long-command interpreter unwrapping.",
-              "- **Drop-in Compatibility**: Compatible with existing PBKDF2-HMAC-SHA256 `account` files, `authorized_keys`, `dropbear-exec-v1` (DBX1/DBX2), Windows SCM service (`--service` / `--install-autostart` / `--uninstall`), `runas-user` / `bg` / `--desktop-launch`, and live Registry `PATH` refresh.",
-              "- **Embedded QuickJS-NG (`qjs`) + Embedded Stdio MCP + In-Binary Skills**: Built-in `qjs` (`-e`/`-p`/`<file>`/`-` with `fs`/`env`/`hash`), native Rust stdio MCP (`--mcp` / `__dropbear_win_mcp_serve__`), and zero-extraction in-binary Skills.",
-              "- **Zero-Dependency Rust-Mux `wsl-bridge.exe`**: Companion WSL1/WSL2 bridge with embedded static `x86_64-unknown-linux-musl` Linux broker (zero Python/Perl in WSL).",
+              "- **Zero-Downtime Rolling Hot-Upgrade**: Single-binary Supervisor + Worker architecture (`WSADuplicateSocketW` handoff, `--hot-upgrade`, `--hot-reload`, `--hot-status`) with 0 ms listener gap and graceful session draining.",
+              "- **Compressed Staged SCP (`scp -z` / `-C`)**: Compresses to staged disk `.gz` before transfer and atomically decompresses uploads for low-bandwidth links.",
+              "- **Cross-Session WTS Screenshot**: Built-in `screenshot` / `--session-screenshot` / MCP `dropbear_session_screenshot` capturing lossless PNGs of logged-on Windows sessions.",
+              "- **Embedded QuickJS-NG (`qjs`) + Stdio MCP + In-Binary Skills**: Zero-`cmd.exe` scripting (`fs`/`base64`/`net`/`http`), native Rust stdio MCP (`--mcp`), and zero-extraction in-binary Skills.",
+              "- **Zero-Dependency Rust-Mux `wsl-bridge.exe`**: Companion WSL1/WSL2 bridge with embedded static `x86_64-unknown-linux-musl` Linux broker.",
               "",
               "### Artifacts & SHA-256",
               "| File | Arch | Size (bytes) | Min NT | SHA-256 |",

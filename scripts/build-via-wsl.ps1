@@ -1,8 +1,10 @@
 [CmdletBinding()]
 param(
     [ValidateSet('all', 'x64', 'x86')]
-    [string]$Architecture = 'all',
+    [string]$Architecture = 'x64',
     [switch]$Clean,
+    [switch]$Test,
+    [switch]$NoWslBridge,
     [int]$Jobs = 6,
     [string]$Distro = 'Debian',
     [switch]$Deploy
@@ -15,18 +17,22 @@ $ProgressPreference = 'SilentlyContinue'
 $repoWin = Split-Path -Parent $PSScriptRoot
 $repoLinux = '/mnt/' + $repoWin.Substring(0, 1).ToLower() + $repoWin.Substring(2).Replace('\', '/')
 
-$cleanFlag = if ($Clean) { ' --clean' } else { '' }
-$bashCmd = "set -euo pipefail; cd '$repoLinux'; bash scripts/build-cross.sh --architecture $Architecture --jobs $Jobs$cleanFlag"
+$flags = @("--architecture $Architecture", "--jobs $Jobs")
+if ($Clean) { $flags += '--clean' }
+if ($Test) { $flags += '--test' }
+if ($NoWslBridge) { $flags += '--no-wsl-bridge' }
+$flagStr = $flags -join ' '
+$bashCmd = "set -euo pipefail; cd '$repoLinux'; bash scripts/build-cross.sh $flagStr"
 
-Write-Output "=== DropbearWin Primary Release Build (via Debian WSL1 Cross-Compilation) ==="
-Write-Output "  Repo : $repoWin ($repoLinux)"
-Write-Output "  Arch : $Architecture  Jobs: $Jobs  Clean: $([bool]$Clean)"
+Write-Output "=== DropbearWin Release Build (WSL Cross-Compilation) ==="
+Write-Output "  Repo  : $repoWin ($repoLinux)"
+Write-Output "  Flags : $flagStr"
 
 $wslBridge = 'C:\Program Files\wsl-bridge\wsl-bridge.exe'
 if (Test-Path -LiteralPath $wslBridge) {
-    & $wslBridge bash -c $bashCmd
+    & $wslBridge bash -lc $bashCmd
 } else {
-    & C:\Windows\System32\wsl.exe -d $Distro --exec /usr/bin/bash -c $bashCmd
+    & C:\Windows\System32\wsl.exe -d $Distro --exec /usr/bin/bash -lc $bashCmd
 }
 if ($LASTEXITCODE -ne 0) {
     throw "WSL cross-compilation failed with exit code $LASTEXITCODE"
@@ -66,7 +72,7 @@ if ($Deploy) {
         }
     }
 
-    Write-Output "=== Deploying Release EXE to $dstDir ==="
+    Write-Output "=== Cold Deploying Release EXE to $dstDir ==="
     New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
     if (Test-Path -LiteralPath $dstExe) {
         Copy-Item -LiteralPath $dstExe -Destination $bakExe -Force

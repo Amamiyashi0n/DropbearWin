@@ -7,6 +7,9 @@ DIST_DIR="$PROJECT_ROOT/dist"
 
 ARCH="all"
 JOBS="$(nproc 2>/dev/null || echo 4)"
+DO_CLEAN=0
+DO_TEST=0
+SKIP_WSL_BRIDGE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -18,8 +21,30 @@ while [[ $# -gt 0 ]]; do
       JOBS="${2:-$JOBS}"
       shift 2
       ;;
+    --clean)
+      DO_CLEAN=1
+      shift
+      ;;
+    --test)
+      DO_TEST=1
+      shift
+      ;;
+    --no-wsl-bridge)
+      SKIP_WSL_BRIDGE=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [--architecture x64|x86|all] [--jobs N]"
+      cat <<'EOF'
+Usage: scripts/build-cross.sh [options]
+
+Options:
+  -a, --architecture <x64|x86|all>  Target architecture (default: all)
+  -j, --jobs <N>                    Parallel Cargo jobs (default: nproc)
+      --test                        Run host unit tests (cargo test --bins) before building
+      --clean                       Remove dist/ and Cargo target caches before building
+      --no-wsl-bridge               Skip rebuilding companion wsl-bridge.exe
+  -h, --help                        Show this help
+EOF
       exit 0
       ;;
     *)
@@ -46,27 +71,46 @@ export CC_i686_pc_windows_gnu="i686-w64-mingw32-gcc"
 export AR_i686_pc_windows_gnu="i686-w64-mingw32-ar"
 export BINDGEN_EXTRA_CLANG_ARGS_i686_pc_windows_gnu="--target=i686-w64-mingw32 -I/usr/i686-w64-mingw32/include"
 
-DROPBEAR_TARGET_DIR="${DROPBEAR_BUILD_ROOT:-${HOME}/.cache/dropbear-win-rs-target}"
+# Unified Linux-side Cargo cache root (avoids slow NTFS target/ I/O under WSL)
+CACHE_ROOT="${DROPBEAR_BUILD_ROOT:-${HOME}/.cache/dropbear-win}"
+DROPBEAR_TARGET_DIR="$CACHE_ROOT/target"
+WSL_BRIDGE_TARGET="${WSL_BRIDGE_TARGET_DIR:-$CACHE_ROOT/wsl-bridge-target}"
+TEST_TARGET_DIR="$CACHE_ROOT/test-target"
 WSL_BRIDGE_DIR="$PROJECT_ROOT/vendor/wsl-bridge"
-WSL_BRIDGE_TARGET="${WSL_BRIDGE_TARGET_DIR:-${HOME}/.cache/wsl-bridge-target}"
+
+if [[ "$DO_CLEAN" -eq 1 ]]; then
+  echo "=== Cleaning dist/ and Cargo target caches ($CACHE_ROOT) ==="
+  rm -rf "$DIST_DIR" "$DROPBEAR_TARGET_DIR" "$WSL_BRIDGE_TARGET" "$TEST_TARGET_DIR"
+fi
 
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR" "$DROPBEAR_TARGET_DIR" "$WSL_BRIDGE_TARGET"
 
 echo "=== DropbearWin Rust Cross-Compilation ==="
-echo "  arch  : $ARCH"
-echo "  rustc : $(rustc --version)"
-echo "  cargo : $(cargo --version)"
+echo "  arch   : $ARCH"
+echo "  rustc  : $(rustc --version)"
+echo "  cargo  : $(cargo --version)"
 if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-  echo "  x64cc : $(x86_64-w64-mingw32-gcc --version | head -n 1)"
+  echo "  x64cc  : $(x86_64-w64-mingw32-gcc --version | head -n 1)"
 fi
 if command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
-  echo "  x86cc : $(i686-w64-mingw32-gcc --version | head -n 1)"
+  echo "  x86cc  : $(i686-w64-mingw32-gcc --version | head -n 1)"
 fi
-echo "  jobs  : $JOBS"
+echo "  jobs   : $JOBS"
+echo "  cache  : $CACHE_ROOT"
+echo "  output : $DIST_DIR"
+
+# 0. Optional host unit tests
+if [[ "$DO_TEST" -eq 1 ]]; then
+  echo "=== [0/4] Running host unit tests (cargo test --bins) ==="
+  (
+    cd "$PROJECT_ROOT"
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" cargo test --bins -j "$JOBS"
+  )
+fi
 
 # 1. Build companion wsl-bridge (embedded Rust musl Linux broker + Windows x64 binary)
-if [[ -f "$WSL_BRIDGE_DIR/Cargo.toml" ]] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+if [[ "$SKIP_WSL_BRIDGE" -eq 0 ]] && [[ -f "$WSL_BRIDGE_DIR/Cargo.toml" ]] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
   if [[ -f "$WSL_BRIDGE_DIR/src/broker_linux.rs" ]]; then
     echo "=== [1/4] Compiling static Rust Linux broker (x86_64-unknown-linux-musl) ==="
     rustc --edition 2021 --target x86_64-unknown-linux-musl \
