@@ -306,6 +306,38 @@ impl Handler for ConnectionHandler {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn build_ssh_config(accounts: &AccountStore) -> Result<Arc<russh::server::Config>, String> {
+    let host_key = accounts.load_or_create_hostkey()?;
+    let config = russh::server::Config {
+        server_id: russh::SshId::Standard(format!("SSH-2.0-{}", agent::SERVER_VERSION)),
+        auth_rejection_time: std::time::Duration::from_millis(200),
+        auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
+        keys: vec![host_key],
+        keepalive_interval: Some(std::time::Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..Default::default()
+    };
+    Ok(Arc::new(config))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn run_single_connection(
+    config: Arc<russh::server::Config>,
+    accounts: AccountStore,
+    port: u16,
+    stream: TcpStream,
+    peer_addr: Option<SocketAddr>,
+) -> Result<(), String> {
+    let mut server = DropbearServer { accounts, port };
+    let handler = server.new_client(peer_addr);
+    let session = russh::server::run_stream(config, stream, handler)
+        .await
+        .map_err(|e| format!("ssh handshake error: {}", e))?;
+    session
+        .await
+        .map_err(|e| format!("ssh session error: {}", e))
+}
 pub async fn run_ssh_server_with_shutdown<F>(
     bind_addr: &str,
     port: u16,

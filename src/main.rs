@@ -2,6 +2,7 @@ mod account;
 mod agent;
 mod dbx;
 mod exec;
+mod hot_upgrade;
 mod mcp;
 mod qjs;
 mod qjs_io;
@@ -32,6 +33,11 @@ Options:\n\
   --service [name]               Run as Windows SCM service (default name: DropbearWin)\n\
   --install-autostart            Install to Program Files, migrate data, and register AUTO_START service\n\
   --uninstall [--purge-data]     Stop and remove Windows SCM service (optionally purge data)\n\
+  --hot-upgrade <exe>            Graceful zero-downtime rolling upgrade of running service\n\
+  --no-sync-installed            With --hot-upgrade, switch worker without overwriting installed EXE\n\
+  --hot-reload                   Graceful zero-downtime rolling reload of active worker\n\
+  --hot-status                   Query supervisor, active worker, and draining workers (JSON)\n\
+  --supervisor                   Run foreground server in Supervisor+Worker hot-upgrade mode\n\
   --service-name <name>          Override Windows SCM service name\n\
   -K <secs>                      Legacy keepalive interval flag (accepted for compatibility)\n\
   --mcp                          Run embedded stdio MCP server\n\
@@ -62,6 +68,13 @@ fn main() {
     let mut do_uninstall = false;
     let mut purge_data = false;
     let mut service_name = service::DEFAULT_SERVICE_NAME.to_string();
+    let mut hot_upgrade_exe: Option<String> = None;
+    let mut hot_sync_installed = true;
+    let mut do_hot_reload = false;
+    let mut do_hot_status = false;
+    let mut run_as_supervisor = false;
+    let mut run_as_worker = false;
+    let mut worker_pipe: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -216,6 +229,37 @@ fn main() {
             "--uninstall" => {
                 do_uninstall = true;
             }
+            "--hot-upgrade" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --hot-upgrade <exe_path>");
+                    process::exit(2);
+                }
+                hot_upgrade_exe = Some(args[i].clone());
+            }
+            "--no-sync-installed" => {
+                hot_sync_installed = false;
+            }
+            "--hot-reload" => {
+                do_hot_reload = true;
+            }
+            "--hot-status" => {
+                do_hot_status = true;
+            }
+            "--supervisor" => {
+                run_as_supervisor = true;
+            }
+            "--worker" => {
+                run_as_worker = true;
+            }
+            "--worker-pipe" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --worker-pipe");
+                    process::exit(2);
+                }
+                worker_pipe = Some(args[i].clone());
+            }
             "--purge-data" => {
                 purge_data = true;
             }
@@ -269,6 +313,77 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if let Some(exe_path) = hot_upgrade_exe {
+        match hot_upgrade::cli_hot_upgrade(&service_name, &exe_path, hot_sync_installed) {
+            Ok(json_out) => {
+                println!("{}", json_out);
+                return;
+            }
+            Err(e) => {
+                eprintln!("hot-upgrade error: {}", e);
+                process::exit(1);
+            }
+        }
+    }
+
+    if do_hot_reload {
+        match hot_upgrade::cli_hot_reload(&service_name) {
+            Ok(json_out) => {
+                println!("{}", json_out);
+                return;
+            }
+            Err(e) => {
+                eprintln!("hot-reload error: {}", e);
+                process::exit(1);
+            }
+        }
+    }
+
+    if do_hot_status {
+        match hot_upgrade::cli_hot_status(&service_name) {
+            Ok(json_out) => {
+                println!("{}", json_out);
+                return;
+            }
+            Err(e) => {
+                eprintln!("hot-status error: {}", e);
+                process::exit(1);
+            }
+        }
+    }
+
+    if run_as_worker {
+        let pipe = match worker_pipe {
+            Some(p) => p,
+            None => {
+                eprintln!("--worker requires --worker-pipe <pipe>");
+                process::exit(2);
+            }
+        };
+        let accounts = match AccountStore::new(data_dir.clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("worker account init error: {}", e);
+                process::exit(1);
+            }
+        };
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("failed to build worker tokio runtime: {}", e);
+                process::exit(1);
+            }
+        };
+        if let Err(e) = rt.block_on(hot_upgrade::run_worker(&pipe, port, accounts)) {
+            eprintln!("worker fatal: {}", e);
+            process::exit(1);
+        }
+        return;
     }
 
     if do_uninstall {
@@ -400,7 +515,20 @@ fn main() {
         }
     };
 
-    if let Err(e) = rt.block_on(server::run_ssh_server(&bind_addr, port, accounts)) {
+    let run_res = if run_as_supervisor {
+        rt.block_on(hot_upgrade::run_supervisor_with_shutdown(
+            &service_name,
+            &bind_addr,
+            port,
+            accounts,
+            async {
+                let _ = tokio::signal::ctrl_c().await;
+            },
+        ))
+    } else {
+        rt.block_on(server::run_ssh_server(&bind_addr, port, accounts))
+    };
+    if let Err(e) = run_res {
         eprintln!("fatal: {}", e);
         process::exit(1);
     }

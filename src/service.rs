@@ -1,7 +1,5 @@
 #[cfg(windows)]
 use crate::account::{self, AccountStore};
-#[cfg(windows)]
-use crate::server;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -1034,7 +1032,8 @@ mod win_scm {
         }
 
         set_status(SERVICE_RUNNING, NO_ERROR, 0);
-        let res = rt.block_on(server::run_ssh_server_with_shutdown(
+        let res = rt.block_on(crate::hot_upgrade::run_supervisor_with_shutdown(
+            &cfg.service_name,
             &cfg.bind_addr,
             cfg.port,
             accounts,
@@ -1525,7 +1524,8 @@ mod win_scm {
 }
 
 #[cfg(windows)]
-pub use win_scm::{install_service, run_cleanup_portable, run_service, uninstall_service};
+pub use win_scm::{
+    is_current_process_admin,install_service, run_cleanup_portable, run_service, uninstall_service};
 
 #[cfg(test)]
 mod tests {
