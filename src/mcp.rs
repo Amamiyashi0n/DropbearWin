@@ -498,7 +498,7 @@ pub fn handle_request(req: &Value, ssh_user: &str, port: u16) -> Option<Value> {
                     "name": "dropbear-win",
                     "version": agent::SERVER_VERSION
                 },
-                "instructions": "Prefer dropbear_qjs (embedded QuickJS-NG, zero cmd.exe, zero temp files, no 8KB limit) by default for scripting, file/JSON/base64/hash manipulation, TCP/UDP sockets (net), and HTTP/HTTPS requests (http via native WinHTTP). Use dropbear_exec only when external Windows CLI tools or COM/WMI/SCM APIs are specifically required. For file transfers over limited bandwidth, prefer compressed SCP (scp -z compress-to-disk before transfer, or scp -O -C)."
+                "instructions": "Prefer dropbear_qjs (embedded QuickJS-NG, zero cmd.exe, zero temp files, no 8KB limit) by default for scripting, file/JSON/base64/hash manipulation, TCP/UDP sockets (net), and HTTP/HTTPS requests (http via native WinHTTP). Use dropbear_exec only when external Windows CLI tools or COM/WMI/SCM APIs are specifically required. For file transfers over limited bandwidth, prefer compressed SCP (scp -z compress-to-disk before transfer, or scp -O -C). Use dropbear_session_screenshot (or built-in screenshot) to capture live PNG screenshots of logged-on Windows sessions."
             }),
         ),
         "ping" => ok_rpc(id, json!({})),
