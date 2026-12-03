@@ -759,31 +759,36 @@ mod imp {
             return Ok(false);
         }
 
-        let prev_exe = current_exe.with_extension("exe.prev");
-        let _ = std::fs::remove_file(&prev_exe);
-        std::fs::rename(&current_exe, &prev_exe).map_err(|e| {
-            format!(
-                "failed to rename running supervisor '{}' -> '{}': {}",
-                current_exe.display(),
-                prev_exe.display(),
-                e
-            )
-        })?;
-
-        if let Err(e) = std::fs::copy(new_exe, &current_exe) {
-            let _ = std::fs::rename(&prev_exe, &current_exe);
-            return Err(format!(
-                "failed to copy new executable '{}' -> '{}': {}",
-                new_exe.display(),
-                current_exe.display(),
-                e
-            ));
-        }
-
-        // Schedule cleanup of .exe.prev on next reboot (cannot delete while supervisor is running).
-        let prev_w = to_wide(&prev_exe.to_string_lossy());
-        unsafe {
-            let _ = MoveFileExW(prev_w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        // If a previous hot-upgrade already renamed the running supervisor image to .prev,
+        // current_exe on disk is no longer locked and can be overwritten directly.
+        if std::fs::copy(new_exe, &current_exe).is_err() {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let prev_exe = current_exe.with_extension(format!("exe.prev.{}", ts));
+            let _ = std::fs::remove_file(&prev_exe);
+            std::fs::rename(&current_exe, &prev_exe).map_err(|e| {
+                format!(
+                    "failed to rename running supervisor '{}' -> '{}': {}",
+                    current_exe.display(),
+                    prev_exe.display(),
+                    e
+                )
+            })?;
+            if let Err(e) = std::fs::copy(new_exe, &current_exe) {
+                let _ = std::fs::rename(&prev_exe, &current_exe);
+                return Err(format!(
+                    "failed to copy new executable '{}' -> '{}': {}",
+                    new_exe.display(),
+                    current_exe.display(),
+                    e
+                ));
+            }
+            let prev_w = to_wide(&prev_exe.to_string_lossy());
+            unsafe {
+                let _ = MoveFileExW(prev_w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
         }
 
         // Refresh embedded wsl-bridge if present alongside the installed directory.
