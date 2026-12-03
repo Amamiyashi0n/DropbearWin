@@ -123,6 +123,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         m.insert("scp_compression".to_string(), Value::String("gzip-stage".to_string()));
         m.insert("transfer_preference".to_string(), Value::String("scp -z (compress-to-disk before transfer) / scp -O -C".to_string()));
         m.insert("hot_upgrade".to_string(), Value::Bool(true));
+        m.insert("session_screenshot".to_string(), Value::Bool(true));
     }
     if wsl_avail {
         if let Some(m) = obj.as_object_mut() {

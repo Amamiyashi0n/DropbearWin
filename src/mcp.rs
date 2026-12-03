@@ -162,6 +162,24 @@ fn tools_schema() -> Value {
             }
         },
         {
+            "name": "dropbear_session_screenshot",
+            "description": "Capture a lossless PNG screenshot of a Windows interactive WTS session (active console/RDP, specific session_id, or user). Supports full virtual desktop, primary monitor, region (x,y,w,h), max_width downscaling for low bandwidth, and optional base64_png inline return.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "integer" },
+                    "user": { "type": "string" },
+                    "active": { "type": "boolean", "default": true },
+                    "out": { "type": "string" },
+                    "primary": { "type": "boolean", "default": false },
+                    "region": { "type": "string", "description": "x,y,w,h" },
+                    "max_width": { "type": "integer" },
+                    "base64": { "type": "boolean", "default": false }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "dropbear_runas_user",
             "description": "Run built-in runas-user (e.g. '--list', '--active whoami', '--admin --in-session <user> <cmd>').",
             "inputSchema": {
@@ -342,6 +360,48 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                     });
                     tool_text(res.to_string(), out.exit_code != 0)
                 }
+                Err(e) => tool_text(e, true),
+            }
+        }
+        "dropbear_session_screenshot" => {
+            let mut tokens: Vec<String> = Vec::new();
+            if let Some(sid) = args.get("session_id").and_then(|v| v.as_u64()) {
+                tokens.push("--session".to_string());
+                tokens.push(sid.to_string());
+            } else if let Some(u) = args.get("user").and_then(|v| v.as_str()) {
+                if !u.trim().is_empty() {
+                    tokens.push("--user".to_string());
+                    tokens.push(u.trim().to_string());
+                }
+            } else if args.get("active").and_then(|v| v.as_bool()).unwrap_or(true) {
+                tokens.push("--active".to_string());
+            }
+            if let Some(out) = args.get("out").and_then(|v| v.as_str()) {
+                if !out.trim().is_empty() {
+                    tokens.push("--out".to_string());
+                    tokens.push(out.trim().to_string());
+                }
+            }
+            if args.get("primary").and_then(|v| v.as_bool()).unwrap_or(false) {
+                tokens.push("--primary".to_string());
+            }
+            if let Some(reg) = args.get("region").and_then(|v| v.as_str()) {
+                if !reg.trim().is_empty() {
+                    tokens.push("--region".to_string());
+                    tokens.push(reg.trim().to_string());
+                }
+            }
+            if let Some(mw) = args.get("max_width").and_then(|v| v.as_u64()) {
+                tokens.push("--max-width".to_string());
+                tokens.push(mw.to_string());
+            }
+            if args.get("base64").and_then(|v| v.as_bool()).unwrap_or(false) {
+                tokens.push("--base64".to_string());
+            }
+            match crate::screenshot::parse_screenshot_tokens(&tokens)
+                .and_then(|a| crate::screenshot::execute_screenshot(&a))
+            {
+                Ok(json_out) => tool_text(json_out, false),
                 Err(e) => tool_text(e, true),
             }
         }

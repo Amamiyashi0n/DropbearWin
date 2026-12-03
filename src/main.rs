@@ -8,6 +8,7 @@ mod qjs;
 mod qjs_io;
 mod qjs_net;
 mod scp;
+mod screenshot;
 mod server;
 mod service;
 mod sftp;
@@ -41,6 +42,7 @@ Options:\n\
   --service-name <name>          Override Windows SCM service name\n\
   -K <secs>                      Legacy keepalive interval flag (accepted for compatibility)\n\
   --mcp                          Run embedded stdio MCP server\n\
+  --session-screenshot [opts]    Capture lossless PNG screenshot of target WTS session\n\
   --desktop-launch [opts] <cmd>  Launch program in interactive desktop user session\n\
   --wsl-bridge [args...]         Run embedded wsl-bridge (supports --extract / --install-shims)\n\
   --qjs [args...]                Run embedded QuickJS-NG script engine (-e/-p/<file>/-)\n\
@@ -86,6 +88,10 @@ fn main() {
             "-V" | "--version" => {
                 println!("{}", agent::SERVER_VERSION);
                 return;
+            }
+            "--session-screenshot" => {
+                let code = screenshot::run_screenshot_cli(&args[i + 1..]);
+                process::exit(code);
             }
             "--desktop-launch" => {
                 let code = win_runas::run_desktop_launch(&args[i + 1..]);
