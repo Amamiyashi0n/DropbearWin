@@ -145,7 +145,8 @@ pub async fn run_exec(
             send_static_response(channel_id, &handle, agent::EMBEDDED_MCP_JSON.as_bytes(), 0).await;
             return;
         }
-        "__dropbear_win_mcp_serve__" => {
+        "__dropbear_win_mcp_serve__" | "__dropbear_win_cua_mcp_serve__" => {
+            let is_cua_only = trimmed == "__dropbear_win_cua_mcp_serve__";
             let mut rx = stdin_rx;
             // Bridge async SSH channel <-> blocking stdio MCP loop using duplex pipe
             let (tx_in, rx_in) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -224,7 +225,12 @@ pub async fn run_exec(
                     pos: 0,
                 });
                 let mut writer = ChanWriter { tx: tx_out };
-                match mcp::serve_stdio(&mut reader, &mut writer, &user_c, port) {
+                let serve_res = if is_cua_only {
+                    mcp::serve_cua_stdio(&mut reader, &mut writer)
+                } else {
+                    mcp::serve_stdio(&mut reader, &mut writer, &user_c, port)
+                };
+                match serve_res {
                     Ok(()) => 0u32,
                     Err(_) => 1u32,
                 }

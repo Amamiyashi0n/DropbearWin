@@ -9,6 +9,18 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static LAST_MUTATION_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+pub const POST_ACTION_SETTLE_MS: u64 = 120;
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxElement {
@@ -25,6 +37,7 @@ pub struct AxElement {
     pub focused: bool,
     pub depth: usize,
     pub nav_path: Vec<usize>,
+    pub exposed_actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +60,7 @@ pub struct WindowCacheEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionCuaCache {
+    pub last_mutation_epoch_ms: u64,
     pub windows: HashMap<isize, WindowCacheEntry>,
 }
 
@@ -68,6 +82,7 @@ impl AxElement {
             "focused": self.focused,
             "depth": self.depth,
             "nav_path": self.nav_path,
+            "exposed_actions": self.exposed_actions,
         })
     }
 
@@ -94,6 +109,15 @@ impl AxElement {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|n| n.as_u64().map(|u| u as usize))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            exposed_actions: v
+                .get("exposed_actions")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.as_str().map(|t| t.to_string()))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -141,7 +165,13 @@ pub fn load_session_cache(session_id: u32) -> SessionCuaCache {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
         return SessionCuaCache::default();
     };
-    let mut cache = SessionCuaCache::default();
+    let mut cache = SessionCuaCache {
+        last_mutation_epoch_ms: val
+            .get("last_mutation_epoch_ms")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0),
+        windows: HashMap::new(),
+    };
     if let Some(wins) = val.get("windows").and_then(|w| w.as_object()) {
         for (k, entry_val) in wins {
             if let Ok(hwnd) = k.parse::<isize>() {
@@ -187,9 +217,68 @@ pub fn save_session_cache(session_id: u32, cache: &SessionCuaCache) {
             }),
         );
     }
-    let root = serde_json::json!({ "windows": wins_map });
+    let root = serde_json::json!({
+        "last_mutation_epoch_ms": cache.last_mutation_epoch_ms,
+        "windows": wins_map,
+    });
     if let Ok(s) = serde_json::to_string(&root) {
         let _ = fs::write(cache_file_path(session_id), s);
+    }
+}
+
+pub fn record_mutation(session_id: u32) {
+    let now = now_epoch_ms();
+    LAST_MUTATION_EPOCH_MS.store(now, Ordering::Relaxed);
+    let mut cache = load_session_cache(session_id);
+    cache.last_mutation_epoch_ms = now;
+    save_session_cache(session_id, &cache);
+}
+
+pub fn wait_post_action_settle(session_id: u32) {
+    let mem_ts = LAST_MUTATION_EPOCH_MS.load(Ordering::Relaxed);
+    let disk_ts = load_session_cache(session_id).last_mutation_epoch_ms;
+    let last_ts = mem_ts.max(disk_ts);
+    if last_ts == 0 {
+        return;
+    }
+    let now = now_epoch_ms();
+    if now >= last_ts {
+        let elapsed = now - last_ts;
+        if elapsed < POST_ACTION_SETTLE_MS {
+            std::thread::sleep(Duration::from_millis(POST_ACTION_SETTLE_MS - elapsed));
+        }
+    }
+}
+
+pub fn validate_exposed_secondary_action(el: &AxElement, action: &str) -> Result<String, String> {
+    let trimmed = action.trim();
+    if trimmed.is_empty() {
+        return Err("secondary action name must be non-empty".to_string());
+    }
+    let canonical = match trimmed.to_ascii_lowercase().as_str() {
+        "invoke" | "press" => "Invoke",
+        "toggle" => "Toggle",
+        "expand" => "Expand",
+        "collapse" => "Collapse",
+        "select" => "Select",
+        "addtoselection" | "add_to_selection" => "AddToSelection",
+        "removefromselection" | "remove_from_selection" => "RemoveFromSelection",
+        "scrollintoview" | "scroll_into_view" => "ScrollIntoView",
+        "defaultaction" | "default" | "dodefaultaction" => "DefaultAction",
+        _ => {
+            return Err(format!(
+                "secondary action '{}' is not exposed on element [{}] (exposed actions: {:?})",
+                trimmed, el.index, el.exposed_actions
+            ));
+        }
+    };
+    if el.exposed_actions.iter().any(|a| a.eq_ignore_ascii_case(canonical)) {
+        Ok(canonical.to_string())
+    } else {
+        Err(format!(
+            "secondary action '{}' is not exposed on element [{}] (exposed actions: {:?})",
+            trimmed, el.index, el.exposed_actions
+        ))
     }
 }
 
@@ -245,6 +334,9 @@ pub fn format_ax_tree(window_title: &str, hwnd: isize, elements: &[AxElement]) -
             if !aid.is_empty() {
                 line.push_str(&format!(" id={:?}", aid));
             }
+        }
+        if !el.exposed_actions.is_empty() {
+            line.push_str(&format!(" actions={:?}", el.exposed_actions));
         }
         if !el.enabled {
             line.push_str(" [disabled]");
@@ -454,6 +546,38 @@ pub mod win {
         }
     }
 
+    unsafe fn has_pattern(node: HUIANODE, pattern_id: i32) -> bool {
+        let mut hpat: HUIAPATTERNOBJECT = ptr::null_mut();
+        if UiaGetPatternProvider(node, pattern_id, &mut hpat) >= 0 && !hpat.is_null() {
+            let _g = PatternGuard(hpat);
+            true
+        } else {
+            false
+        }
+    }
+
+    unsafe fn probe_exposed_actions(node: HUIANODE) -> Vec<String> {
+        let mut actions = Vec::new();
+        if has_pattern(node, UIA_InvokePatternId) { actions.push("Invoke".to_string()); }
+        if has_pattern(node, UIA_TogglePatternId) { actions.push("Toggle".to_string()); }
+        if has_pattern(node, UIA_ExpandCollapsePatternId) {
+            actions.push("Expand".to_string());
+            actions.push("Collapse".to_string());
+        }
+        if has_pattern(node, UIA_SelectionItemPatternId) {
+            actions.push("Select".to_string());
+            actions.push("AddToSelection".to_string());
+            actions.push("RemoveFromSelection".to_string());
+        }
+        if has_pattern(node, UIA_SCROLL_ITEM_PATTERN_ID) { actions.push("ScrollIntoView".to_string()); }
+        if has_pattern(node, UIA_LegacyIAccessiblePatternId) {
+            if let Some(def_s) = prop_string(node, 30096) {
+                if !def_s.trim().is_empty() { actions.push("DefaultAction".to_string()); }
+            }
+        }
+        actions
+    }
+
     unsafe fn bstr_to_string(bstr: windows_sys::core::BSTR) -> String {
         if bstr.is_null() {
             return String::new();
@@ -631,12 +755,14 @@ pub mod win {
                         let automation_id = prop_string(node, UIA_AUTOMATION_ID_PROP);
                         let enabled = prop_bool(node, UIA_IS_ENABLED_PROP, true);
                         let focused = prop_bool(node, UIA_HAS_KEYBOARD_FOCUS_PROP, false);
+                        let exposed_actions = probe_exposed_actions(node);
 
-                        let is_interactive = matches!(
-                            ctrl_id,
-                            50000 | 50002 | 50003 | 50004 | 50005 | 50007 | 50011 | 50013
-                                | 50015 | 50016 | 50019 | 50024 | 50029 | 50030 | 50031
-                        );
+                        let is_interactive = !exposed_actions.is_empty()
+                            || matches!(
+                                ctrl_id,
+                                50000 | 50002 | 50003 | 50004 | 50005 | 50007 | 50011 | 50013
+                                    | 50015 | 50016 | 50019 | 50024 | 50029 | 50030 | 50031
+                            );
                         if is_interactive || !name.is_empty() || value.is_some() {
                             let idx = (out.len() + 1) as u32;
                             out.push(AxElement {
@@ -653,6 +779,7 @@ pub mod win {
                                 focused,
                                 depth,
                                 nav_path: nav_path.to_vec(),
+                                exposed_actions,
                             });
                         }
                     }
@@ -776,6 +903,7 @@ pub mod win {
         false
     }
 
+    #[allow(dead_code)]
     pub fn uia_select_text(
         hwnd: isize,
         el: &AxElement,
@@ -881,11 +1009,11 @@ pub mod win {
         el: &AxElement,
         action: &str,
     ) -> Result<bool, String> {
+        let canonical = validate_exposed_secondary_action(el, action)?;
         let node = resolve_live_node(hwnd, &el.nav_path)?;
-        let act = action.trim().to_ascii_lowercase();
+        let act = canonical.to_ascii_lowercase();
         unsafe {
             match act.as_str() {
-                "focus" => Ok(UiaSetFocus(node.0) >= 0),
                 "invoke" | "press" => {
                     let mut hpat: HUIAPATTERNOBJECT = ptr::null_mut();
                     if UiaGetPatternProvider(node.0, UIA_InvokePatternId, &mut hpat) >= 0 && !hpat.is_null() {
@@ -1032,5 +1160,32 @@ mod tests {
 
         let (s, e) = locate_text_span_utf16("Hello world, hello Rust!", "hello", Some(", "), Some(" Rust")).unwrap();
         assert_eq!((s, e), (13, 18));
+    }
+
+    #[test]
+    fn test_exposed_secondary_action_validation_and_tree_format() {
+        let el = AxElement {
+            index: 3,
+            role: "ComboBox".to_string(),
+            name: "Font".to_string(),
+            value: Some("Consolas".to_string()),
+            automation_id: Some("FontCombo".to_string()),
+            x: 10,
+            y: 20,
+            width: 120,
+            height: 28,
+            enabled: true,
+            focused: false,
+            depth: 1,
+            nav_path: vec![0, 2],
+            exposed_actions: vec!["Expand".to_string(), "Collapse".to_string()],
+        };
+        let tree = format_ax_tree("Settings", 42, std::slice::from_ref(&el));
+        assert!(tree.contains("actions=[\"Expand\", \"Collapse\"]"), "tree={}", tree);
+        assert_eq!(validate_exposed_secondary_action(&el, "Expand").unwrap(), "Expand");
+        assert_eq!(validate_exposed_secondary_action(&el, "collapse").unwrap(), "Collapse");
+        assert!(validate_exposed_secondary_action(&el, "Toggle").is_err());
+        assert!(validate_exposed_secondary_action(&el, "GuessedAction").is_err());
+        assert_eq!(AxElement::from_json(&el.to_json()).unwrap(), el);
     }
 }

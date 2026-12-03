@@ -17,6 +17,21 @@ pub struct QjsOutput {
     pub exit_code: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplContentBlock {
+    Text(String),
+    Image { data_b64: String, mime_type: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct CuaReplOutcome {
+    pub content: Vec<ReplContentBlock>,
+    pub stdout: String,
+    pub stderr: String,
+    pub value: Option<String>,
+    pub observations: serde_json::Value,
+}
+
 #[derive(Clone, Default)]
 pub struct QjsStreamHooks {
     pub on_stdout: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
@@ -258,10 +273,33 @@ const BOOTSTRAP_JS: &str = r#"
     return out;
   }
 
+  function _toUint8(input) {
+    if (input instanceof Uint8Array) return input;
+    if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    return new Uint8Array(input);
+  }
+
+  function _detectImageMime(bytes, hintPath) {
+    const u = _toUint8(bytes);
+    if (u.length >= 4 && u[0] === 0x89 && u[1] === 0x50 && u[2] === 0x4E && u[3] === 0x47) return 'image/png';
+    if (u.length >= 3 && u[0] === 0xFF && u[1] === 0xD8 && u[2] === 0xFF) return 'image/jpeg';
+    if (u.length >= 12 && u[0] === 0x52 && u[1] === 0x49 && u[2] === 0x46 && u[3] === 0x46 && u[8] === 0x57 && u[9] === 0x45 && u[10] === 0x42 && u[11] === 0x50) return 'image/webp';
+    if (u.length >= 4 && u[0] === 0x47 && u[1] === 0x49 && u[2] === 0x46 && u[3] === 0x38) return 'image/gif';
+    if (hintPath) {
+      const low = String(hintPath).toLowerCase();
+      if (low.endsWith('.jpg') || low.endsWith('.jpeg')) return 'image/jpeg';
+      if (low.endsWith('.webp')) return 'image/webp';
+      if (low.endsWith('.gif')) return 'image/gif';
+    }
+    return 'image/png';
+  }
+
   function fmt(v) {
     if (typeof v === 'string') return v;
     if (v === null) return 'null';
     if (v === undefined) return 'undefined';
+    if (v instanceof Uint8Array) return 'Uint8Array(' + v.length + ')';
     if (v instanceof Error) return v.stack ? String(v.stack) : String(v);
     if (typeof v === 'object') {
       try { return JSON.stringify(v); } catch (_) { return String(v); }
@@ -276,10 +314,39 @@ const BOOTSTRAP_JS: &str = r#"
     return res;
   }
 
+  globalThis.__inCuaRepl = false;
+  globalThis.__cuaEmittedBlocks = [];
+  globalThis.__cuaObservations = [];
+  globalThis.__cuaSuppressReturnEcho = false;
+  globalThis.__cuaBootstrapped = false;
+  globalThis.__cuaShownDocs = [];
+  globalThis.__cuaShownBrowserIds = {};
+
+  function _pushTextBlock(text, isAutoObs) {
+    if (Array.isArray(globalThis.__cuaEmittedBlocks)) {
+      globalThis.__cuaEmittedBlocks.push({ type: 'text', text: String(text) });
+    }
+    if (isAutoObs) globalThis.__cuaSuppressReturnEcho = true;
+  }
+
+  function _pushImageBlock(b64Data, mimeType, isAutoObs) {
+    const clean = String(b64Data || '').replace(/\s+/g, '');
+    if (clean.length > 0 && Array.isArray(globalThis.__cuaEmittedBlocks)) {
+      globalThis.__cuaEmittedBlocks.push({
+        type: 'image',
+        data: clean,
+        mimeType: mimeType || 'image/png',
+      });
+    }
+    if (isAutoObs) globalThis.__cuaSuppressReturnEcho = true;
+  }
+
   globalThis.print = function () {
     let out = [];
     for (let i = 0; i < arguments.length; i++) out.push(fmt(arguments[i]));
-    __host_stdout(out.join(' ') + '\n');
+    const line = out.join(' ');
+    if (globalThis.__inCuaRepl) _pushTextBlock(line, false);
+    __host_stdout(line + '\n');
   };
   globalThis.console = {
     log: globalThis.print,
@@ -287,12 +354,16 @@ const BOOTSTRAP_JS: &str = r#"
     warn: function () {
       let out = [];
       for (let i = 0; i < arguments.length; i++) out.push(fmt(arguments[i]));
-      __host_stderr(out.join(' ') + '\n');
+      const line = out.join(' ');
+      if (globalThis.__inCuaRepl) _pushTextBlock('[warn] ' + line, false);
+      __host_stderr(line + '\n');
     },
     error: function () {
       let out = [];
       for (let i = 0; i < arguments.length; i++) out.push(fmt(arguments[i]));
-      __host_stderr(out.join(' ') + '\n');
+      const line = out.join(' ');
+      if (globalThis.__inCuaRepl) _pushTextBlock('[error] ' + line, false);
+      __host_stderr(line + '\n');
     },
   };
   globalThis.exit = function (code) {
@@ -437,29 +508,158 @@ const BOOTSTRAP_JS: &str = r#"
     delete: (url, opts) => _httpReq(url, Object.assign({}, opts || {}, { method: "DELETE" })),
   };
 
-  // === Clean-room full-equivalent CUA JavaScript SDK (pure-Rust host bridge) ===
-  globalThis.__cuaObservations = [];
+  // === Full-Equivalent nodeRepl API (nodeRepl.env, nodeRepl.write, nodeRepl.emitImage) ===
+  const _envSnapshot = Object.freeze(globalThis.env.all());
+  globalThis.nodeRepl = {
+    env: _envSnapshot,
+    write: function () {
+      const parts = [];
+      for (let i = 0; i < arguments.length; i++) parts.push(fmt(arguments[i]));
+      const txt = parts.join(' ');
+      _pushTextBlock(txt, false);
+      __host_stdout(txt + '\n');
+    },
+    async emitImage(img) {
+      if (img === undefined || img === null) {
+        throw new Error('nodeRepl.emitImage requires an image input');
+      }
+      if (typeof img === 'string') {
+        const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(img.trim());
+        if (m) {
+          _pushImageBlock(m[2], m[1], true);
+          return;
+        }
+        let filePath = img.trim();
+        if (filePath.startsWith('file:///')) {
+          filePath = filePath.slice(8);
+          if (!/^[a-zA-Z]:/.test(filePath)) filePath = '/' + filePath;
+        } else if (filePath.startsWith('file://')) {
+          filePath = filePath.slice(7);
+        }
+        const bytes = globalThis.fs.readBytes(filePath);
+        const mime = _detectImageMime(bytes, filePath);
+        _pushImageBlock(_bytesToB64(bytes), mime, true);
+        return;
+      }
+      if (img instanceof Uint8Array || ArrayBuffer.isView(img) || img instanceof ArrayBuffer) {
+        const u = _toUint8(img);
+        _pushImageBlock(_bytesToB64(u), _detectImageMime(u), true);
+        return;
+      }
+      if (typeof img === 'object') {
+        if (typeof img.data === 'string') {
+          _pushImageBlock(img.data, img.mimeType || 'image/png', true);
+          return;
+        }
+        if (img.bytes) {
+          const u = _toUint8(img.bytes);
+          _pushImageBlock(_bytesToB64(u), img.mimeType || _detectImageMime(u), true);
+          return;
+        }
+      }
+      throw new Error('Unsupported nodeRepl.emitImage input (expected Uint8Array, data URL, file path, or { bytes, mimeType })');
+    },
+  };
+
+  // === Clean-room Full-Equivalent CUA JavaScript SDK (pure-Rust host bridge) ===
+  function _enabledSurfaces() {
+    const raw = (typeof globalThis.__cuaSurfacesOverride === 'string')
+      ? globalThis.__cuaSurfacesOverride
+      : (globalThis.env.get('CUA_REPL_ENABLED_SURFACES') || 'browser,computer');
+    const set = {};
+    for (const part of String(raw).split(',')) {
+      const k = part.trim().toLowerCase();
+      if (k) set[k] = true;
+    }
+    return set;
+  }
+  function _requireComputer() {
+    if (!_enabledSurfaces().computer) {
+      throw new Error('computer surface is disabled by CUA_REPL_ENABLED_SURFACES');
+    }
+  }
+  function _requireBrowser() {
+    if (!_enabledSurfaces().browser) {
+      throw new Error('browser surface is disabled by CUA_REPL_ENABLED_SURFACES');
+    }
+  }
+  function _buildInitialDocs() {
+    const s = _enabledSurfaces();
+    const sections = [];
+    const banner = globalThis.env.get('NODE_REPL_JS_BANNER');
+    if (banner) sections.push(banner);
+    sections.push('## CUA Persistent JavaScript REPL (Windows Pure-Rust)');
+    if (s.computer) {
+      sections.push(
+        '### Windows Desktop (`computer`)\n' +
+        '- Inventory & binding: `await cua.getState()`, `await cua.listApps()`, `await cua.listWindows()`, `await cua.getApp({ windowId })` or `await cua.getApp("App Name")`, `await cua.computer.launch_app({ app })`.\n' +
+        '- Observation: Windows always returns full AX trees via `await app.getAXState()`. `await app.getScreenshot()` returns `Uint8Array` for 1 region or `ScreenshotRegion[]` (`{ id, zIndex, bytes }`) when popups/menus are open (never pass `{ emit: false }` on Windows screenshots). `await app.getAXStateAndScreenshot()` returns `{ state, screenshot }` (1 region) or `{ state, screenshots }` (>1 regions).\n' +
+        '- Actions: `await app.click(idx | [x, y], { mouseButton?, clickCount?, screenshotId? })` (pass `screenshotId` when >1 screenshot regions are active), `await app.drag([x0, y0], [x1, y1], { screenshotId? })`, `await app.scroll([x, y], dir, { pixels, screenshotId? })`, `await app.paste(text, { format?: "text" })`, `await app.pressKey(xdotoolCombo)`, `await app.typeText(text, idx?)`, `await app.setValue(idx, value)`, `await app.performSecondaryAction(idx, exposedAction)` (`selectText` is unavailable on Windows native apps).'
+      );
+    }
+    if (s.browser) {
+      sections.push(
+        '### Browser (`browser`)\n' +
+        '- Discovery: `await cua.listBrowsers()`, `await cua.getBrowser({ id?, url? })` (aliases: `"cdp"`, `"chrome"`, `"edge"`, `"brave"`, `"iab"`, `"dot"`), `await cua.listTabs({ browser? })`, `await cua.createBrowserTab(browserId, url?)`, `await cua.getTab(tabId | { url } | { mention }, { browser })` (`{ url }` requires `browser` and exact 1 match).'
+      );
+    }
+    sections.push('- Utilities: `nodeRepl.env`, `nodeRepl.write(...)`, `await nodeRepl.emitImage(img)`, `await cua.rewriteDocumentation()`.');
+    return sections.join('\n\n');
+  }
+
+  globalThis.__ensureCuaReplBootstrap = function () {
+    if (!globalThis.__cuaBootstrapped) {
+      globalThis.__cuaBootstrapped = true;
+      const doc = _buildInitialDocs();
+      globalThis.__cuaShownDocs.push(doc);
+      _pushTextBlock(doc, false);
+    }
+  };
+
   function _cuaCall(req) {
+    if (typeof globalThis.__cuaTransportOverride === 'function') {
+      return globalThis.__cuaTransportOverride(req);
+    }
     const raw = __host_unwrap(__host_cua_json(JSON.stringify(req)));
     return JSON.parse(raw);
   }
+
   function _emitObs(kind, payload) {
     if (Array.isArray(globalThis.__cuaObservations)) {
       globalThis.__cuaObservations.push(Object.assign({ kind }, payload));
     }
   }
-  function _mapRegions(arr) {
-    return (arr || []).map((r) => ({
-      id: String(r.id || ""),
-      zIndex: Number(r.zIndex || 0),
-      bytes: r.base64_png ? _b64ToBytes(r.base64_png) : new Uint8Array(0),
-      originX: r.originX,
-      originY: r.originY,
-      width: r.width,
-      height: r.height,
-      path: r.path,
+
+  function _normalizeSortedRegions(arr) {
+    const copy = (arr || []).slice().sort((a, b) => Number(a.zIndex || 0) - Number(b.zIndex || 0));
+    return copy.map((r) => ({
+      rawB64: String(r.base64_png || ''),
+      region: {
+        id: String(r.id || ''),
+        zIndex: Number(r.zIndex || 0),
+        bytes: r.base64_png ? _b64ToBytes(r.base64_png) : new Uint8Array(0),
+        originX: r.originX,
+        originY: r.originY,
+        width: r.width,
+        height: r.height,
+        path: r.path,
+      },
     }));
   }
+
+  function _emitWindowsRegions(mapped) {
+    for (const item of mapped) {
+      if (item.rawB64) {
+        _pushImageBlock(item.rawB64, 'image/png', true);
+      }
+      _pushTextBlock(
+        'screenshotId: ' + item.region.id + ' (zIndex=' + item.region.zIndex +
+        (item.region.width ? ', ' + item.region.width + 'x' + item.region.height : '') + ')',
+        true
+      );
+    }
+  }
+
   function _makeApp(meta) {
     const winId = meta.windowId;
     return {
@@ -467,182 +667,355 @@ const BOOTSTRAP_JS: &str = r#"
       app: meta.app,
       title: meta.title,
       async getAXState(opts) {
-        const res = _cuaCall({ action: "getAXState", windowId: winId, disableDiffing: !!(opts && opts.disableDiffing) });
-        if (!opts || opts.emit !== false) _emitObs("ax", { windowId: winId, state: res.state });
+        _requireComputer();
+        const res = _cuaCall({ action: 'getAXState', windowId: winId, disableDiffing: true });
+        if (!opts || opts.emit !== false) {
+          _pushTextBlock(res.state, true);
+          _emitObs('ax', { windowId: winId, state: res.state });
+        }
         return res.state;
       },
       async getScreenshot(opts) {
-        const res = _cuaCall({ action: "getScreenshot", windowId: winId, base64: true });
-        const regs = _mapRegions(res.screenshots);
-        if (!opts || opts.emit !== false) _emitObs("screenshot", { windowId: winId, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, width: x.width, height: x.height, path: x.path })) });
-        return regs;
+        _requireComputer();
+        if (opts && opts.emit === false) {
+          throw new Error('Windows screenshot methods always display images and reject emit: false before capture');
+        }
+        const res = _cuaCall({ action: 'getScreenshot', windowId: winId, base64: true });
+        const mapped = _normalizeSortedRegions(res.screenshots);
+        _emitWindowsRegions(mapped);
+        const regs = mapped.map((m) => m.region);
+        _emitObs('screenshot', { windowId: winId, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, width: x.width, height: x.height, path: x.path })) });
+        return regs.length === 1 ? regs[0].bytes : regs;
       },
       async getAXStateAndScreenshot(opts) {
-        const res = _cuaCall({ action: "getAXStateAndScreenshot", windowId: winId, disableDiffing: !!(opts && opts.disableDiffing), base64: true });
-        const regs = _mapRegions(res.screenshots);
-        if (!opts || opts.emit !== false) _emitObs("ax_and_screenshot", { windowId: winId, state: res.state, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, path: x.path })) });
-        return { state: res.state, screenshots: regs };
+        _requireComputer();
+        if (opts && opts.emit === false) {
+          throw new Error('Windows screenshot methods always display images and reject emit: false before capture');
+        }
+        const res = _cuaCall({ action: 'getAXStateAndScreenshot', windowId: winId, disableDiffing: true, base64: true });
+        _pushTextBlock(res.state, true);
+        const mapped = _normalizeSortedRegions(res.screenshots);
+        _emitWindowsRegions(mapped);
+        const regs = mapped.map((m) => m.region);
+        _emitObs('ax_and_screenshot', { windowId: winId, state: res.state, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, path: x.path })) });
+        return regs.length === 1
+          ? { state: res.state, screenshot: regs[0].bytes }
+          : { state: res.state, screenshots: regs };
       },
       async click(target, opts) {
-        if (opts && ("key" in opts || "durationMs" in opts)) {
-          throw new Error("Windows native apps reject key and durationMs options");
+        _requireComputer();
+        if (opts && ('key' in opts || 'durationMs' in opts)) {
+          throw new Error('Windows native apps reject key and durationMs options');
         }
-        if (typeof target === "number") {
-          _cuaCall({ action: "click", windowId: winId, elementIndex: target, mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount });
+        if (typeof target === 'number') {
+          _cuaCall({ action: 'click', windowId: winId, elementIndex: target, mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount });
         } else if (Array.isArray(target) && target.length === 2) {
-          _cuaCall({ action: "click", windowId: winId, x: target[0], y: target[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, screenshotId: opts && opts.screenshotId });
+          _cuaCall({ action: 'click', windowId: winId, x: target[0], y: target[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, screenshotId: opts && opts.screenshotId });
         } else {
-          throw new Error("click target must be elementIndex (number) or [x, y]");
+          throw new Error('click target must be elementIndex (number) or [x, y]');
         }
       },
       async drag(from, to, opts) {
-        _cuaCall({ action: "drag", windowId: winId, from, to, screenshotId: opts && opts.screenshotId });
+        _requireComputer();
+        _cuaCall({ action: 'drag', windowId: winId, from, to, screenshotId: opts && opts.screenshotId });
       },
       async scroll(target, direction, distance) {
-        const req = { action: "scroll", windowId: winId, direction };
-        if (typeof target === "number") req.elementIndex = target;
-        else if (Array.isArray(target)) { req.x = target[0]; req.y = target[1]; }
-        if (typeof distance === "number") req.amount = Math.max(1, Math.round(distance * 3));
-        else if (distance && typeof distance === "object") {
-          if (typeof distance.pixels === "number") req.pixels = distance.pixels;
-          if (distance.screenshotId) req.screenshotId = distance.screenshotId;
+        _requireComputer();
+        if (!Array.isArray(target) || target.length !== 2 || typeof target[0] !== 'number' || typeof target[1] !== 'number') {
+          throw new Error('Windows native app.scroll requires [x, y] coordinate target, not elementIndex');
         }
-        _cuaCall(req);
+        if (!distance || typeof distance !== 'object' || typeof distance.pixels !== 'number' || !(distance.pixels > 0)) {
+          throw new Error('Windows native app.scroll requires { pixels: number } with pixels > 0');
+        }
+        _cuaCall({
+          action: 'scroll',
+          windowId: winId,
+          x: target[0],
+          y: target[1],
+          direction: String(direction),
+          pixels: distance.pixels,
+          screenshotId: distance.screenshotId,
+        });
       },
       async paste(text, opts) {
-        _cuaCall({ action: "paste", windowId: winId, text: String(text), format: (opts && opts.format) || "text" });
+        _requireComputer();
+        const fmtOpt = (opts && opts.format !== undefined) ? String(opts.format) : 'text';
+        if (fmtOpt !== 'text') {
+          throw new Error("Windows native app.paste supports only format: 'text'");
+        }
+        _cuaCall({ action: 'paste', windowId: winId, text: String(text), format: 'text' });
       },
       async pressKey(key, opts) {
-        if (opts && "durationMs" in opts) throw new Error("Windows native apps reject durationMs option");
-        _cuaCall({ action: "pressKey", windowId: winId, key: String(key) });
+        _requireComputer();
+        if (opts && 'durationMs' in opts) {
+          throw new Error('Windows native apps reject durationMs option on pressKey');
+        }
+        _cuaCall({ action: 'pressKey', windowId: winId, key: String(key) });
       },
       async typeText(text, elementIndex) {
-        const req = { action: "typeText", windowId: winId, text: String(text) };
-        if (typeof elementIndex === "number") req.elementIndex = elementIndex;
+        _requireComputer();
+        const req = { action: 'typeText', windowId: winId, text: String(text) };
+        if (typeof elementIndex === 'number') req.elementIndex = elementIndex;
         _cuaCall(req);
       },
-      async selectText(elementIndex, text, opts) {
-        _cuaCall({ action: "selectText", windowId: winId, elementIndex, text: String(text), prefix: opts && opts.prefix, suffix: opts && opts.suffix, selectionType: (opts && opts.selectionType) || "text" });
+      async selectText() {
+        throw new Error('selectText is unavailable on Windows native apps');
       },
       async setValue(elementIndex, value) {
-        _cuaCall({ action: "setValue", windowId: winId, elementIndex, value: String(value) });
+        _requireComputer();
+        _cuaCall({ action: 'setValue', windowId: winId, elementIndex, value: String(value) });
       },
       async performSecondaryAction(elementIndex, action) {
-        _cuaCall({ action: "performSecondaryAction", windowId: winId, elementIndex, secondaryAction: String(action) });
+        _requireComputer();
+        _cuaCall({ action: 'performSecondaryAction', windowId: winId, elementIndex, secondaryAction: String(action) });
       },
     };
   }
+
   function _makeTab(meta) {
     const tid = meta.id;
     const bid = meta.browserId;
     return {
       id: tid,
+      browserId: bid,
+      title: meta.title || '',
+      url: meta.url || '',
       async getAXState(opts) {
-        const res = _cuaCall({ action: "tabOp", op: "ax", tabId: tid, browserId: bid });
-        if (!opts || opts.emit !== false) _emitObs("tab_ax", { tabId: tid, state: res.state });
+        _requireBrowser();
+        const res = _cuaCall({ action: 'tabOp', op: 'ax', tabId: tid, browserId: bid, disableDiffing: !!(opts && opts.disableDiffing) });
+        if (!opts || opts.emit !== false) {
+          _pushTextBlock(res.state, true);
+          _emitObs('tab_ax', { tabId: tid, state: res.state });
+        }
         return res.state;
       },
       async getScreenshot(opts) {
-        const res = _cuaCall({ action: "tabOp", op: "screenshot", tabId: tid, browserId: bid, base64: true });
-        if (!opts || opts.emit !== false) _emitObs("tab_screenshot", { tabId: tid, path: res.path });
-        return res.base64_png ? _b64ToBytes(res.base64_png) : new Uint8Array(0);
+        _requireBrowser();
+        const res = _cuaCall({ action: 'tabOp', op: 'screenshot', tabId: tid, browserId: bid, base64: true });
+        const bytes = res.base64_png ? _b64ToBytes(res.base64_png) : new Uint8Array(0);
+        if (!opts || opts.emit !== false) {
+          if (res.base64_png) _pushImageBlock(res.base64_png, 'image/png', true);
+          _emitObs('tab_screenshot', { tabId: tid, path: res.path });
+        }
+        return bytes;
       },
       async getAXStateAndScreenshot(opts) {
-        const res = _cuaCall({ action: "tabOp", op: "ax_and_screenshot", tabId: tid, browserId: bid });
-        if (!opts || opts.emit !== false) _emitObs("tab_ax_and_screenshot", { tabId: tid, state: res.state, path: res.path });
-        return { state: res.state, screenshot: res.base64_png ? _b64ToBytes(res.base64_png) : new Uint8Array(0) };
+        _requireBrowser();
+        const res = _cuaCall({ action: 'tabOp', op: 'ax_and_screenshot', tabId: tid, browserId: bid, disableDiffing: !!(opts && opts.disableDiffing) });
+        const bytes = res.base64_png ? _b64ToBytes(res.base64_png) : new Uint8Array(0);
+        if (!opts || opts.emit !== false) {
+          _pushTextBlock(res.state, true);
+          if (res.base64_png) _pushImageBlock(res.base64_png, 'image/png', true);
+          _emitObs('tab_ax_and_screenshot', { tabId: tid, state: res.state, path: res.path });
+        }
+        return { state: res.state, screenshot: bytes };
       },
       async click(target, opts) {
-        const req = { action: "tabOp", op: "click", tabId: tid, browserId: bid, button: (opts && opts.mouseButton) || "left", clickCount: (opts && opts.clickCount) || 1 };
-        if (typeof target === "number") req.elementIndex = target;
-        else if (Array.isArray(target)) { req.x = target[0]; req.y = target[1]; }
+        _requireBrowser();
+        if (opts && opts.durationMs !== undefined) {
+          const d = Number(opts.durationMs);
+          if (!Number.isFinite(d) || d < 0 || d > 30000) {
+            throw new Error('tab.click durationMs must be between 0 and 30000');
+          }
+        }
+        const req = {
+          action: 'tabOp',
+          op: 'click',
+          tabId: tid,
+          browserId: bid,
+          button: (opts && opts.mouseButton) || 'left',
+          clickCount: (opts && opts.clickCount) || 1,
+        };
+        if (opts && opts.key !== undefined) req.key = String(opts.key);
+        if (opts && opts.durationMs !== undefined) req.durationMs = Number(opts.durationMs);
+        if (typeof target === 'number') req.elementIndex = target;
+        else if (Array.isArray(target) && target.length === 2) { req.x = target[0]; req.y = target[1]; }
+        else throw new Error('tab.click target must be elementIndex or [x, y]');
         _cuaCall(req);
       },
       async drag(from, to) {
-        _cuaCall({ action: "tabOp", op: "drag", tabId: tid, browserId: bid, fromX: from[0], fromY: from[1], toX: to[0], toY: to[1] });
+        _requireBrowser();
+        _cuaCall({ action: 'tabOp', op: 'drag', tabId: tid, browserId: bid, fromX: from[0], fromY: from[1], toX: to[0], toY: to[1] });
       },
       async scroll(target, direction, pages) {
-        const req = { action: "tabOp", op: "scroll", tabId: tid, browserId: bid, direction, pages: pages || 1 };
-        if (Array.isArray(target)) { req.x = target[0]; req.y = target[1]; }
+        _requireBrowser();
+        const pg = pages === undefined ? 1 : Number(pages);
+        if (!Number.isFinite(pg) || pg <= 0) throw new Error('tab.scroll pages must be > 0');
+        const req = { action: 'tabOp', op: 'scroll', tabId: tid, browserId: bid, direction: String(direction), pages: pg };
+        if (typeof target === 'number') req.elementIndex = target;
+        else if (Array.isArray(target) && target.length === 2) { req.x = target[0]; req.y = target[1]; }
         _cuaCall(req);
       },
       async paste(elementIndex, text, opts) {
-        _cuaCall({ action: "tabOp", op: "paste", tabId: tid, browserId: bid, elementIndex, text: String(text), format: opts && opts.format });
+        _requireBrowser();
+        _cuaCall({ action: 'tabOp', op: 'paste', tabId: tid, browserId: bid, elementIndex, text: String(text), format: (opts && opts.format) || 'text' });
       },
       async pressKey(elementIndex, key) {
-        _cuaCall({ action: "tabOp", op: "pressKey", tabId: tid, browserId: bid, elementIndex, key: String(key) });
+        _requireBrowser();
+        _cuaCall({ action: 'tabOp', op: 'pressKey', tabId: tid, browserId: bid, elementIndex, key: String(key) });
       },
       async typeText(elementIndex, text) {
-        _cuaCall({ action: "tabOp", op: "type", tabId: tid, browserId: bid, elementIndex, text: String(text) });
+        _requireBrowser();
+        _cuaCall({ action: 'tabOp', op: 'type', tabId: tid, browserId: bid, elementIndex, text: String(text) });
       },
       async setValue(elementIndex, value) {
-        _cuaCall({ action: "tabOp", op: "setValue", tabId: tid, browserId: bid, elementIndex, value: String(value) });
+        _requireBrowser();
+        _cuaCall({ action: 'tabOp', op: 'setValue', tabId: tid, browserId: bid, elementIndex, value: String(value) });
       },
       async selectText(elementIndex, text, opts) {
-        _cuaCall({ action: "tabOp", op: "selectText", tabId: tid, browserId: bid, elementIndex, text: String(text), selectionType: opts && opts.selectionType });
+        _requireBrowser();
+        _cuaCall({
+          action: 'tabOp',
+          op: 'selectText',
+          tabId: tid,
+          browserId: bid,
+          elementIndex,
+          text: String(text),
+          prefix: opts && opts.prefix,
+          suffix: opts && opts.suffix,
+          selectionType: (opts && opts.selectionType) || 'text',
+        });
       },
       async performSecondaryAction(elementIndex, action) {
-        _cuaCall({ action: "tabOp", op: "secondaryAction", tabId: tid, browserId: bid, elementIndex, action: String(action) });
+        _requireBrowser();
+        _cuaCall({ action: 'tabOp', op: 'secondaryAction', tabId: tid, browserId: bid, elementIndex, action: String(action) });
       },
-      async goto(url) { _cuaCall({ action: "tabOp", op: "goto", tabId: tid, browserId: bid, url: String(url) }); },
-      async back() { _cuaCall({ action: "tabOp", op: "back", tabId: tid, browserId: bid }); },
-      async forward() { _cuaCall({ action: "tabOp", op: "forward", tabId: tid, browserId: bid }); },
-      async reload() { _cuaCall({ action: "tabOp", op: "reload", tabId: tid, browserId: bid }); },
-      async close() { _cuaCall({ action: "tabOp", op: "close", tabId: tid, browserId: bid }); },
-      async markDeliverable() { _emitObs("deliverable", { tabId: tid }); },
-      async markHandoff() { _emitObs("handoff", { tabId: tid }); },
+      async goto(url) { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'goto', tabId: tid, browserId: bid, url: String(url) }); },
+      async back() { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'back', tabId: tid, browserId: bid }); },
+      async forward() { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'forward', tabId: tid, browserId: bid }); },
+      async reload() { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'reload', tabId: tid, browserId: bid }); },
+      async close() { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'close', tabId: tid, browserId: bid }); },
+      async markDeliverable() { _emitObs('deliverable', { tabId: tid }); },
+      async markHandoff() { _emitObs('handoff', { tabId: tid }); },
     };
   }
-  globalThis.cua = {
+
+  const cuaObj = {
     computer: {
-      target: "windows",
+      target: 'windows',
       async launch_app(input) {
-        if (!input || !input.app) throw new Error("launch_app requires { app }");
-        _cuaCall({ action: "launch_app", app: String(input.app) });
+        _requireComputer();
+        if (!input || !input.app) throw new Error('launch_app requires { app }');
+        _cuaCall({ action: 'launch_app', app: String(input.app) });
       },
     },
-    async getState() {
-      const res = _cuaCall({ action: "getState" });
-      return { apps: res.apps || [], browsers: res.browsers || [] };
+    async initialize(opts) {
+      return await cuaObj.getState(opts);
     },
-    async listApps() {
-      return (_cuaCall({ action: "listApps" })).apps || [];
-    },
-    async listWindows() {
-      return (_cuaCall({ action: "listWindows" })).windows || [];
-    },
-    async getApp(target) {
-      if (!target || typeof target !== "object" || typeof target.windowId !== "number") {
-        throw new Error("On Windows, pass { windowId: number } to cua.getApp()");
+    async rewriteDocumentation() {
+      if (globalThis.__cuaShownDocs.length === 0) {
+        const doc = _buildInitialDocs();
+        globalThis.__cuaBootstrapped = true;
+        globalThis.__cuaShownDocs.push(doc);
       }
-      const res = _cuaCall({ action: "getApp", windowId: target.windowId });
-      _emitObs("initial_app_state", { windowId: res.windowId, title: res.title, state: res.state });
+      for (const d of globalThis.__cuaShownDocs) {
+        _pushTextBlock(d, true);
+      }
+      return globalThis.__cuaShownDocs.join('\n\n');
+    },
+    async getState(opts) {
+      const s = _enabledSurfaces();
+      const res = _cuaCall({ action: 'getState' });
+      const out = {
+        apps: s.computer ? (res.apps || []) : [],
+        browsers: s.browser ? (res.browsers || []) : [],
+      };
+      if (!opts || opts.emit !== false) {
+        _pushTextBlock(JSON.stringify(out, null, 2), true);
+      }
+      return out;
+    },
+    async listApps(opts) {
+      _requireComputer();
+      const apps = (_cuaCall({ action: 'listApps' })).apps || [];
+      if (!opts || opts.emit !== false) {
+        _pushTextBlock(JSON.stringify(apps, null, 2), true);
+      }
+      return apps;
+    },
+    async listWindows(opts) {
+      _requireComputer();
+      const wins = (_cuaCall({ action: 'listWindows' })).windows || [];
+      if (!opts || opts.emit !== false) {
+        _pushTextBlock(JSON.stringify(wins, null, 2), true);
+      }
+      return wins;
+    },
+    async getApp(target, opts) {
+      _requireComputer();
+      let res;
+      if (typeof target === 'string') {
+        res = _cuaCall({ action: 'getApp', appTarget: target });
+      } else if (target && typeof target === 'object' && typeof target.windowId === 'number') {
+        res = _cuaCall({ action: 'getApp', windowId: target.windowId });
+      } else {
+        throw new Error('Pass { windowId: number } or an app/window name string to cua.getApp()');
+      }
+      if (!opts || opts.emit !== false) {
+        if (res.state) _pushTextBlock(res.state, true);
+        _emitObs('initial_app_state', { windowId: res.windowId, title: res.title, state: res.state });
+      }
       return _makeApp(res);
     },
-    async listBrowsers() {
-      return (_cuaCall({ action: "listBrowsers" })).browsers || [];
+    async listBrowsers(opts) {
+      _requireBrowser();
+      const browsers = (_cuaCall({ action: 'listBrowsers' })).browsers || [];
+      if (!opts || opts.emit !== false) {
+        _pushTextBlock(JSON.stringify(browsers, null, 2), true);
+      }
+      return browsers;
     },
     async getBrowser(opts) {
-      const res = _cuaCall({ action: "getBrowser", id: opts && opts.id, url: opts && opts.url });
+      _requireBrowser();
+      const res = _cuaCall({ action: 'getBrowser', id: opts && opts.id, url: opts && opts.url });
+      if (res.documentation && !globalThis.__cuaShownBrowserIds[res.browserId] && (!opts || opts.emit !== false)) {
+        globalThis.__cuaShownBrowserIds[res.browserId] = true;
+        globalThis.__cuaShownDocs.push(res.documentation);
+        _pushTextBlock(res.documentation, true);
+      }
       return {
         browserId: res.browserId,
+        name: res.name,
+        family: res.family,
+        type: res.type || 'cdp',
         async documentation() { return res.documentation; },
       };
     },
-    async createBrowserTab(browserId, url) {
-      const res = _cuaCall({ action: "createBrowserTab", browserId: String(browserId), url: url ? String(url) : "about:blank" });
-      _emitObs("initial_tab_state", { tabId: res.id, url: res.url, state: res.state });
+    async createBrowserTab(browserId, url, opts) {
+      _requireBrowser();
+      const res = _cuaCall({ action: 'createBrowserTab', browserId: String(browserId), url: url ? String(url) : 'about:blank' });
+      if (!opts || opts.emit !== false) {
+        if (res.state) _pushTextBlock(res.state, true);
+        _emitObs('initial_tab_state', { tabId: res.id, url: res.url, state: res.state });
+      }
       return _makeTab(res);
     },
     async getTab(reference, opts) {
-      const res = _cuaCall({ action: "getTab", reference, browser: opts && opts.browser });
-      _emitObs("initial_tab_state", { tabId: res.id, url: res.url, state: res.state });
+      _requireBrowser();
+      if (reference && typeof reference === 'object' && 'url' in reference && (!opts || !opts.browser)) {
+        throw new Error('cua.getTab({ url }, opts) requires opts.browser to be provided');
+      }
+      const res = _cuaCall({ action: 'getTab', reference, browser: opts && opts.browser });
+      if (!opts || opts.emit !== false) {
+        if (res.state) _pushTextBlock(res.state, true);
+        _emitObs('initial_tab_state', { tabId: res.id, url: res.url, state: res.state });
+      }
       return _makeTab(res);
     },
     async listTabs(opts) {
-      return (_cuaCall({ action: "listTabs", browser: opts && opts.browser })).tabs || [];
+      _requireBrowser();
+      const tabs = (_cuaCall({ action: 'listTabs', browser: opts && opts.browser })).tabs || [];
+      if (!opts || opts.emit !== false) {
+        _pushTextBlock(JSON.stringify(tabs, null, 2), true);
+      }
+      return tabs;
     },
   };
+  cuaObj.browsers = {
+    list: (opts) => cuaObj.listBrowsers(opts),
+    get: (opts) => cuaObj.getBrowser(opts),
+  };
+  globalThis.cua = cuaObj;
   globalThis.__dropbear_fmt = fmt;
 })();
 "#;
@@ -1422,108 +1795,290 @@ pub fn wrap_persistent_repl_async(code: &str) -> String {
     }
 
     format!(
-        "globalThis.__cuaObservations = []; globalThis.__cuaReplDone = false; globalThis.__cuaReplErr = null; globalThis.__cuaReplVal = undefined;\n(async () => {{\n{}\n}})().then((v) => {{ globalThis.__cuaReplVal = v; globalThis.__cuaReplDone = true; }}, (e) => {{ globalThis.__cuaReplErr = (e && e.stack) ? String(e.stack) : String(e); globalThis.__cuaReplDone = true; }});",
+        "globalThis.__inCuaRepl = true; globalThis.__cuaEmittedBlocks = []; globalThis.__cuaObservations = []; globalThis.__cuaSuppressReturnEcho = false; globalThis.__cuaReplDone = false; globalThis.__cuaReplErr = null; globalThis.__cuaReplVal = undefined;\n__ensureCuaReplBootstrap();\n(async () => {{\n{}\n}})().then((v) => {{ globalThis.__cuaReplVal = v; globalThis.__cuaReplDone = true; }}, (e) => {{ globalThis.__cuaReplErr = (e && e.stack) ? String(e.stack) : String(e); globalThis.__cuaReplDone = true; }});",
         stmts.join(";\n")
     )
 }
 
+fn coalesce_repl_blocks(raw_blocks: Vec<ReplContentBlock>) -> Vec<ReplContentBlock> {
+    let mut out: Vec<ReplContentBlock> = Vec::new();
+    for blk in raw_blocks {
+        match blk {
+            ReplContentBlock::Text(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some(ReplContentBlock::Text(prev)) = out.last_mut() {
+                    prev.push('\n');
+                    prev.push_str(&t);
+                } else {
+                    out.push(ReplContentBlock::Text(t));
+                }
+            }
+            ReplContentBlock::Image { data_b64, mime_type } => {
+                out.push(ReplContentBlock::Image { data_b64, mime_type });
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(ReplContentBlock::Text("ok".to_string()));
+    }
+    out
+}
+
 enum ReplMsg {
-    Eval(String, std::sync::mpsc::Sender<Result<String, String>>),
+    Eval(String, std::sync::mpsc::Sender<Result<CuaReplOutcome, String>>),
     Reset(std::sync::mpsc::Sender<()>),
 }
 
 static CUA_REPL_TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<ReplMsg>>> = std::sync::OnceLock::new();
 
+fn init_persistent_repl_runtime() -> Result<(Runtime, Context, Arc<Mutex<Vec<u8>>>, Arc<Mutex<Vec<u8>>>), String> {
+    let rt = Runtime::new().map_err(|e| e.to_string())?;
+    rt.set_memory_limit(256 * 1024 * 1024);
+    rt.set_max_stack_size(MAX_STACK_BYTES);
+    let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+    let out_b = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let err_b = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cwd_arc = Arc::new(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let env_map = Arc::new(env::vars().collect::<HashMap<String, String>>());
+
+    let out_c = out_b.clone();
+    let err_c = err_b.clone();
+    ctx.with(|c| -> Result<(), String> {
+        let g = c.globals();
+        let o1 = out_c.clone();
+        let _ = g.set("__host_stdout", Function::new(c.clone(), move |s: String| {
+            if let Ok(mut b) = o1.lock() { b.extend_from_slice(s.as_bytes()); }
+        }));
+        let e1 = err_c.clone();
+        let _ = g.set("__host_stderr", Function::new(c.clone(), move |s: String| {
+            if let Ok(mut b) = e1.lock() { b.extend_from_slice(s.as_bytes()); }
+        }));
+        let _ = g.set("__host_exit", Function::new(c.clone(), |_code: i32| {}));
+        let _ = g.set("__host_b64_encode_str", Function::new(c.clone(), |s: String| b64_encode(s.as_bytes())));
+        let _ = g.set("__host_b64_decode_text", Function::new(c.clone(), |s: String| match b64_decode(&s) {
+            Ok(bytes) => ok_str(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(e) => err_str(e),
+        }));
+        let cr = cwd_arc.clone();
+        let _ = g.set("__host_fs_read", Function::new(c.clone(), move |p: String| match fs::read_to_string(resolve_path(&cr, &p)) {
+            Ok(s) => ok_str(s),
+            Err(e) => err_str(e),
+        }));
+        let cw = cwd_arc.clone();
+        let _ = g.set("__host_fs_write", Function::new(c.clone(), move |p: String, s: String| match fs::write(resolve_path(&cw, &p), s.as_bytes()) {
+            Ok(()) => ok_str(String::new()),
+            Err(e) => err_str(e),
+        }));
+        let ca = cwd_arc.clone();
+        let _ = g.set("__host_fs_append", Function::new(c.clone(), move |p: String, s: String| match OpenOptions::new().create(true).append(true).open(resolve_path(&ca, &p)) {
+            Ok(mut f) => match f.write_all(s.as_bytes()) { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) },
+            Err(e) => err_str(e),
+        }));
+        let crb = cwd_arc.clone();
+        let _ = g.set("__host_fs_read_bytes", Function::new(c.clone(), move |p: String| match fs::read(resolve_path(&crb, &p)) {
+            Ok(bytes) => ok_str(b64_encode(&bytes)),
+            Err(e) => err_str(e),
+        }));
+        let cwb = cwd_arc.clone();
+        let _ = g.set("__host_fs_write_bytes", Function::new(c.clone(), move |p: String, b64: String| match b64_decode(&b64) {
+            Ok(bytes) => match fs::write(resolve_path(&cwb, &p), &bytes) { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) },
+            Err(e) => err_str(e),
+        }));
+        let ccp = cwd_arc.clone();
+        let _ = g.set("__host_fs_copy", Function::new(c.clone(), move |src: String, dst: String| match fs::copy(resolve_path(&ccp, &src), resolve_path(&ccp, &dst)) {
+            Ok(_) => ok_str(String::new()),
+            Err(e) => err_str(e),
+        }));
+        let crn = cwd_arc.clone();
+        let _ = g.set("__host_fs_rename", Function::new(c.clone(), move |src: String, dst: String| match rename_replace(&resolve_path(&crn, &src), &resolve_path(&crn, &dst)) {
+            Ok(()) => ok_str(String::new()),
+            Err(e) => err_str(e),
+        }));
+        let cex = cwd_arc.clone();
+        let _ = g.set("__host_fs_exists", Function::new(c.clone(), move |p: String| resolve_path(&cex, &p).exists()));
+        let cls = cwd_arc.clone();
+        let _ = g.set("__host_fs_ls", Function::new(c.clone(), move |p: String| match fs::read_dir(resolve_path(&cls, &p)) {
+            Ok(rd) => {
+                let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                ok_str(serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string()))
+            }
+            Err(e) => err_str(e),
+        }));
+        let cst = cwd_arc.clone();
+        let _ = g.set("__host_fs_stat", Function::new(c.clone(), move |p: String| match fs::metadata(resolve_path(&cst, &p)) {
+            Ok(m) => ok_str(json!({ "is_file": m.is_file(), "is_dir": m.is_dir(), "size": m.len(), "readonly": m.permissions().readonly() }).to_string()),
+            Err(e) => err_str(e),
+        }));
+        let cmk = cwd_arc.clone();
+        let _ = g.set("__host_fs_mkdir", Function::new(c.clone(), move |p: String| match fs::create_dir_all(resolve_path(&cmk, &p)) {
+            Ok(()) => ok_str(String::new()),
+            Err(e) => err_str(e),
+        }));
+        let crm = cwd_arc.clone();
+        let _ = g.set("__host_fs_rm", Function::new(c.clone(), move |p: String| {
+            let path = resolve_path(&crm, &p);
+            let r = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+            match r { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) }
+        }));
+
+        let em1 = env_map.clone();
+        let _ = g.set("__host_env_get", Function::new(c.clone(), move |k: String| {
+            if let Some(v) = em1.get(&k) { return format!("1{}", v); }
+            let kl = k.to_ascii_lowercase();
+            for (ek, ev) in em1.iter() {
+                if ek.to_ascii_lowercase() == kl { return format!("1{}", ev); }
+            }
+            String::new()
+        }));
+        let em2 = env_map.clone();
+        let _ = g.set("__host_env_all", Function::new(c.clone(), move || serde_json::to_string(&*em2).unwrap_or_else(|_| "{}".to_string())));
+        let ccwd = cwd_arc.clone();
+        let _ = g.set("__host_env_cwd", Function::new(c.clone(), move || ccwd.to_string_lossy().into_owned()));
+        let _ = g.set("__host_env_temp", Function::new(c.clone(), || crate::sftp::default_transfer_dir().to_string_lossy().into_owned()));
+        let _ = g.set("__host_hash_sha256", Function::new(c.clone(), |s: String| {
+            let mut h = Sha256::new();
+            h.update(s.as_bytes());
+            hex::encode(h.finalize())
+        }));
+        let chs = cwd_arc.clone();
+        let _ = g.set("__host_hash_sha256_file", Function::new(c.clone(), move |p: String| match fs::read(resolve_path(&chs, &p)) {
+            Ok(bytes) => { let mut h = Sha256::new(); h.update(&bytes); ok_str(hex::encode(h.finalize())) }
+            Err(e) => err_str(e),
+        }));
+        let _ = g.set("__host_net_resolve", Function::new(c.clone(), |host: String| match crate::qjs_net::dns_resolve(&host) {
+            Ok(list) => ok_str(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())),
+            Err(e) => err_str(e),
+        }));
+        let _ = g.set("__host_net_tcp_ping", Function::new(c.clone(), |host: String, port: i32, timeout_ms: i32| {
+            if !(1..=65535).contains(&port) { return false; }
+            crate::qjs_net::tcp_ping(&host, port as u16, timeout_ms.max(50) as u64)
+        }));
+        let _ = g.set("__host_net_tcp_request", Function::new(c.clone(), |host: String, port: i32, payload_b64: String, timeout_ms: i32, max_bytes: i32, shutdown_write: bool| {
+            if !(1..=65535).contains(&port) { return err_str("invalid tcp port"); }
+            match crate::qjs_net::tcp_request(&host, port as u16, &payload_b64, timeout_ms.max(50) as u64, max_bytes.max(1) as usize, shutdown_write) {
+                Ok(b64) => ok_str(b64),
+                Err(e) => err_str(e),
+            }
+        }));
+        let _ = g.set("__host_net_udp_send", Function::new(c.clone(), |host: String, port: i32, payload_b64: String, timeout_ms: i32, wait_reply: bool| {
+            if !(1..=65535).contains(&port) { return err_str("invalid udp port"); }
+            match crate::qjs_net::udp_send(&host, port as u16, &payload_b64, timeout_ms.max(50) as u64, wait_reply) {
+                Ok(j) => ok_str(j),
+                Err(e) => err_str(e),
+            }
+        }));
+        let _ = g.set("__host_cua_json", Function::new(c.clone(), |req_s: String| match crate::cua::dispatch_cua_json(&req_s) {
+            Ok(j) => ok_str(j),
+            Err(e) => err_str(e),
+        }));
+        let _ = g.set("__host_http_request", Function::new(c.clone(), |req_s: String| match crate::qjs_net::http_request_json(&req_s) {
+            Ok(j) => ok_str(j),
+            Err(e) => err_str(e),
+        }));
+        let _ = g.set("__host_args_json", "[]".to_string());
+        let _ = g.set("STDIN", String::new());
+        c.eval::<(), _>(BOOTSTRAP_JS).catch(&c).map_err(|e| format!("{}", e))?;
+        c.eval::<(), _>("globalThis.ARGS = []; delete globalThis.__host_args_json; globalThis.__inCuaRepl = true;")
+            .catch(&c)
+            .map_err(|e| format!("{}", e))?;
+        Ok(())
+    })?;
+    Ok((rt, ctx, out_b, err_b))
+}
+
+fn eval_on_repl_context(
+    ctx: &Context,
+    out_b: &Arc<Mutex<Vec<u8>>>,
+    err_b: &Arc<Mutex<Vec<u8>>>,
+    code: &str,
+) -> Result<CuaReplOutcome, String> {
+    if let Ok(mut b) = out_b.lock() { b.clear(); }
+    if let Ok(mut b) = err_b.lock() { b.clear(); }
+    let wrapped = wrap_persistent_repl_async(code);
+    let raw_res = ctx.with(|c| -> Result<String, String> {
+        c.eval::<(), _>(wrapped.as_bytes()).catch(&c).map_err(|e| format!("{}", e))?;
+        let _ = c.drain_jobs();
+        let err_opt: Option<String> = c.globals().get("__cuaReplErr").ok().flatten();
+        if let Some(err_msg) = err_opt {
+            return Err(err_msg);
+        }
+        let summary: String = c.eval(
+            "JSON.stringify({ hasVal: globalThis.__cuaReplVal !== undefined, suppressEcho: !!globalThis.__cuaSuppressReturnEcho, value: (globalThis.__cuaReplVal === undefined ? null : __dropbear_fmt(globalThis.__cuaReplVal)), blocks: globalThis.__cuaEmittedBlocks || [], observations: globalThis.__cuaObservations || [] })"
+        ).catch(&c).map_err(|e| format!("{}", e))?;
+        Ok(summary)
+    });
+
+    let stdout_str = out_b.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let stderr_str = err_b.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+
+    match raw_res {
+        Ok(sum_str) => {
+            let parsed: serde_json::Value = serde_json::from_str(&sum_str).unwrap_or_else(|_| json!({}));
+            let has_val = parsed.get("hasVal").and_then(|b| b.as_bool()).unwrap_or(false);
+            let suppress_echo = parsed.get("suppressEcho").and_then(|b| b.as_bool()).unwrap_or(false);
+            let val_opt = parsed.get("value").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+            let mut blocks: Vec<ReplContentBlock> = Vec::new();
+            if let Some(arr) = parsed.get("blocks").and_then(|a| a.as_array()) {
+                for item in arr {
+                    match item.get("type").and_then(|t| t.as_str()) {
+                        Some("image") => {
+                            let d = item.get("data").and_then(|s| s.as_str()).unwrap_or("");
+                            let m = item.get("mimeType").and_then(|s| s.as_str()).unwrap_or("image/png");
+                            if !d.is_empty() {
+                                blocks.push(ReplContentBlock::Image { data_b64: d.to_string(), mime_type: m.to_string() });
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(t) = item.get("text").and_then(|s| s.as_str()) {
+                                blocks.push(ReplContentBlock::Text(t.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if has_val && !suppress_echo {
+                if let Some(ref v_str) = val_opt {
+                    blocks.push(ReplContentBlock::Text(v_str.clone()));
+                }
+            }
+            Ok(CuaReplOutcome {
+                content: coalesce_repl_blocks(blocks),
+                stdout: stdout_str,
+                stderr: stderr_str,
+                value: val_opt,
+                observations: parsed.get("observations").cloned().unwrap_or_else(|| json!([])),
+            })
+        }
+        Err(e) => Err(format!("{}{}", e, if stderr_str.is_empty() { String::new() } else { format!("\n{}", stderr_str) })),
+    }
+}
+
 fn get_cua_repl_sender() -> std::sync::mpsc::Sender<ReplMsg> {
     let mtx = CUA_REPL_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<ReplMsg>();
         std::thread::spawn(move || {
-            let make_rt = || -> Result<(Runtime, Context, Arc<Mutex<Vec<u8>>>, Arc<Mutex<Vec<u8>>>), String> {
-                let rt = Runtime::new().map_err(|e| e.to_string())?;
-                rt.set_memory_limit(256 * 1024 * 1024);
-                let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
-                let out_b = Arc::new(Mutex::new(Vec::<u8>::new()));
-                let err_b = Arc::new(Mutex::new(Vec::<u8>::new()));
-                let out_c = out_b.clone();
-                let err_c = err_b.clone();
-                ctx.with(|c| -> Result<(), String> {
-                    let g = c.globals();
-                    let o1 = out_c.clone();
-                    let _ = g.set("__host_write_stdout", Function::new(c.clone(), move |s: String| {
-                        if let Ok(mut b) = o1.lock() { b.extend_from_slice(s.as_bytes()); }
-                    }));
-                    let e1 = err_c.clone();
-                    let _ = g.set("__host_write_stderr", Function::new(c.clone(), move |s: String| {
-                        if let Ok(mut b) = e1.lock() { b.extend_from_slice(s.as_bytes()); }
-                    }));
-                    let _ = g.set("__host_exit", Function::new(c.clone(), |_code: i32| {}));
-                    let _ = g.set("__host_cua_json", Function::new(c.clone(), |req_s: String| {
-                        match crate::cua::dispatch_cua_json(&req_s) {
-                            Ok(j) => ok_str(j),
-                            Err(e) => err_str(e),
-                        }
-                    }));
-                    let _ = g.set("__host_http_request", Function::new(c.clone(), |req_s: String| {
-                        match crate::qjs_net::http_request_json(&req_s) {
-                            Ok(j) => ok_str(j),
-                            Err(e) => err_str(e),
-                        }
-                    }));
-                    let _ = g.set("__host_args_json", "[]".to_string());
-                    let _ = g.set("STDIN", String::new());
-                    c.eval::<(), _>(BOOTSTRAP_JS).catch(&c).map_err(|e| format!("{}", e))?;
-                    Ok(())
-                })?;
-                Ok((rt, ctx, out_b, err_b))
-            };
-            let mut state = make_rt().ok();
+            let mut state = init_persistent_repl_runtime().ok();
             while let Ok(msg) = rx.recv() {
                 match msg {
                     ReplMsg::Reset(ack) => {
-                        state = make_rt().ok();
+                        crate::cua_cdp::reset_tab_obs_cache();
+                        state = init_persistent_repl_runtime().ok();
                         let _ = ack.send(());
                     }
                     ReplMsg::Eval(code, reply) => {
                         if state.is_none() {
-                            state = make_rt().ok();
+                            state = init_persistent_repl_runtime().ok();
                         }
                         let Some((_, ref ctx, ref out_b, ref err_b)) = state else {
                             let _ = reply.send(Err("failed to initialize persistent CUA QJS runtime".to_string()));
                             continue;
                         };
-                        if let Ok(mut b) = out_b.lock() { b.clear(); }
-                        if let Ok(mut b) = err_b.lock() { b.clear(); }
-                        let wrapped = wrap_persistent_repl_async(&code);
-                        let res = ctx.with(|c| -> Result<String, String> {
-                            c.eval::<(), _>(wrapped.as_bytes()).catch(&c).map_err(|e| format!("{}", e))?;
-                            let _ = c.drain_jobs();
-                            let err_opt: Option<String> = c.globals().get("__cuaReplErr").ok().flatten();
-                            if let Some(err_msg) = err_opt {
-                                return Err(err_msg);
-                            }
-                            let summary: String = c.eval(
-                                "JSON.stringify({ value: (globalThis.__cuaReplVal === undefined ? null : __dropbear_fmt(globalThis.__cuaReplVal)), observations: globalThis.__cuaObservations || [] })"
-                            ).catch(&c).map_err(|e| format!("{}", e))?;
-                            Ok(summary)
-                        });
-                        let stdout_str = out_b.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                        let stderr_str = err_b.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                        match res {
-                            Ok(sum_str) => {
-                                let parsed: serde_json::Value = serde_json::from_str(&sum_str).unwrap_or_else(|_| json!({}));
-                                let out_json = json!({
-                                    "ok": true,
-                                    "stdout": stdout_str,
-                                    "stderr": stderr_str,
-                                    "result": parsed.get("value").cloned().unwrap_or(serde_json::Value::Null),
-                                    "observations": parsed.get("observations").cloned().unwrap_or_else(|| json!([])),
-                                });
-                                let _ = reply.send(Ok(out_json.to_string()));
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(format!("{}{}", e, if stderr_str.is_empty() { String::new() } else { format!("\n{}", stderr_str) })));
-                            }
-                        }
+                        let _ = reply.send(eval_on_repl_context(ctx, out_b, err_b, &code));
                     }
                 }
             }
@@ -1533,7 +2088,14 @@ fn get_cua_repl_sender() -> std::sync::mpsc::Sender<ReplMsg> {
     mtx.lock().unwrap().clone()
 }
 
-pub fn eval_cua_repl_persistent(code: &str, reset: bool) -> Result<String, String> {
+pub fn reset_cua_repl_persistent() {
+    let tx = get_cua_repl_sender();
+    let (atx, arx) = std::sync::mpsc::channel();
+    let _ = tx.send(ReplMsg::Reset(atx));
+    let _ = arx.recv();
+}
+
+pub fn eval_cua_repl_rich(code: &str, reset: bool) -> Result<CuaReplOutcome, String> {
     let tx = get_cua_repl_sender();
     if reset {
         let (atx, arx) = std::sync::mpsc::channel();
@@ -1541,13 +2103,41 @@ pub fn eval_cua_repl_persistent(code: &str, reset: bool) -> Result<String, Strin
         let _ = arx.recv();
     }
     if code.trim().is_empty() {
-        return Ok(json!({ "ok": true, "reset": reset }).to_string());
+        return Ok(CuaReplOutcome {
+            content: vec![ReplContentBlock::Text("ok".to_string())],
+            stdout: String::new(),
+            stderr: String::new(),
+            value: None,
+            observations: json!([]),
+        });
     }
     let (rtx, rrx) = std::sync::mpsc::channel();
     tx.send(ReplMsg::Eval(code.to_string(), rtx))
         .map_err(|_| "CUA REPL worker thread stopped".to_string())?;
     rrx.recv()
         .map_err(|_| "CUA REPL worker thread dropped response".to_string())?
+}
+
+pub fn eval_cua_repl_persistent(code: &str, reset: bool) -> Result<String, String> {
+    if reset && code.trim().is_empty() {
+        reset_cua_repl_persistent();
+        return Ok(json!({ "ok": true, "reset": true }).to_string());
+    }
+    let outcome = eval_cua_repl_rich(code, reset)?;
+    let image_count = outcome
+        .content
+        .iter()
+        .filter(|b| matches!(b, ReplContentBlock::Image { .. }))
+        .count();
+    Ok(json!({
+        "ok": true,
+        "stdout": outcome.stdout,
+        "stderr": outcome.stderr,
+        "result": outcome.value,
+        "image_blocks": image_count,
+        "observations": outcome.observations,
+    })
+    .to_string())
 }
 
 #[cfg(test)]
@@ -1764,13 +2354,136 @@ mod tests {
         );
     }
     #[test]
-    fn test_persistent_cua_repl_multiturn_await() {
-        let r1 = eval_cua_repl_persistent("let counter = await Promise.resolve(40); const target = cua.computer.target; counter + 2", true).unwrap();
-        let v1: serde_json::Value = serde_json::from_str(&r1).unwrap();
-        assert_eq!(v1["ok"], true);
-        assert_eq!(v1["result"], "42");
-        let r2 = eval_cua_repl_persistent("counter += 8; `${target}:${counter}`", false).unwrap();
-        let v2: serde_json::Value = serde_json::from_str(&r2).unwrap();
-        assert_eq!(v2["result"], "windows:48");
+    fn test_cua_repl_full_parity_contracts() {
+        let (_rt, ctx, out_b, err_b) = init_persistent_repl_runtime().unwrap();
+
+        let t1 = eval_on_repl_context(
+            &ctx,
+            &out_b,
+            &err_b,
+            "let counter = await Promise.resolve(40); counter + 2",
+        )
+        .unwrap();
+        assert_eq!(t1.value.as_deref(), Some("42"));
+        let ReplContentBlock::Text(ref first_txt) = t1.content[0] else {
+            panic!("expected initial text block");
+        };
+        assert!(first_txt.contains("CUA Persistent JavaScript REPL"), "missing first-use docs: {}", first_txt);
+
+        let t2 = eval_on_repl_context(&ctx, &out_b, &err_b, "counter += 8; counter").unwrap();
+        let ReplContentBlock::Text(ref second_txt) = t2.content[0] else {
+            panic!("expected text");
+        };
+        assert_eq!(second_txt, "48");
+
+        let t_rewrite = eval_on_repl_context(&ctx, &out_b, &err_b, "await cua.rewriteDocumentation()").unwrap();
+        let ReplContentBlock::Text(ref rw_txt) = t_rewrite.content[0] else {
+            panic!("expected rewritten docs");
+        };
+        assert!(rw_txt.contains("CUA Persistent JavaScript REPL"));
+
+        let setup_mock = r#"
+            const fakePng = base64.encode(new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]));
+            globalThis.__cuaTransportOverride = (req) => {
+                if (req.action === 'getApp') {
+                    return { windowId: 777, app: req.appTarget || 'Calc', title: 'Calculator', state: 'Window hwnd=777 "Calculator"\n  [1] Button "Seven" actions=["Invoke"] (0,0,40x40)\n' };
+                }
+                if (req.action === 'getScreenshot') {
+                    if (globalThis.__multiRegionMode) {
+                        return {
+                            screenshots: [
+                                { id: 'popup-888', zIndex: 1, base64_png: fakePng, width: 120, height: 200 },
+                                { id: 'win-777', zIndex: 0, base64_png: fakePng, width: 400, height: 500 }
+                            ]
+                        };
+                    }
+                    return { screenshots: [{ id: 'win-777', zIndex: 0, base64_png: fakePng, width: 400, height: 500 }] };
+                }
+                if (req.action === 'getAXStateAndScreenshot') {
+                    if (globalThis.__multiRegionMode) {
+                        return {
+                            state: 'Window hwnd=777\n',
+                            screenshots: [
+                                { id: 'win-777', zIndex: 0, base64_png: fakePng, width: 400, height: 500 },
+                                { id: 'popup-888', zIndex: 1, base64_png: fakePng, width: 120, height: 200 }
+                            ]
+                        };
+                    }
+                    return { state: 'Window hwnd=777\n', screenshots: [{ id: 'win-777', zIndex: 0, base64_png: fakePng, width: 400, height: 500 }] };
+                }
+                return { ok: true };
+            };
+            const app = await cua.getApp("Calculator");
+            globalThis.__multiRegionMode = false;
+            const singleShot = await app.getScreenshot();
+            const singleCombo = await app.getAXStateAndScreenshot();
+            globalThis.__multiRegionMode = true;
+            const multiShot = await app.getScreenshot();
+            const multiCombo = await app.getAXStateAndScreenshot();
+
+            let emitRejected = false;
+            try { await app.getScreenshot({ emit: false }); } catch (_) { emitRejected = true; }
+            let selectRejected = false;
+            try { await app.selectText(1, "Seven"); } catch (_) { selectRejected = true; }
+            let scrollElemRejected = false;
+            try { await app.scroll(1, "down", { pixels: 100 }); } catch (_) { scrollElemRejected = true; }
+            let pasteHtmlRejected = false;
+            try { await app.paste("<b>x</b>", { format: "html" }); } catch (_) { pasteHtmlRejected = true; }
+
+            nodeRepl.write("checks=" + [
+                singleShot instanceof Uint8Array,
+                singleCombo.screenshot instanceof Uint8Array,
+                Array.isArray(multiShot) && multiShot.length === 2 && multiShot[0].id === 'win-777' && multiShot[1].id === 'popup-888',
+                Array.isArray(multiCombo.screenshots) && multiCombo.screenshots.length === 2,
+                emitRejected,
+                selectRejected,
+                scrollElemRejected,
+                pasteHtmlRejected,
+                typeof nodeRepl.env === 'object' && Object.isFrozen(nodeRepl.env)
+            ].join(','));
+
+            await nodeRepl.emitImage(new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0]));
+        "#;
+        let t3 = eval_on_repl_context(&ctx, &out_b, &err_b, setup_mock).unwrap();
+        let all_text: String = t3
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ReplContentBlock::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("checks=true,true,true,true,true,true,true,true,true"),
+            "unexpected parity checks: {}",
+            all_text
+        );
+        let images: Vec<(&str, &str)> = t3
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ReplContentBlock::Image { data_b64, mime_type } => Some((data_b64.as_str(), mime_type.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 7);
+        assert_eq!(images[0].1, "image/png");
+        assert_eq!(images[6].1, "image/jpeg");
+
+        let t_surf = eval_on_repl_context(
+            &ctx,
+            &out_b,
+            &err_b,
+            r#"
+            globalThis.__cuaSurfacesOverride = 'browser';
+            let blocked = false;
+            try { await cua.listWindows(); } catch (_) { blocked = true; }
+            globalThis.__cuaSurfacesOverride = undefined;
+            blocked
+            "#,
+        )
+        .unwrap();
+        assert_eq!(t_surf.value.as_deref(), Some("true"));
     }
 }

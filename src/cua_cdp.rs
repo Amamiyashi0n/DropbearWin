@@ -1,18 +1,15 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 //! Pure-Rust Chrome/Edge DevTools Protocol (CDP) client & Browser/Tab CUA engine.
-//!
-//! Zero external crates: uses std::net::TcpStream HTTP/1.1 + RFC 6455 masked client
-//! WebSocket frames to discover local Chromium/Chrome/Edge instances and implement the
-//! full equivalent listBrowsers / getBrowser / listTabs / createBrowserTab / getTab + Tab APIs.
 
 use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -21,6 +18,63 @@ pub struct CdpEndpoint {
     pub port: u16,
     pub name: String,
     pub family: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TabObsEntry {
+    last_ax_text: Option<String>,
+    last_was_screenshot_only: bool,
+}
+
+static TAB_OBS_CACHE: OnceLock<Mutex<HashMap<String, TabObsEntry>>> = OnceLock::new();
+
+fn tab_obs_map() -> &'static Mutex<HashMap<String, TabObsEntry>> {
+    TAB_OBS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn reset_tab_obs_cache() {
+    if let Ok(mut m) = tab_obs_map().lock() {
+        m.clear();
+    }
+}
+
+pub fn format_tab_ax_observation(tab_id: &str, curr_full: &str, disable_diffing: bool) -> String {
+    let mut guard = match tab_obs_map().lock() {
+        Ok(g) => g,
+        Err(_) => return curr_full.to_string(),
+    };
+    let entry = guard.entry(tab_id.to_string()).or_default();
+    let out = if disable_diffing || entry.last_was_screenshot_only {
+        curr_full.to_string()
+    } else if let Some(ref prev) = entry.last_ax_text {
+        crate::cua_ax::diff_ax_state(prev, curr_full)
+    } else {
+        curr_full.to_string()
+    };
+    entry.last_ax_text = Some(curr_full.to_string());
+    entry.last_was_screenshot_only = false;
+    out
+}
+
+pub fn mark_tab_screenshot_only(tab_id: &str) {
+    if let Ok(mut guard) = tab_obs_map().lock() {
+        let entry = guard.entry(tab_id.to_string()).or_default();
+        entry.last_was_screenshot_only = true;
+    }
+}
+
+pub fn is_newtab_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "chrome://newtab"
+            | "chrome://newtab/"
+            | "edge://newtab"
+            | "edge://newtab/"
+            | "brave://newtab"
+            | "brave://newtab/"
+            | "about:newtab"
+    )
 }
 
 fn parse_ws_url(ws_url: &str) -> Result<(String, u16, String), String> {
@@ -390,8 +444,13 @@ pub fn list_browsers_json() -> Value {
 }
 
 fn resolve_browser_port(browser_id_or_url: Option<&str>) -> Result<CdpEndpoint, String> {
-    if let Some(s) = browser_id_or_url {
-        let trimmed = s.trim();
+    let env_fallback = std::env::var("CUA_REPL_BROWSER_ENV").ok();
+    let effective = browser_id_or_url
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_fallback.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()));
+
+    if let Some(trimmed) = effective {
         if let Some(p_str) = trimmed.strip_prefix("cdp-") {
             if let Ok(port) = p_str.parse::<u16>() {
                 return Ok(CdpEndpoint {
@@ -402,7 +461,10 @@ fn resolve_browser_port(browser_id_or_url: Option<&str>) -> Result<CdpEndpoint, 
                 });
             }
         }
-        if let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("ws://")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("ws://"))
+        {
             let hp = rest.split('/').next().unwrap_or(rest);
             if let Some((_, p_str)) = hp.rsplit_once(':') {
                 if let Ok(port) = p_str.parse::<u16>() {
@@ -415,25 +477,74 @@ fn resolve_browser_port(browser_id_or_url: Option<&str>) -> Result<CdpEndpoint, 
                 }
             }
         }
+
+        let discovered = discover_browsers();
+        let alias = trimmed.to_ascii_lowercase();
+        match alias.as_str() {
+            "chrome" | "chromium" => {
+                return discovered
+                    .into_iter()
+                    .find(|b| b.family == "chromium")
+                    .ok_or_else(|| "no active Chrome/Chromium CDP browser found".to_string());
+            }
+            "edge" | "msedge" => {
+                return discovered
+                    .into_iter()
+                    .find(|b| b.family == "edge")
+                    .ok_or_else(|| "no active Edge CDP browser found".to_string());
+            }
+            "brave" => {
+                return discovered
+                    .into_iter()
+                    .find(|b| b.family == "brave")
+                    .ok_or_else(|| "no active Brave CDP browser found".to_string());
+            }
+            "cdp" | "iab" | "dot" => {
+                return discovered.into_iter().next().ok_or_else(|| {
+                    format!(
+                        "no active CDP browser found for alias '{}' (launch Chrome/Edge with --remote-debugging-port=9222)",
+                        trimmed
+                    )
+                });
+            }
+            _ => {
+                if let Some(exact) = discovered
+                    .into_iter()
+                    .find(|b| b.id.eq_ignore_ascii_case(trimmed) || b.name.to_ascii_lowercase().contains(&alias))
+                {
+                    return Ok(exact);
+                }
+                return Err(format!("unknown or inactive browser '{}'", trimmed));
+            }
+        }
     }
+
     discover_browsers().into_iter().next().ok_or_else(|| {
         "no active CDP browser found on localhost (launch Chrome/Edge with --remote-debugging-port=9222)".to_string()
     })
 }
 
+pub fn browser_documentation_markdown(browser_id: &str, name: &str) -> String {
+    format!(
+        "### Browser `{}` ({})\n- Tabs: `await cua.listTabs({{ browser: {:?} }})`, `await cua.createBrowserTab({:?}, url?)`, `await cua.getTab(tabId | {{ url }} | {{ mention }}, {{ browser: {:?} }})` (`{{ url }}` requires `browser` and exact 1 match).\n- Observation: `await tab.getAXState({{ disableDiffing?, emit? }})` (diffed by default except after `getScreenshot()`), `await tab.getScreenshot({{ emit? }})`, `await tab.getAXStateAndScreenshot({{ disableDiffing?, emit? }})`.\n- Actions: `await tab.click(idx | [x, y], {{ mouseButton?, clickCount?, key?, durationMs? }})`, `await tab.drag([x0, y0], [x1, y1])`, `await tab.scroll(idx | [x, y], dir, pages)`, `await tab.paste(idx, text, {{ format?: 'text'|'md'|'html' }})`, `await tab.pressKey(idx, key)`, `await tab.typeText(idx, text)`, `await tab.setValue(idx, value)`, `await tab.selectText(idx, text, {{ prefix?, suffix?, selectionType? }})`, `await tab.goto(url)`, `back()`, `forward()`, `reload()`, `close()`.",
+        browser_id, name, browser_id, browser_id, browser_id
+    )
+}
+
 pub fn get_browser_json(id_or_url: Option<&str>) -> Result<Value, String> {
     let b = resolve_browser_port(id_or_url)?;
+    let doc = browser_documentation_markdown(&b.id, &b.name);
     Ok(json!({
         "browserId": b.id,
         "name": b.name,
         "family": b.family,
         "type": "cdp",
-        "documentation": "CDP Browser Tab methods: getAXState(), getScreenshot(), getAXStateAndScreenshot(), click(target, opts), drag(from, to), scroll(target, dir, pages), paste(idx, text, opts), pressKey(idx, key), typeText(idx, text), setValue(idx, val), selectText(idx, text, opts), goto(url), back(), forward(), reload(), close().",
+        "documentation": doc,
     }))
 }
 
 pub fn list_tabs_raw(browser_id: Option<&str>) -> Result<Vec<Value>, String> {
-    let endpoints = if browser_id.is_some() {
+    let endpoints = if browser_id.filter(|s| !s.trim().is_empty()).is_some() {
         vec![resolve_browser_port(browser_id)?]
     } else {
         discover_browsers()
@@ -471,29 +582,61 @@ pub fn list_tabs_raw(browser_id: Option<&str>) -> Result<Vec<Value>, String> {
     Ok(tabs)
 }
 
-fn resolve_tab_ws(tab_ref: &Value, browser_id: Option<&str>) -> Result<Value, String> {
-    let tabs = list_tabs_raw(browser_id)?;
-    let found = if let Some(id_str) = tab_ref.as_str() {
-        tabs.into_iter()
+pub fn select_matching_tab(
+    tabs: &[Value],
+    tab_ref: &Value,
+    browser_id: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(id_str) = tab_ref.as_str() {
+        return tabs
+            .iter()
             .find(|t| {
                 t.get("id").and_then(|x| x.as_str()) == Some(id_str)
                     || t.get("providerTabId").and_then(|x| x.as_str()) == Some(id_str)
             })
-            .ok_or_else(|| format!("browser tab '{}' not found", id_str))?
-    } else if let Some(url_sub) = tab_ref.get("url").and_then(|x| x.as_str()) {
+            .cloned()
+            .ok_or_else(|| format!("browser tab '{}' not found", id_str));
+    }
+    if let Some(url_sub) = tab_ref.get("url").and_then(|x| x.as_str()) {
+        if browser_id.map(|s| s.trim().is_empty()).unwrap_or(true) {
+            return Err("cua.getTab({ url }, opts) requires opts.browser to be provided".to_string());
+        }
         let low = url_sub.to_ascii_lowercase();
-        tabs.into_iter()
-            .find(|t| {
+        let exact: Vec<&Value> = tabs
+            .iter()
+            .filter(|t| {
+                t.get("url")
+                    .and_then(|x| x.as_str())
+                    .map(|u| u.eq_ignore_ascii_case(url_sub))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0].clone());
+        }
+        let matches: Vec<&Value> = tabs
+            .iter()
+            .filter(|t| {
                 t.get("url")
                     .and_then(|x| x.as_str())
                     .map(|u| u.to_ascii_lowercase().contains(&low))
                     .unwrap_or(false)
             })
-            .ok_or_else(|| format!("no browser tab matching url '{}'", url_sub))?
-    } else if let Some(men) = tab_ref.get("mention").and_then(|x| x.as_str()) {
+            .collect();
+        return match matches.len() {
+            0 => Err(format!("no open browser tab matches url '{}'", url_sub)),
+            1 => Ok(matches[0].clone()),
+            n => Err(format!(
+                "ambiguous tab url '{}' matched {} tabs; pass exact tab id",
+                url_sub, n
+            )),
+        };
+    }
+    if let Some(men) = tab_ref.get("mention").and_then(|x| x.as_str()) {
         let low = men.to_ascii_lowercase();
-        tabs.into_iter()
-            .find(|t| {
+        let matches: Vec<&Value> = tabs
+            .iter()
+            .filter(|t| {
                 let title_m = t
                     .get("title")
                     .and_then(|x| x.as_str())
@@ -506,11 +649,25 @@ fn resolve_tab_ws(tab_ref: &Value, browser_id: Option<&str>) -> Result<Value, St
                     .unwrap_or(false);
                 title_m || url_m
             })
-            .ok_or_else(|| format!("no browser tab matching mention '{}'", men))?
-    } else {
-        return Err("invalid tab reference (expected string id, {url}, or {mention})".to_string());
-    };
-    Ok(found)
+            .collect();
+        return match matches.len() {
+            0 => Err(format!("no open browser tab matches mention '{}'", men)),
+            1 => Ok(matches[0].clone()),
+            n => Err(format!(
+                "ambiguous tab mention '{}' matched {} tabs; pass exact tab id",
+                men, n
+            )),
+        };
+    }
+    Err("invalid tab reference (expected string id, { url }, or { mention })".to_string())
+}
+
+fn resolve_tab_ws(tab_ref: &Value, browser_id: Option<&str>) -> Result<Value, String> {
+    if tab_ref.get("url").is_some() && browser_id.map(|s| s.trim().is_empty()).unwrap_or(true) {
+        return Err("cua.getTab({ url }, opts) requires opts.browser to be provided".to_string());
+    }
+    let tabs = list_tabs_raw(browser_id)?;
+    select_matching_tab(&tabs, tab_ref, browser_id)
 }
 
 const DOM_SNAPSHOT_JS: &str = "(() => { const sels = 'a[href],button,input,textarea,select,[role=button],[role=link],[role=textbox],[role=checkbox],[role=tab],[role=menuitem],[contenteditable=true],h1,h2,h3,label'; const nodes = Array.from(document.querySelectorAll(sels)); const map = {}; const lines = ['Page ' + JSON.stringify(document.title) + ' url=' + location.href]; let idx = 1; for (const el of nodes) { if (idx > 350) break; const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) continue; const style = window.getComputedStyle(el); if (style.visibility === 'hidden' || style.display === 'none') continue; const tag = (el.getAttribute('role') || el.tagName.toLowerCase()); const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().replace(/\\s+/g, ' ').slice(0, 90); const val = ('value' in el && typeof el.value === 'string' && el.value.length > 0) ? el.value.slice(0, 90) : ''; map[idx] = { el, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) }; let line = '  [' + idx + '] ' + tag; if (label) line += ' ' + JSON.stringify(label); if (val && val !== label) line += ' value=' + JSON.stringify(val); line += ' (' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height) + ')'; lines.push(line); idx++; } window.__dbwCuaTabEls = map; return lines.join('\\n') + '\\n'; })()";
@@ -532,35 +689,62 @@ pub fn create_browser_tab(browser_id: &str, url: Option<&str>) -> Result<Value, 
         .get("id")
         .and_then(|s| s.as_str())
         .ok_or_else(|| "missing tab id in /json/new".to_string())?;
+    let full_id = format!("{}:{}", ep.port, raw_id);
+    let title = item.get("title").and_then(|s| s.as_str()).unwrap_or("");
+    let actual_url = item.get("url").and_then(|s| s.as_str()).unwrap_or(target_url);
     let ws = item
         .get("webSocketDebuggerUrl")
         .and_then(|s| s.as_str())
         .unwrap_or("");
-    let state = if !ws.is_empty() {
+    let state = if is_newtab_url(actual_url) || is_newtab_url(target_url) {
+        format!("Page {:?} url={}\n", title, actual_url)
+    } else if !ws.is_empty() {
         std::thread::sleep(Duration::from_millis(150));
-        tab_ax_state(ws).unwrap_or_default()
+        let full = tab_ax_state(ws).unwrap_or_default();
+        let _ = format_tab_ax_observation(&full_id, &full, true);
+        full
     } else {
         String::new()
     };
     Ok(json!({
-        "id": format!("{}:{}", ep.port, raw_id),
+        "id": full_id,
         "providerTabId": raw_id,
         "browserId": ep.id,
-        "title": item.get("title").and_then(|s| s.as_str()).unwrap_or(""),
-        "url": item.get("url").and_then(|s| s.as_str()).unwrap_or(target_url),
+        "title": title,
+        "url": actual_url,
         "state": state,
     }))
 }
 
 pub fn get_tab_with_state(tab_ref: &Value, browser_id: Option<&str>) -> Result<Value, String> {
+    crate::cua_ax::wait_post_action_settle(0);
     let mut tab = resolve_tab_ws(tab_ref, browser_id)?;
+    let full_id = tab
+        .get("id")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let title = tab
+        .get("title")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let url = tab
+        .get("url")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
     let ws = tab
         .get("webSocketDebuggerUrl")
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .to_string();
-    let state = if !ws.is_empty() {
-        tab_ax_state(&ws).unwrap_or_default()
+    let state = if is_newtab_url(&url) {
+        format!("Page {:?} url={}\n", title, url)
+    } else if !ws.is_empty() {
+        let full = tab_ax_state(&ws).unwrap_or_default();
+        let _ = format_tab_ax_observation(&full_id, &full, true);
+        full
     } else {
         String::new()
     };
@@ -616,12 +800,55 @@ pub fn tab_screenshot(ws_url: &str, out_path: Option<PathBuf>, include_b64: bool
     Ok(out)
 }
 
+fn parse_cdp_hold_keys(combo: &str) -> (i32, Vec<String>) {
+    let mut modifiers = 0i32;
+    let mut keys = Vec::new();
+    for raw in combo.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let low = raw.to_ascii_lowercase();
+        match low.as_str() {
+            "alt" | "alt_l" | "alt_r" => {
+                modifiers |= 1;
+                keys.push("Alt".to_string());
+            }
+            "ctrl" | "control" | "control_l" | "control_r" => {
+                modifiers |= 2;
+                keys.push("Control".to_string());
+            }
+            "meta" | "super" | "super_l" | "win" | "cmd" => {
+                modifiers |= 4;
+                keys.push("Meta".to_string());
+            }
+            "shift" | "shift_l" | "shift_r" => {
+                modifiers |= 8;
+                keys.push("Shift".to_string());
+            }
+            _ => keys.push(raw.to_string()),
+        }
+    }
+    (modifiers, keys)
+}
+
 pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
-    let tab_id = req
+    let tab_id_val = req
         .get("tabId")
         .ok_or_else(|| "missing tabId".to_string())?;
     let browser_id = req.get("browserId").and_then(|s| s.as_str());
-    let tab = resolve_tab_ws(tab_id, browser_id)?;
+    let tab = resolve_tab_ws(tab_id_val, browser_id)?;
+    let full_tab_id = tab
+        .get("id")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let tab_url = tab
+        .get("url")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let tab_title = tab
+        .get("title")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
     let ws = tab
         .get("webSocketDebuggerUrl")
         .and_then(|s| s.as_str())
@@ -630,14 +857,40 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
     let op = req.get("op").and_then(|s| s.as_str()).unwrap_or("");
 
     match op {
-        "ax" => Ok(json!({ "ok": true, "state": tab_ax_state(ws)? })),
+        "ax" => {
+            crate::cua_ax::wait_post_action_settle(0);
+            let disable_diff = req
+                .get("disableDiffing")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let curr = if is_newtab_url(&tab_url) {
+                format!("Page {:?} url={}\n", tab_title, tab_url)
+            } else {
+                tab_ax_state(ws)?
+            };
+            let state = format_tab_ax_observation(&full_tab_id, &curr, disable_diff);
+            Ok(json!({ "ok": true, "state": state }))
+        }
         "screenshot" => {
+            crate::cua_ax::wait_post_action_settle(0);
             let out = req.get("out").and_then(|s| s.as_str()).map(PathBuf::from);
             let b64 = req.get("base64").and_then(|b| b.as_bool()).unwrap_or(true);
-            tab_screenshot(ws, out, b64)
+            let shot = tab_screenshot(ws, out, b64)?;
+            mark_tab_screenshot_only(&full_tab_id);
+            Ok(shot)
         }
         "ax_and_screenshot" => {
-            let st = tab_ax_state(ws)?;
+            crate::cua_ax::wait_post_action_settle(0);
+            let disable_diff = req
+                .get("disableDiffing")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let curr = if is_newtab_url(&tab_url) {
+                format!("Page {:?} url={}\n", tab_title, tab_url)
+            } else {
+                tab_ax_state(ws)?
+            };
+            let st = format_tab_ax_observation(&full_tab_id, &curr, disable_diff);
             let mut shot = tab_screenshot(ws, None, true)?;
             shot["state"] = Value::String(st);
             Ok(shot)
@@ -646,26 +899,29 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
             let url = req.get("url").and_then(|s| s.as_str()).ok_or("missing url")?;
             let mut cdp = CdpSession::connect(ws)?;
             cdp.call("Page.navigate", json!({ "url": url }))?;
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "back" => {
             let mut cdp = CdpSession::connect(ws)?;
             cdp.call("Runtime.evaluate", json!({ "expression": "history.back()" }))?;
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "forward" => {
             let mut cdp = CdpSession::connect(ws)?;
             cdp.call("Runtime.evaluate", json!({ "expression": "history.forward()" }))?;
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "reload" => {
             let mut cdp = CdpSession::connect(ws)?;
             cdp.call("Page.reload", json!({}))?;
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "close" => {
-            let full = tab.get("id").and_then(|s| s.as_str()).unwrap_or("");
-            if let Some((p_str, raw_id)) = full.split_once(':') {
+            if let Some((p_str, raw_id)) = full_tab_id.split_once(':') {
                 if let Ok(port) = p_str.parse::<u16>() {
                     let _ = http_request_local(port, "GET", &format!("/json/close/{}", raw_id), 1500);
                 }
@@ -673,6 +929,24 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
             Ok(json!({ "ok": true }))
         }
         "click" => {
+            let duration_ms = match req.get("durationMs") {
+                Some(v) => {
+                    let n = v
+                        .as_i64()
+                        .ok_or_else(|| "durationMs must be an integer".to_string())?;
+                    if !(0..=30_000).contains(&n) {
+                        return Err("tab.click durationMs must be between 0 and 30000".to_string());
+                    }
+                    n as u64
+                }
+                None => 0,
+            };
+            let (modifiers, hold_keys) = req
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(parse_cdp_hold_keys)
+                .unwrap_or((0, Vec::new()));
+
             let mut cdp = CdpSession::connect(ws)?;
             let (x, y) = if let Some(idx) = req.get("elementIndex").and_then(|v| v.as_u64()) {
                 let js = format!(
@@ -692,13 +966,42 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
                 )
             };
             let btn = req.get("button").and_then(|s| s.as_str()).unwrap_or("left");
-            let count = req.get("clickCount").and_then(|v| v.as_u64()).unwrap_or(1);
-            cdp.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
-            cdp.call("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "clickCount": count }))?;
-            cdp.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "clickCount": count }))?;
+            let count = req.get("clickCount").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+
+            for k in &hold_keys {
+                cdp.call(
+                    "Input.dispatchKeyEvent",
+                    json!({ "type": "keyDown", "key": k, "modifiers": modifiers }),
+                )?;
+            }
+            cdp.call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers }),
+            )?;
+            for c_idx in 1..=count {
+                cdp.call(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "clickCount": c_idx, "modifiers": modifiers }),
+                )?;
+                if duration_ms > 0 && c_idx == count {
+                    std::thread::sleep(Duration::from_millis(duration_ms));
+                }
+                cdp.call(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "clickCount": c_idx, "modifiers": modifiers }),
+                )?;
+            }
+            for k in hold_keys.iter().rev() {
+                cdp.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": k }))?;
+            }
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true, "x": x, "y": y }))
         }
         "type" | "paste" => {
+            let fmt = req.get("format").and_then(|s| s.as_str()).unwrap_or("text");
+            if op == "paste" && !matches!(fmt, "text" | "md" | "html") {
+                return Err(format!("unsupported tab.paste format '{}' (expected 'text', 'md', or 'html')", fmt));
+            }
             let mut cdp = CdpSession::connect(ws)?;
             if let Some(idx) = req.get("elementIndex").and_then(|v| v.as_u64()) {
                 let js = format!(
@@ -708,7 +1011,19 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
                 let _ = cdp.call("Runtime.evaluate", json!({ "expression": js }))?;
             }
             let text = req.get("text").and_then(|s| s.as_str()).unwrap_or("");
-            cdp.call("Input.insertText", json!({ "text": text }))?;
+            if op == "paste" && fmt == "html" {
+                let js = format!(
+                    "(() => {{ const html = {}; if (document.activeElement && document.activeElement.isContentEditable) {{ document.execCommand('insertHTML', false, html); return true; }} return false; }})()",
+                    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+                );
+                let r = cdp.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }))?;
+                if r.pointer("/result/value").and_then(|b| b.as_bool()) != Some(true) {
+                    cdp.call("Input.insertText", json!({ "text": text }))?;
+                }
+            } else {
+                cdp.call("Input.insertText", json!({ "text": text }))?;
+            }
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "setValue" => {
@@ -718,24 +1033,32 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
             let js = format!(
                 "(() => {{ const m = window.__dbwCuaTabEls && window.__dbwCuaTabEls[{}]; if (!m) throw new Error('missing el'); m.el.focus(); m.el.value = {}; m.el.dispatchEvent(new Event('input', {{bubbles:true}})); m.el.dispatchEvent(new Event('change', {{bubbles:true}})); return true; }})()",
                 idx,
-                serde_json::to_string(val).unwrap_or_else(|_| String::from("'"))
+                serde_json::to_string(val).unwrap_or_else(|_| String::from("\"\""))
             );
             cdp.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }))?;
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "selectText" => {
             let idx = req.get("elementIndex").and_then(|v| v.as_u64()).ok_or("missing elementIndex")?;
             let text = req.get("text").and_then(|s| s.as_str()).unwrap_or("");
+            let pfx = req.get("prefix").and_then(|s| s.as_str()).unwrap_or("");
+            let sfx = req.get("suffix").and_then(|s| s.as_str()).unwrap_or("");
             let sel_type = req.get("selectionType").and_then(|s| s.as_str()).unwrap_or("text");
             let mut cdp = CdpSession::connect(ws)?;
             let js = format!(
-                "(() => {{ const m = window.__dbwCuaTabEls && window.__dbwCuaTabEls[{}]; if (!m) throw new Error('missing el'); m.el.focus(); const t = {}; const v = String(m.el.value || m.el.innerText || ''); const pos = v.indexOf(t); if (pos < 0) throw new Error('text not found'); const s = {} === 'cursor_after' ? pos + t.length : pos; const e = {} === 'cursor_before' ? pos : pos + t.length; if (m.el.setSelectionRange) m.el.setSelectionRange(s, e); return true; }})()",
-                idx,
-                serde_json::to_string(text).unwrap_or_else(|_| String::from("'")),
-                serde_json::to_string(sel_type).unwrap_or_else(|_| String::from("'text'")),
-                serde_json::to_string(sel_type).unwrap_or_else(|_| String::from("'text'")),
+                "(() => {{ const m = window.__dbwCuaTabEls && window.__dbwCuaTabEls[{idx}]; if (!m) throw new Error('missing element'); m.el.focus(); const needle = {needle}; const pfx = {pfx}; const sfx = {sfx}; const mode = {mode}; const full = pfx + needle + sfx; if (typeof m.el.setSelectionRange === 'function' && typeof m.el.value === 'string') {{ const pos = m.el.value.indexOf(full); if (pos < 0) throw new Error('text not found'); const start = pos + pfx.length; const end = start + needle.length; const s = mode === 'cursor_after' ? end : start; const e = mode === 'cursor_before' ? start : end; m.el.setSelectionRange(s, e); return true; }} const walker = document.createTreeWalker(m.el, NodeFilter.SHOW_TEXT); let node; while ((node = walker.nextNode())) {{ const v = node.nodeValue || ''; const pos = v.indexOf(full); if (pos >= 0) {{ const start = pos + pfx.length; const end = start + needle.length; const range = document.createRange(); range.setStart(node, mode === 'cursor_after' ? end : start); range.setEnd(node, mode === 'cursor_before' ? start : end); const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range); return true; }} }} throw new Error('text not found in DOM element'); }})()",
+                idx = idx,
+                needle = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
+                pfx = serde_json::to_string(pfx).unwrap_or_else(|_| "\"\"".to_string()),
+                sfx = serde_json::to_string(sfx).unwrap_or_else(|_| "\"\"".to_string()),
+                mode = serde_json::to_string(sel_type).unwrap_or_else(|_| "\"text\"".to_string()),
             );
-            cdp.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }))?;
+            let r = cdp.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }))?;
+            if r.get("exceptionDetails").is_some() {
+                return Err(format!("tab.selectText failed: {}", r["exceptionDetails"]));
+            }
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "secondaryAction" => {
@@ -748,6 +1071,7 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
                 serde_json::to_string(act).unwrap_or_else(|_| String::from("'click'")),
             );
             cdp.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }))?;
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "pressKey" => {
@@ -760,24 +1084,49 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
                 let _ = cdp.call("Runtime.evaluate", json!({ "expression": js }))?;
             }
             let key = req.get("key").and_then(|s| s.as_str()).unwrap_or("Enter");
-            cdp.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": key }))?;
-            cdp.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key }))?;
+            let (mods, keys) = parse_cdp_hold_keys(key);
+            for k in &keys {
+                cdp.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": k, "modifiers": mods }))?;
+            }
+            for k in keys.iter().rev() {
+                cdp.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": k }))?;
+            }
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "scroll" => {
-            let mut cdp = CdpSession::connect(ws)?;
-            let x = req.get("x").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let y = req.get("y").and_then(|v| v.as_f64()).unwrap_or(200.0);
             let pages = req.get("pages").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            if pages <= 0.0 {
+                return Err("tab.scroll pages must be > 0".to_string());
+            }
+            let mut cdp = CdpSession::connect(ws)?;
+            let (x, y) = if let Some(idx) = req.get("elementIndex").and_then(|v| v.as_u64()) {
+                let js = format!(
+                    "(() => {{ const m = window.__dbwCuaTabEls && window.__dbwCuaTabEls[{}]; if (!m) return null; const r = m.el.getBoundingClientRect(); return [Math.round(r.left + r.width/2), Math.round(r.top + r.height/2)]; }})()",
+                    idx
+                );
+                let r = cdp.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }))?;
+                let arr = r
+                    .pointer("/result/value")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| format!("tab element [{}] not found", idx))?;
+                (arr[0].as_f64().unwrap_or(200.0), arr[1].as_f64().unwrap_or(200.0))
+            } else {
+                (
+                    req.get("x").and_then(|v| v.as_f64()).unwrap_or(200.0),
+                    req.get("y").and_then(|v| v.as_f64()).unwrap_or(200.0),
+                )
+            };
             let dir = req.get("direction").and_then(|s| s.as_str()).unwrap_or("down");
             let (dx, dy) = match dir {
                 "up" | "u" => (0.0, -400.0 * pages),
                 "down" | "d" => (0.0, 400.0 * pages),
                 "left" | "l" => (-400.0 * pages, 0.0),
                 "right" | "r" => (400.0 * pages, 0.0),
-                _ => (0.0, 400.0 * pages),
+                other => return Err(format!("invalid scroll direction '{}'", other)),
             };
             cdp.call("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }))?;
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         "drag" => {
@@ -790,6 +1139,7 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
             cdp.call("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": fx, "y": fy, "button": "left", "clickCount": 1 }))?;
             cdp.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": tx, "y": ty, "buttons": 1 }))?;
             cdp.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "clickCount": 1 }))?;
+            crate::cua_ax::record_mutation(0);
             Ok(json!({ "ok": true }))
         }
         other => Err(format!("unsupported tab operation '{}'", other)),
@@ -816,5 +1166,39 @@ mod tests {
         let (code, body) = parse_http_response(raw_http).unwrap();
         assert_eq!(code, 200);
         assert_eq!(body, b"{\"a\":1}");
+    }
+
+    #[test]
+    fn test_strict_get_tab_selection_and_newtab_guard() {
+        let tabs = vec![
+            json!({ "id": "9222:t1", "providerTabId": "t1", "title": "Docs One", "url": "https://example.com/docs/a" }),
+            json!({ "id": "9222:t2", "providerTabId": "t2", "title": "Docs Two", "url": "https://example.com/docs/b" }),
+        ];
+        assert!(select_matching_tab(&tabs, &json!({ "url": "docs/a" }), None).is_err());
+        assert!(select_matching_tab(&tabs, &json!({ "url": "example.com/docs" }), Some("cdp")).is_err());
+        let got = select_matching_tab(&tabs, &json!({ "url": "docs/b" }), Some("cdp")).unwrap();
+        assert_eq!(got["id"], "9222:t2");
+
+        assert!(is_newtab_url("chrome://newtab"));
+        assert!(is_newtab_url("chrome://newtab/"));
+        assert!(is_newtab_url("edge://newtab/"));
+        assert!(!is_newtab_url("https://example.com"));
+    }
+
+    #[test]
+    fn test_tab_ax_diff_and_post_screenshot_reset() {
+        reset_tab_obs_cache();
+        let tid = "9222:test-diff";
+        let s1 = "Page \"A\" url=https://a\n  [1] button \"Save\" (1,2,30x20)\n  [2] input \"Name\" value=\"v1\" (1,30,80x20)\n";
+        let s2 = "Page \"A\" url=https://a\n  [1] button \"Save\" (1,2,30x20)\n  [2] input \"Name\" value=\"v2\" (1,30,80x20)\n";
+
+        let o1 = format_tab_ax_observation(tid, s1, false);
+        assert_eq!(o1, s1);
+        let o2 = format_tab_ax_observation(tid, s2, false);
+        assert!(o2.contains("(AX state diff"), "expected diff, got: {}", o2);
+
+        mark_tab_screenshot_only(tid);
+        let o3 = format_tab_ax_observation(tid, s2, false);
+        assert_eq!(o3, s2);
     }
 }

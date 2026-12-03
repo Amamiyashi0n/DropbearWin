@@ -54,7 +54,9 @@ pub fn manifest_value() -> Value {
         "skill_command": "__dropbear_win_skill__",
         "mcp_command": "__dropbear_win_mcp__",
         "mcp_serve_command": "__dropbear_win_mcp_serve__",
+        "cua_mcp_serve_command": "__dropbear_win_cua_mcp_serve__",
         "mcp_cli": "--mcp",
+        "cua_mcp_cli": "--cua-mcp",
         "wsl_bridge_skill_command": "wsl-bridge skill",
         "refresh": "Reload when sha256 changes"
     })
@@ -125,7 +127,8 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         m.insert("hot_upgrade".to_string(), Value::Bool(true));
         m.insert("session_screenshot".to_string(), Value::Bool(true));
         m.insert("cua".to_string(), Value::Bool(true));
-        m.insert("cua_actions".to_string(), json!(["windows", "focus", "screenshot", "move", "click", "drag", "scroll", "type", "key", "launch"]));
+        m.insert("cua_repl_mcp".to_string(), Value::Bool(true));
+        m.insert("cua_actions".to_string(), json!(["state", "apps", "windows", "ax", "ax-shot", "focus", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs"]));
         m.insert("screenshot_command".to_string(), Value::String("screenshot [--active|--session <id>|--user <u>] [--out <file.png>] [--primary|--region x,y,w,h] [--max-width <px>] [--base64]".to_string()));
         if let Ok(sessions) = crate::win_runas::list_sessions() {
             let arr: Vec<Value> = sessions.into_iter().map(|s| json!({
@@ -164,7 +167,7 @@ Rules:\n\
 - >7.5KB cmds auto-stage natively (PS->BOM .ps1, Py->.py, Node->.js/.mjs, wsl-bash->.sh, else .cmd+chcp 65001).\n\
 - SFTP v3 & SCP (-z compressed preferred, -O/-r); relative paths default to 3-tier user Temp (logged-on -> Admin -500 -> ephemeral exe\\temp).\n\
 - **Script rule**: Prefer built-in `qjs` (`qjs -` stdin zero-temp / `-e|-p|<file>`) + `fs/env/hash/ARGS/STDIN` over PS/Python/temp files.\n\
-- Built-ins: `qjs`, `mcp` (`--mcp` / `__dropbear_win_mcp_serve__`), `runas-user`, `screenshot`, `cua`, `bg`, `dropbear-exec-v1` (DBX1/DBX2), `uname|sysinfo|cpuinfo|meminfo|diskinfo|toolsinfo`.\n\
+- Built-ins: `qjs`, `mcp` (`--mcp` / `--cua-mcp`), `runas-user`, `screenshot`, `cua`, `bg`, `dropbear-exec-v1` (DBX1/DBX2), `uname|sysinfo|cpuinfo|meminfo|diskinfo|toolsinfo`.\n\
 - When `wsl_bridge=true`, use `wsl-bridge exec -- <cmd>` or `wsl-bash -c \"<cmd>\"` for POSIX/UTF-8/binary tasks.\n",
         ver = SERVER_VERSION,
         ssh_user = ssh_user,

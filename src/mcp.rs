@@ -93,6 +93,25 @@ fn tool_text(text: String, is_error: bool) -> Value {
     })
 }
 
+fn repl_outcome_to_mcp(outcome: qjs::CuaReplOutcome) -> Value {
+    let items: Vec<Value> = outcome
+        .content
+        .into_iter()
+        .map(|blk| match blk {
+            qjs::ReplContentBlock::Text(t) => json!({ "type": "text", "text": t }),
+            qjs::ReplContentBlock::Image { data_b64, mime_type } => json!({
+                "type": "image",
+                "data": data_b64,
+                "mimeType": mime_type,
+            }),
+        })
+        .collect();
+    json!({
+        "content": items,
+        "isError": false,
+    })
+}
+
 fn tools_schema() -> Value {
     json!([
         {
@@ -163,14 +182,15 @@ fn tools_schema() -> Value {
         },
         {
             "name": "dropbear_cua_repl",
-            "description": "Full-equivalent persistent JavaScript CUA REPL (cua_repl) powered by embedded QuickJS-NG + pure-Rust Win32/UIAutomation/CDP. State and top-level let/const variables persist across calls; supports top-level await with global cua.{getState,listApps,listWindows,getApp,listBrowsers,getBrowser,createBrowserTab,getTab,computer.launch_app} and App/Tab.{getAXState,getScreenshot,getAXStateAndScreenshot,click,drag,scroll,paste,pressKey,typeText,selectText,setValue,performSecondaryAction}.",
+            "description": "Full-equivalent persistent JavaScript CUA REPL (cua_repl) powered by embedded QuickJS-NG + pure-Rust Win32/UIAutomation/CDP. Returns multimodal MCP text + image content blocks; supports top-level await, persistent let/const bindings, global nodeRepl.{env,write,emitImage}, and global cua.{initialize,rewriteDocumentation,getState,listApps,listWindows,getApp,listBrowsers,getBrowser,browsers,createBrowserTab,getTab,computer.launch_app}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "code": { "type": "string", "description": "JavaScript code with top-level await using global cua" },
+                    "code": { "type": "string", "description": "JavaScript code with top-level await using global cua / nodeRepl" },
+                    "title": { "type": "string", "description": "Optional short step summary" },
+                    "timeout_ms": { "type": "integer" },
                     "reset": { "type": "boolean", "default": false }
                 },
-                "required": ["code"],
                 "additionalProperties": false
             }
         },
@@ -410,8 +430,11 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
         "dropbear_cua_repl" => {
             let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
             let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
-            match crate::qjs::eval_cua_repl_persistent(code, reset) {
-                Ok(out) => tool_text(out, false),
+            if !reset && code.trim().is_empty() {
+                return tool_text("missing 'code' (or pass reset: true)".to_string(), true);
+            }
+            match crate::qjs::eval_cua_repl_rich(code, reset) {
+                Ok(outcome) => repl_outcome_to_mcp(outcome),
                 Err(e) => tool_text(e, true),
             }
         }
@@ -656,6 +679,98 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     Ok(())
 }
 
+fn cua_repl_tools_schema() -> Value {
+    json!([
+        {
+            "name": "js",
+            "description": "Execute JavaScript in the persistent Windows CUA REPL. Top-level await and let/const bindings persist across calls; global cua controls Windows desktop apps (UIAutomation + multi-region screenshots) and CDP browsers, and global nodeRepl provides { env, write, emitImage }.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "JavaScript code to execute in the persistent REPL (top-level await supported)." },
+                    "title": { "type": "string", "description": "Concise human-readable title describing this CUA action." },
+                    "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds." }
+                },
+                "required": ["code"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "reset",
+            "description": "Reset persistent JavaScript REPL bindings and session documentation cache without closing running Windows apps or open browser tabs.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "turn_ended",
+            "description": "Signal that the current assistant turn has ended.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }
+    ])
+}
+
+fn call_cua_repl_tool(name: &str, args: &Value) -> Value {
+    match name {
+        "js" => {
+            let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
+                return tool_text("missing required 'code' string".to_string(), true);
+            };
+            match qjs::eval_cua_repl_rich(code, false) {
+                Ok(outcome) => repl_outcome_to_mcp(outcome),
+                Err(e) => tool_text(e, true),
+            }
+        }
+        "reset" => {
+            qjs::reset_cua_repl_persistent();
+            tool_text("REPL state reset (running apps and browser tabs left intact).".to_string(), false)
+        }
+        "turn_ended" => tool_text("ok".to_string(), false),
+        _ => tool_text(format!("unknown cua_repl tool: {}", name), true),
+    }
+}
+
+pub fn handle_cua_repl_request(req: &Value) -> Option<Value> {
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let id = req.get("id").cloned()?;
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+    let resp = match method {
+        "initialize" => ok_rpc(
+            id,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "cua_repl", "version": agent::SERVER_VERSION },
+                "instructions": "Persistent JavaScript CUA REPL for Windows desktop (`computer`) and CDP browsers (`browser`). Use `js` with top-level await and persistent bindings (`cua`, `nodeRepl`), `reset` to clear JS state without closing apps/tabs, and `turn_ended` when finishing a turn."
+            }),
+        ),
+        "ping" => ok_rpc(id, json!({})),
+        "tools/list" => ok_rpc(id, json!({ "tools": cua_repl_tools_schema() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            ok_rpc(id, call_cua_repl_tool(name, &args))
+        }
+        _ => err_rpc(id, -32601, &format!("method not found: {}", method)),
+    };
+    Some(resp)
+}
+
+pub fn serve_cua_stdio<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+    while let Some((raw, framing)) = read_message(reader)? {
+        let req: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = err_rpc(Value::Null, -32700, &format!("parse error: {}", e));
+                write_message(writer, &err, framing)?;
+                continue;
+            }
+        };
+        if let Some(resp) = handle_cua_repl_request(&req) {
+            write_message(writer, &resp, framing)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run_mcp_cli() -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -665,6 +780,20 @@ pub fn run_mcp_cli() -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("dropbear-win mcp error: {}", e);
+            1
+        }
+    }
+}
+
+pub fn run_cua_mcp_cli() -> i32 {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    match serve_cua_stdio(&mut reader, &mut writer) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("cua_repl mcp error: {}", e);
             1
         }
     }
@@ -716,5 +845,40 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("# DropbearWin"));
+    }
+
+    #[test]
+    fn test_cua_mcp_server_js_reset_turn_ended_and_image_blocks() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"reset\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"js\",\"arguments\":{\"title\":\"Emit text and PNG\",\"code\":\"let saved = 99; nodeRepl.write('step=' + saved); await nodeRepl.emitImage(new Uint8Array([0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A]));\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"js\",\"arguments\":{\"code\":\"saved + 1\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"turn_ended\",\"arguments\":{}}}\n"
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve_cua_stdio(&mut reader, &mut out).unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "cua_repl");
+        let tool_names: Vec<&str> = lines[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tool_names, vec!["js", "reset", "turn_ended"]);
+
+        let content4 = lines[3]["result"]["content"].as_array().unwrap();
+        assert!(content4.iter().any(|c| c["type"] == "text" && c["text"].as_str().unwrap().contains("step=99")));
+        assert!(content4.iter().any(|c| c["type"] == "image" && c["mimeType"] == "image/png"));
+        assert_eq!(lines[4]["result"]["content"][0]["text"], "100");
+        assert_eq!(lines[5]["result"]["content"][0]["text"], "ok");
     }
 }
