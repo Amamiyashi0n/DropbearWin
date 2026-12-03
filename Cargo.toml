@@ -1,6 +1,6 @@
 [package]
 name = "dropbear-win"
-version = "2026.94.8"
+version = "2026.94.9"
 edition = "2021"
 description = "DropbearWin — Rust native Windows SSH2/SFTP/SCP server with embedded QuickJS-NG (qjs), stdio MCP, in-binary Skills, and Rust-mux WSL1/WSL2 bridge"
 
@@ -41,6 +41,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Console",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 [profile.release]

@@ -162,6 +162,37 @@ fn tools_schema() -> Value {
             }
         },
         {
+            "name": "dropbear_cua",
+            "description": "Native Rust cross-session Windows desktop automation (CUA): windows, focus, screenshot (full or window), move, click, drag, scroll, type (Unicode), key (hotkeys like ctrl+s/alt+f4), launch. Runs silently in the target logged-on WTS session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["windows", "focus", "screenshot", "move", "click", "drag", "scroll", "type", "key", "launch"] },
+                    "session_id": { "type": "integer" },
+                    "user": { "type": "string" },
+                    "hwnd": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "from": { "type": "string", "description": "x,y" },
+                    "to": { "type": "string", "description": "x,y" },
+                    "steps": { "type": "integer" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "count": { "type": "integer" },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "amount": { "type": "integer" },
+                    "text": { "type": "string" },
+                    "keys": { "type": "string" },
+                    "app": { "type": "string" },
+                    "out": { "type": "string" },
+                    "max_width": { "type": "integer" },
+                    "base64": { "type": "boolean" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "dropbear_session_screenshot",
             "description": "Capture a lossless PNG screenshot of a Windows interactive WTS session (active console/RDP, specific session_id, or user). Supports full virtual desktop, primary monitor, region (x,y,w,h), max_width downscaling for low bandwidth, and optional base64_png inline return.",
             "inputSchema": {
@@ -360,6 +391,44 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                     });
                     tool_text(res.to_string(), out.exit_code != 0)
                 }
+                Err(e) => tool_text(e, true),
+            }
+        }
+        "dropbear_cua" => {
+            let mut tokens: Vec<String> = Vec::new();
+            if let Some(sid) = args.get("session_id").and_then(|v| v.as_u64()) {
+                tokens.push("--session".to_string());
+                tokens.push(sid.to_string());
+            } else if let Some(u) = args.get("user").and_then(|v| v.as_str()) {
+                if !u.trim().is_empty() {
+                    tokens.push("--user".to_string());
+                    tokens.push(u.trim().to_string());
+                }
+            } else {
+                tokens.push("--active".to_string());
+            }
+            let action = match args.get("action").and_then(|v| v.as_str()) {
+                Some(a) if !a.trim().is_empty() => a.trim().to_string(),
+                _ => return tool_text("missing required 'action' field".to_string(), true),
+            };
+            tokens.push(action);
+            for (k, flag) in [("hwnd", "--hwnd"), ("x", "--x"), ("y", "--y"), ("steps", "--steps"), ("count", "--count"), ("amount", "--amount"), ("max_width", "--max-width")] {
+                if let Some(n) = args.get(k).and_then(|v| v.as_i64()) {
+                    tokens.push(flag.to_string());
+                    tokens.push(n.to_string());
+                }
+            }
+            for (k, flag) in [("title", "--title"), ("from", "--from"), ("to", "--to"), ("button", "--button"), ("direction", "--direction"), ("text", "--text"), ("keys", "--keys"), ("app", "--app"), ("out", "--out")] {
+                if let Some(s) = args.get(k).and_then(|v| v.as_str()) {
+                    tokens.push(flag.to_string());
+                    tokens.push(s.to_string());
+                }
+            }
+            if args.get("base64").and_then(|v| v.as_bool()).unwrap_or(false) {
+                tokens.push("--base64".to_string());
+            }
+            match crate::cua::parse_cua_tokens(&tokens).and_then(|a| crate::cua::execute_cua(&a)) {
+                Ok(json_out) => tool_text(json_out, false),
                 Err(e) => tool_text(e, true),
             }
         }

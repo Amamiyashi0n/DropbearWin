@@ -51,6 +51,7 @@ Use when a task needs a user's `USERPROFILE`, `HKCU`, Git/SSH keys, or Credentia
 - Uses `CREATE_BREAKAWAY_FROM_JOB`, survives SSH disconnect, returns `{"detached":true,"pid":...}`.
 
 ## 7. Desktop Sessions & GUI (MCP / `--desktop-launch`)
+- **Native Desktop Automation / CUA (`cua` / `--cua` / MCP `dropbear_cua`)**: `cua [--active|--session <id>|--user <u>] <windows|focus|screenshot|move|click|drag|scroll|type|key|launch> [opts]` -- pure-Rust Win32 GUI control running silently in the target WTS session (supports window-relative `--hwnd` coordinates, Unicode typing, hotkeys like `ctrl+s`).
 - **Session Screenshot (`screenshot` / `--session-screenshot` / MCP `dropbear_session_screenshot`)**: `screenshot [--active|--session <id>|--user <u>] [--out <file.png>] [--primary|--region x,y,w,h] [--max-width <px>] [--base64]` -- captures lossless PNG of the target WTS desktop silently in-session (use `--max-width 1280` + `scp -z` for low bandwidth).
 - Persistent GUI app: `dropbear_desktop_launch` / `--desktop-launch [--session <id>] [--expect-user <u>] <prog> [args...]`.
 - Session tools: `dropbear_session_list`, `dropbear_session_exec`, `dropbear_session_screenshot` (virtual desktop PNG), `dropbear_session_display`, `dropbear_session_set_resolution` (verify `applied`/`verified`), `dropbear_session_worker_start`/`call`/`stop`, `dropbear_session_ui` (`windows`, `focus`, `click`, `text`, `keys`). Always verify target UI/app result after action.

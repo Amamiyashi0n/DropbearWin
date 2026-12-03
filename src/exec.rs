@@ -284,6 +284,28 @@ pub async fn run_exec(
         return;
     }
 
+    // 1a-0. Built-in `cua` command (native cross-session desktop automation)
+    if crate::cua::is_cua_command(&command) {
+        let cmd_owned = command.clone();
+        let res = tokio::task::spawn_blocking(move || crate::cua::run_cua_command_line(&cmd_owned))
+            .await
+            .unwrap_or_else(|_| crate::win_runas::RunasOutput {
+                stdout: Vec::new(),
+                stderr: b"cua: worker panicked\n".to_vec(),
+                exit_code: 1,
+            });
+        if !res.stdout.is_empty() {
+            let _ = handle.data(channel_id, CryptoVec::from_slice(&res.stdout)).await;
+        }
+        if !res.stderr.is_empty() {
+            let _ = handle.extended_data(channel_id, 1, CryptoVec::from_slice(&res.stderr)).await;
+        }
+        let _ = handle.exit_status_request(channel_id, res.exit_code).await;
+        let _ = handle.eof(channel_id).await;
+        let _ = handle.close(channel_id).await;
+        return;
+    }
+
     // 1a. Built-in `screenshot` / `session-screenshot` command (cross-session PNG capture)
     if crate::screenshot::is_screenshot_command(&command) {
         let cmd_owned = command.clone();
