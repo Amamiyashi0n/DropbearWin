@@ -83,7 +83,7 @@ if [[ "$DO_CLEAN" -eq 1 ]]; then
   rm -rf "$DIST_DIR" "$DROPBEAR_TARGET_DIR" "$WSL_BRIDGE_TARGET" "$TEST_TARGET_DIR"
 fi
 
-rm -rf "$DIST_DIR"
+if [[ "$SKIP_WSL_BRIDGE" -eq 0 ]]; then rm -rf "$DIST_DIR"; fi
 mkdir -p "$DIST_DIR" "$DROPBEAR_TARGET_DIR" "$WSL_BRIDGE_TARGET"
 
 echo "=== DropbearWin Rust Cross-Compilation ==="

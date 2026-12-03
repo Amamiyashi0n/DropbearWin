@@ -437,6 +437,212 @@ const BOOTSTRAP_JS: &str = r#"
     delete: (url, opts) => _httpReq(url, Object.assign({}, opts || {}, { method: "DELETE" })),
   };
 
+  // === Clean-room full-equivalent CUA JavaScript SDK (pure-Rust host bridge) ===
+  globalThis.__cuaObservations = [];
+  function _cuaCall(req) {
+    const raw = __host_unwrap(__host_cua_json(JSON.stringify(req)));
+    return JSON.parse(raw);
+  }
+  function _emitObs(kind, payload) {
+    if (Array.isArray(globalThis.__cuaObservations)) {
+      globalThis.__cuaObservations.push(Object.assign({ kind }, payload));
+    }
+  }
+  function _mapRegions(arr) {
+    return (arr || []).map((r) => ({
+      id: String(r.id || ""),
+      zIndex: Number(r.zIndex || 0),
+      bytes: r.base64_png ? _b64ToBytes(r.base64_png) : new Uint8Array(0),
+      originX: r.originX,
+      originY: r.originY,
+      width: r.width,
+      height: r.height,
+      path: r.path,
+    }));
+  }
+  function _makeApp(meta) {
+    const winId = meta.windowId;
+    return {
+      windowId: winId,
+      app: meta.app,
+      title: meta.title,
+      async getAXState(opts) {
+        const res = _cuaCall({ action: "getAXState", windowId: winId, disableDiffing: !!(opts && opts.disableDiffing) });
+        if (!opts || opts.emit !== false) _emitObs("ax", { windowId: winId, state: res.state });
+        return res.state;
+      },
+      async getScreenshot(opts) {
+        const res = _cuaCall({ action: "getScreenshot", windowId: winId, base64: true });
+        const regs = _mapRegions(res.screenshots);
+        if (!opts || opts.emit !== false) _emitObs("screenshot", { windowId: winId, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, width: x.width, height: x.height, path: x.path })) });
+        return regs;
+      },
+      async getAXStateAndScreenshot(opts) {
+        const res = _cuaCall({ action: "getAXStateAndScreenshot", windowId: winId, disableDiffing: !!(opts && opts.disableDiffing), base64: true });
+        const regs = _mapRegions(res.screenshots);
+        if (!opts || opts.emit !== false) _emitObs("ax_and_screenshot", { windowId: winId, state: res.state, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, path: x.path })) });
+        return { state: res.state, screenshots: regs };
+      },
+      async click(target, opts) {
+        if (opts && ("key" in opts || "durationMs" in opts)) {
+          throw new Error("Windows native apps reject key and durationMs options");
+        }
+        if (typeof target === "number") {
+          _cuaCall({ action: "click", windowId: winId, elementIndex: target, mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount });
+        } else if (Array.isArray(target) && target.length === 2) {
+          _cuaCall({ action: "click", windowId: winId, x: target[0], y: target[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, screenshotId: opts && opts.screenshotId });
+        } else {
+          throw new Error("click target must be elementIndex (number) or [x, y]");
+        }
+      },
+      async drag(from, to, opts) {
+        _cuaCall({ action: "drag", windowId: winId, from, to, screenshotId: opts && opts.screenshotId });
+      },
+      async scroll(target, direction, distance) {
+        const req = { action: "scroll", windowId: winId, direction };
+        if (typeof target === "number") req.elementIndex = target;
+        else if (Array.isArray(target)) { req.x = target[0]; req.y = target[1]; }
+        if (typeof distance === "number") req.amount = Math.max(1, Math.round(distance * 3));
+        else if (distance && typeof distance === "object") {
+          if (typeof distance.pixels === "number") req.pixels = distance.pixels;
+          if (distance.screenshotId) req.screenshotId = distance.screenshotId;
+        }
+        _cuaCall(req);
+      },
+      async paste(text, opts) {
+        _cuaCall({ action: "paste", windowId: winId, text: String(text), format: (opts && opts.format) || "text" });
+      },
+      async pressKey(key, opts) {
+        if (opts && "durationMs" in opts) throw new Error("Windows native apps reject durationMs option");
+        _cuaCall({ action: "pressKey", windowId: winId, key: String(key) });
+      },
+      async typeText(text, elementIndex) {
+        const req = { action: "typeText", windowId: winId, text: String(text) };
+        if (typeof elementIndex === "number") req.elementIndex = elementIndex;
+        _cuaCall(req);
+      },
+      async selectText(elementIndex, text, opts) {
+        _cuaCall({ action: "selectText", windowId: winId, elementIndex, text: String(text), prefix: opts && opts.prefix, suffix: opts && opts.suffix, selectionType: (opts && opts.selectionType) || "text" });
+      },
+      async setValue(elementIndex, value) {
+        _cuaCall({ action: "setValue", windowId: winId, elementIndex, value: String(value) });
+      },
+      async performSecondaryAction(elementIndex, action) {
+        _cuaCall({ action: "performSecondaryAction", windowId: winId, elementIndex, secondaryAction: String(action) });
+      },
+    };
+  }
+  function _makeTab(meta) {
+    const tid = meta.id;
+    const bid = meta.browserId;
+    return {
+      id: tid,
+      async getAXState(opts) {
+        const res = _cuaCall({ action: "tabOp", op: "ax", tabId: tid, browserId: bid });
+        if (!opts || opts.emit !== false) _emitObs("tab_ax", { tabId: tid, state: res.state });
+        return res.state;
+      },
+      async getScreenshot(opts) {
+        const res = _cuaCall({ action: "tabOp", op: "screenshot", tabId: tid, browserId: bid, base64: true });
+        if (!opts || opts.emit !== false) _emitObs("tab_screenshot", { tabId: tid, path: res.path });
+        return res.base64_png ? _b64ToBytes(res.base64_png) : new Uint8Array(0);
+      },
+      async getAXStateAndScreenshot(opts) {
+        const res = _cuaCall({ action: "tabOp", op: "ax_and_screenshot", tabId: tid, browserId: bid });
+        if (!opts || opts.emit !== false) _emitObs("tab_ax_and_screenshot", { tabId: tid, state: res.state, path: res.path });
+        return { state: res.state, screenshot: res.base64_png ? _b64ToBytes(res.base64_png) : new Uint8Array(0) };
+      },
+      async click(target, opts) {
+        const req = { action: "tabOp", op: "click", tabId: tid, browserId: bid, button: (opts && opts.mouseButton) || "left", clickCount: (opts && opts.clickCount) || 1 };
+        if (typeof target === "number") req.elementIndex = target;
+        else if (Array.isArray(target)) { req.x = target[0]; req.y = target[1]; }
+        _cuaCall(req);
+      },
+      async drag(from, to) {
+        _cuaCall({ action: "tabOp", op: "drag", tabId: tid, browserId: bid, fromX: from[0], fromY: from[1], toX: to[0], toY: to[1] });
+      },
+      async scroll(target, direction, pages) {
+        const req = { action: "tabOp", op: "scroll", tabId: tid, browserId: bid, direction, pages: pages || 1 };
+        if (Array.isArray(target)) { req.x = target[0]; req.y = target[1]; }
+        _cuaCall(req);
+      },
+      async paste(elementIndex, text, opts) {
+        _cuaCall({ action: "tabOp", op: "paste", tabId: tid, browserId: bid, elementIndex, text: String(text), format: opts && opts.format });
+      },
+      async pressKey(elementIndex, key) {
+        _cuaCall({ action: "tabOp", op: "pressKey", tabId: tid, browserId: bid, elementIndex, key: String(key) });
+      },
+      async typeText(elementIndex, text) {
+        _cuaCall({ action: "tabOp", op: "type", tabId: tid, browserId: bid, elementIndex, text: String(text) });
+      },
+      async setValue(elementIndex, value) {
+        _cuaCall({ action: "tabOp", op: "setValue", tabId: tid, browserId: bid, elementIndex, value: String(value) });
+      },
+      async selectText(elementIndex, text, opts) {
+        _cuaCall({ action: "tabOp", op: "selectText", tabId: tid, browserId: bid, elementIndex, text: String(text), selectionType: opts && opts.selectionType });
+      },
+      async performSecondaryAction(elementIndex, action) {
+        _cuaCall({ action: "tabOp", op: "secondaryAction", tabId: tid, browserId: bid, elementIndex, action: String(action) });
+      },
+      async goto(url) { _cuaCall({ action: "tabOp", op: "goto", tabId: tid, browserId: bid, url: String(url) }); },
+      async back() { _cuaCall({ action: "tabOp", op: "back", tabId: tid, browserId: bid }); },
+      async forward() { _cuaCall({ action: "tabOp", op: "forward", tabId: tid, browserId: bid }); },
+      async reload() { _cuaCall({ action: "tabOp", op: "reload", tabId: tid, browserId: bid }); },
+      async close() { _cuaCall({ action: "tabOp", op: "close", tabId: tid, browserId: bid }); },
+      async markDeliverable() { _emitObs("deliverable", { tabId: tid }); },
+      async markHandoff() { _emitObs("handoff", { tabId: tid }); },
+    };
+  }
+  globalThis.cua = {
+    computer: {
+      target: "windows",
+      async launch_app(input) {
+        if (!input || !input.app) throw new Error("launch_app requires { app }");
+        _cuaCall({ action: "launch_app", app: String(input.app) });
+      },
+    },
+    async getState() {
+      const res = _cuaCall({ action: "getState" });
+      return { apps: res.apps || [], browsers: res.browsers || [] };
+    },
+    async listApps() {
+      return (_cuaCall({ action: "listApps" })).apps || [];
+    },
+    async listWindows() {
+      return (_cuaCall({ action: "listWindows" })).windows || [];
+    },
+    async getApp(target) {
+      if (!target || typeof target !== "object" || typeof target.windowId !== "number") {
+        throw new Error("On Windows, pass { windowId: number } to cua.getApp()");
+      }
+      const res = _cuaCall({ action: "getApp", windowId: target.windowId });
+      _emitObs("initial_app_state", { windowId: res.windowId, title: res.title, state: res.state });
+      return _makeApp(res);
+    },
+    async listBrowsers() {
+      return (_cuaCall({ action: "listBrowsers" })).browsers || [];
+    },
+    async getBrowser(opts) {
+      const res = _cuaCall({ action: "getBrowser", id: opts && opts.id, url: opts && opts.url });
+      return {
+        browserId: res.browserId,
+        async documentation() { return res.documentation; },
+      };
+    },
+    async createBrowserTab(browserId, url) {
+      const res = _cuaCall({ action: "createBrowserTab", browserId: String(browserId), url: url ? String(url) : "about:blank" });
+      _emitObs("initial_tab_state", { tabId: res.id, url: res.url, state: res.state });
+      return _makeTab(res);
+    },
+    async getTab(reference, opts) {
+      const res = _cuaCall({ action: "getTab", reference, browser: opts && opts.browser });
+      _emitObs("initial_tab_state", { tabId: res.id, url: res.url, state: res.state });
+      return _makeTab(res);
+    },
+    async listTabs(opts) {
+      return (_cuaCall({ action: "listTabs", browser: opts && opts.browser })).tabs || [];
+    },
+  };
   globalThis.__dropbear_fmt = fmt;
 })();
 "#;
@@ -1007,6 +1213,15 @@ pub fn execute_qjs_streaming(
             ),
         );
         let _ = globals.set(
+            "__host_cua_json",
+            Function::new(ctx.clone(), |req_json: String| {
+                match crate::cua::dispatch_cua_json(&req_json) {
+                    Ok(resp_json) => ok_str(resp_json),
+                    Err(e) => err_str(e),
+                }
+            }),
+        );
+        let _ = globals.set(
             "__host_http_request",
             Function::new(ctx.clone(), |req_json: String| {
                 match crate::qjs_net::http_request_json(&req_json) {
@@ -1127,6 +1342,212 @@ pub fn run_qjs_cli(cli_args: &[String]) -> i32 {
     let _ = std::io::stdout().write_all(&out.stdout);
     let _ = std::io::stderr().write_all(&out.stderr);
     out.exit_code as i32
+}
+
+
+/// Rewrite top-level `let`/`const`/`var` bindings (at depth 0) to `globalThis.<name> =`
+/// and wrap in an async IIFE so `cua_repl` supports top-level `await` AND persistent variables across calls.
+pub fn wrap_persistent_repl_async(code: &str) -> String {
+    // Split into top-level statements on `;` or `\n` when depth == 0 and outside quotes
+    let mut stmts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut chars = code.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == '\\' {
+                if let Some(nx) = chars.next() {
+                    cur.push(nx);
+                }
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '`' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '{' | '(' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '}' | ')' | ']' => {
+                depth = (depth - 1).max(0);
+                cur.push(ch);
+            }
+            ';' | '\n' if depth == 0 => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    stmts.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        stmts.push(cur.trim().to_string());
+    }
+
+    for stmt in &mut stmts {
+        for kw in ["let ", "const ", "var "] {
+            if let Some(rest) = stmt.strip_prefix(kw) {
+                let ident_len = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                    .count();
+                if ident_len > 0 {
+                    let after_ident = rest[ident_len..].trim_start();
+                    if after_ident.starts_with('=') && !after_ident.starts_with("==") {
+                        *stmt = format!("globalThis.{}{}", &rest[..ident_len], &rest[ident_len..]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(last_idx) = stmts.iter().rposition(|s| !s.trim().is_empty() && !s.trim_start().starts_with("//")) {
+        let t = stmts[last_idx].trim_start();
+        let is_stmt = ["return ", "throw ", "if ", "if(", "for ", "for(", "while ", "while(", "switch ", "try ", "try{", "function ", "async function ", "class ", "}"]
+            .iter()
+            .any(|p| t.starts_with(p));
+        if !is_stmt {
+            stmts[last_idx] = format!("return ({});", t.trim_end_matches(';'));
+        }
+    }
+
+    format!(
+        "globalThis.__cuaObservations = []; globalThis.__cuaReplDone = false; globalThis.__cuaReplErr = null; globalThis.__cuaReplVal = undefined;\n(async () => {{\n{}\n}})().then((v) => {{ globalThis.__cuaReplVal = v; globalThis.__cuaReplDone = true; }}, (e) => {{ globalThis.__cuaReplErr = (e && e.stack) ? String(e.stack) : String(e); globalThis.__cuaReplDone = true; }});",
+        stmts.join(";\n")
+    )
+}
+
+enum ReplMsg {
+    Eval(String, std::sync::mpsc::Sender<Result<String, String>>),
+    Reset(std::sync::mpsc::Sender<()>),
+}
+
+static CUA_REPL_TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<ReplMsg>>> = std::sync::OnceLock::new();
+
+fn get_cua_repl_sender() -> std::sync::mpsc::Sender<ReplMsg> {
+    let mtx = CUA_REPL_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ReplMsg>();
+        std::thread::spawn(move || {
+            let make_rt = || -> Result<(Runtime, Context, Arc<Mutex<Vec<u8>>>, Arc<Mutex<Vec<u8>>>), String> {
+                let rt = Runtime::new().map_err(|e| e.to_string())?;
+                rt.set_memory_limit(256 * 1024 * 1024);
+                let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+                let out_b = Arc::new(Mutex::new(Vec::<u8>::new()));
+                let err_b = Arc::new(Mutex::new(Vec::<u8>::new()));
+                let out_c = out_b.clone();
+                let err_c = err_b.clone();
+                ctx.with(|c| -> Result<(), String> {
+                    let g = c.globals();
+                    let o1 = out_c.clone();
+                    let _ = g.set("__host_write_stdout", Function::new(c.clone(), move |s: String| {
+                        if let Ok(mut b) = o1.lock() { b.extend_from_slice(s.as_bytes()); }
+                    }));
+                    let e1 = err_c.clone();
+                    let _ = g.set("__host_write_stderr", Function::new(c.clone(), move |s: String| {
+                        if let Ok(mut b) = e1.lock() { b.extend_from_slice(s.as_bytes()); }
+                    }));
+                    let _ = g.set("__host_exit", Function::new(c.clone(), |_code: i32| {}));
+                    let _ = g.set("__host_cua_json", Function::new(c.clone(), |req_s: String| {
+                        match crate::cua::dispatch_cua_json(&req_s) {
+                            Ok(j) => ok_str(j),
+                            Err(e) => err_str(e),
+                        }
+                    }));
+                    let _ = g.set("__host_http_request", Function::new(c.clone(), |req_s: String| {
+                        match crate::qjs_net::http_request_json(&req_s) {
+                            Ok(j) => ok_str(j),
+                            Err(e) => err_str(e),
+                        }
+                    }));
+                    let _ = g.set("__host_args_json", "[]".to_string());
+                    let _ = g.set("STDIN", String::new());
+                    c.eval::<(), _>(BOOTSTRAP_JS).catch(&c).map_err(|e| format!("{}", e))?;
+                    Ok(())
+                })?;
+                Ok((rt, ctx, out_b, err_b))
+            };
+            let mut state = make_rt().ok();
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ReplMsg::Reset(ack) => {
+                        state = make_rt().ok();
+                        let _ = ack.send(());
+                    }
+                    ReplMsg::Eval(code, reply) => {
+                        if state.is_none() {
+                            state = make_rt().ok();
+                        }
+                        let Some((_, ref ctx, ref out_b, ref err_b)) = state else {
+                            let _ = reply.send(Err("failed to initialize persistent CUA QJS runtime".to_string()));
+                            continue;
+                        };
+                        if let Ok(mut b) = out_b.lock() { b.clear(); }
+                        if let Ok(mut b) = err_b.lock() { b.clear(); }
+                        let wrapped = wrap_persistent_repl_async(&code);
+                        let res = ctx.with(|c| -> Result<String, String> {
+                            c.eval::<(), _>(wrapped.as_bytes()).catch(&c).map_err(|e| format!("{}", e))?;
+                            let _ = c.drain_jobs();
+                            let err_opt: Option<String> = c.globals().get("__cuaReplErr").ok().flatten();
+                            if let Some(err_msg) = err_opt {
+                                return Err(err_msg);
+                            }
+                            let summary: String = c.eval(
+                                "JSON.stringify({ value: (globalThis.__cuaReplVal === undefined ? null : __dropbear_fmt(globalThis.__cuaReplVal)), observations: globalThis.__cuaObservations || [] })"
+                            ).catch(&c).map_err(|e| format!("{}", e))?;
+                            Ok(summary)
+                        });
+                        let stdout_str = out_b.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                        let stderr_str = err_b.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                        match res {
+                            Ok(sum_str) => {
+                                let parsed: serde_json::Value = serde_json::from_str(&sum_str).unwrap_or_else(|_| json!({}));
+                                let out_json = json!({
+                                    "ok": true,
+                                    "stdout": stdout_str,
+                                    "stderr": stderr_str,
+                                    "result": parsed.get("value").cloned().unwrap_or(serde_json::Value::Null),
+                                    "observations": parsed.get("observations").cloned().unwrap_or_else(|| json!([])),
+                                });
+                                let _ = reply.send(Ok(out_json.to_string()));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(format!("{}{}", e, if stderr_str.is_empty() { String::new() } else { format!("\n{}", stderr_str) })));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Mutex::new(tx)
+    });
+    mtx.lock().unwrap().clone()
+}
+
+pub fn eval_cua_repl_persistent(code: &str, reset: bool) -> Result<String, String> {
+    let tx = get_cua_repl_sender();
+    if reset {
+        let (atx, arx) = std::sync::mpsc::channel();
+        let _ = tx.send(ReplMsg::Reset(atx));
+        let _ = arx.recv();
+    }
+    if code.trim().is_empty() {
+        return Ok(json!({ "ok": true, "reset": reset }).to_string());
+    }
+    let (rtx, rrx) = std::sync::mpsc::channel();
+    tx.send(ReplMsg::Eval(code.to_string(), rtx))
+        .map_err(|_| "CUA REPL worker thread stopped".to_string())?;
+    rrx.recv()
+        .map_err(|_| "CUA REPL worker thread dropped response".to_string())?
 }
 
 #[cfg(test)]
@@ -1341,5 +1762,15 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim(),
             "127.0.0.1|true|ECHO:hello_tcp|UDP:hello_udp|200|qjs|你好HTTP|200|POST"
         );
+    }
+    #[test]
+    fn test_persistent_cua_repl_multiturn_await() {
+        let r1 = eval_cua_repl_persistent("let counter = await Promise.resolve(40); const target = cua.computer.target; counter + 2", true).unwrap();
+        let v1: serde_json::Value = serde_json::from_str(&r1).unwrap();
+        assert_eq!(v1["ok"], true);
+        assert_eq!(v1["result"], "42");
+        let r2 = eval_cua_repl_persistent("counter += 8; `${target}:${counter}`", false).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&r2).unwrap();
+        assert_eq!(v2["result"], "windows:48");
     }
 }

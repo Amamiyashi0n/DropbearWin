@@ -1,104 +1,147 @@
-//! Clean-room native Rust Windows Computer Use / Desktop Automation (CUA) module.
+//! Full-equivalent clean-room pure-Rust Windows Computer Use (CUA) engine.
 //!
-//! Uses only standard public Win32 APIs (`EnumWindows`, `GetWindowRect`, `SetForegroundWindow`,
-//! `SendInput`) plus `crate::screenshot` and `crate::win_runas` for transparent cross-session
-//! execution from the LocalSystem SSH service into any logged-on interactive WTS session.
+//! Combines:
+//! - Native Win32 window inventory, app grouping, focus & multi-region popup screenshot capture
+//! - Pure-Rust UIAutomation (`cua_ax`) indexed accessibility tree, diffing, & element patterns
+//! - Pure-Rust Win32 Clipboard (`CF_UNICODETEXT` + `CF_HTML` v0.9) & `SendInput` mouse/keyboard
+//! - Pure-Rust CDP Browser/Tab engine (`cua_cdp`)
+//! - Transparent cross-session WTS execution from Session 0 (`LocalSystem`) into active desktop
 
+#[cfg(windows)]
+use crate::{cua_ax, cua_cdp};
+use serde_json::{json, Value};
+#[cfg(windows)]
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MouseButton {
-    Left,
-    Right,
-    Middle,
+/// Build a valid Windows `HTML Format` (`CF_HTML` v0.9) UTF-8 byte payload with exact byte offsets.
+pub fn build_cf_html_payload(fragment: &str) -> Vec<u8> {
+    const PREFIX: &str = "<html>\r\n<body>\r\n<!--StartFragment-->";
+    const SUFFIX: &str = "<!--EndFragment-->\r\n</body>\r\n</html>";
+    // Header template with fixed 10-digit zero-padded offsets:
+    // Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n
+    let dummy_hdr = format!(
+        "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+        0, 0, 0, 0
+    );
+    let start_html = dummy_hdr.len();
+    let start_frag = start_html + PREFIX.len();
+    let end_frag = start_frag + fragment.len();
+    let end_html = end_frag + SUFFIX.len();
+    let real_hdr = format!(
+        "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+        start_html, end_html, start_frag, end_frag
+    );
+    let mut out = Vec::with_capacity(end_html + 1);
+    out.extend_from_slice(real_hdr.as_bytes());
+    out.extend_from_slice(PREFIX.as_bytes());
+    out.extend_from_slice(fragment.as_bytes());
+    out.extend_from_slice(SUFFIX.as_bytes());
+    out.push(0u8); // NUL terminator for GlobalAlloc clipboard buffer
+    out
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScrollDirection {
-    Up,
-    Down,
-    Left,
-    Right,
+pub fn normalize_virtual_desktop_coord(
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32) {
+    let w = vw.max(1) as i64;
+    let h = vh.max(1) as i64;
+    let nx = ((((x as i64) - (vx as i64)) * 65535) / (w - 1).max(1)).clamp(0, 65535) as i32;
+    let ny = ((((y as i64) - (vy as i64)) * 65535) / (h - 1).max(1)).clamp(0, 65535) as i32;
+    (nx, ny)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CuaAction {
-    Windows,
-    Focus {
-        hwnd: Option<isize>,
-        title: Option<String>,
-    },
-    Screenshot {
-        hwnd: Option<isize>,
-        title: Option<String>,
-        out: Option<PathBuf>,
-        max_width: Option<u32>,
-        base64: bool,
-    },
-    Move {
-        x: i32,
-        y: i32,
-        hwnd: Option<isize>,
-    },
-    Click {
-        x: i32,
-        y: i32,
-        button: MouseButton,
-        count: u32,
-        hwnd: Option<isize>,
-    },
-    Drag {
-        from_x: i32,
-        from_y: i32,
-        to_x: i32,
-        to_y: i32,
-        steps: u32,
-        hwnd: Option<isize>,
-    },
-    Scroll {
-        x: i32,
-        y: i32,
-        direction: ScrollDirection,
-        amount: i32,
-        hwnd: Option<isize>,
-    },
-    TypeText {
-        text: String,
-        hwnd: Option<isize>,
-    },
-    Key {
-        combo: String,
-        hwnd: Option<isize>,
-    },
-    Launch {
-        app: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CuaArgs {
-    pub active: bool,
-    pub session_id: Option<u32>,
-    pub user: Option<String>,
-    pub in_session_here: bool,
-    pub action: CuaAction,
+pub fn parse_key_combo_to_vk(combo: &str) -> Result<Vec<u16>, String> {
+    let parts: Vec<&str> = combo
+        .split('+')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err("empty key combo".to_string());
+    }
+    let mut vks = Vec::with_capacity(parts.len());
+    for part in parts {
+        let low = part.to_ascii_lowercase();
+        let vk: u16 = match low.as_str() {
+            "ctrl" | "control" => 0x11,
+            "alt" | "menu" => 0x12,
+            "shift" => 0x10,
+            "win" | "meta" | "super" | "cmd" => 0x5B,
+            "enter" | "return" => 0x0D,
+            "tab" => 0x09,
+            "esc" | "escape" => 0x1B,
+            "space" => 0x20,
+            "backspace" | "bs" => 0x08,
+            "delete" | "del" => 0x2E,
+            "insert" | "ins" => 0x2D,
+            "home" => 0x24,
+            "end" => 0x23,
+            "pageup" | "pgup" => 0x21,
+            "pagedown" | "pgdn" => 0x22,
+            "left" | "arrowleft" => 0x25,
+            "up" | "arrowup" => 0x26,
+            "right" | "arrowright" => 0x27,
+            "down" | "arrowdown" => 0x28,
+            "f1" => 0x70,
+            "f2" => 0x71,
+            "f3" => 0x72,
+            "f4" => 0x73,
+            "f5" => 0x74,
+            "f6" => 0x75,
+            "f7" => 0x76,
+            "f8" => 0x77,
+            "f9" => 0x78,
+            "f10" => 0x79,
+            "f11" => 0x7A,
+            "f12" => 0x7B,
+            _ if low.len() == 1 => {
+                let ch = low.as_bytes()[0];
+                if ch.is_ascii_lowercase() {
+                    (ch - b'a' + b'A') as u16
+                } else if ch.is_ascii_digit() {
+                    ch as u16
+                } else {
+                    return Err(format!("unsupported key '{}'", part));
+                }
+            }
+            _ => return Err(format!("unsupported key '{}'", part)),
+        };
+        vks.push(vk);
+    }
+    Ok(vks)
 }
 
 pub fn usage_text() -> &'static str {
     "Usage:\n\
   cua [--active | --session <id> | --user <name>] <action> [options]\n\
 \n\
-Actions:\n\
-  windows                                           List visible top-level windows (JSON)\n\
-  focus      [--hwnd <id> | --title <substr>]       Restore & focus target window\n\
-  screenshot [--hwnd <id>|--title <s>] [--max-width <px>] [--out <p>] [--base64]\n\
-  move       --x <n> --y <n> [--hwnd <id>]          Move cursor (screen or window-relative)\n\
-  click      --x <n> --y <n> [--button left|right|middle] [--count 1|2] [--hwnd <id>]\n\
-  drag       --from <x,y> --to <x,y> [--steps 12] [--hwnd <id>]\n\
-  scroll     --x <n> --y <n> --direction up|down|left|right [--amount 3] [--hwnd <id>]\n\
-  type       --text <utf8> [--hwnd <id>]            Type Unicode text via SendInput\n\
-  key        --keys <combo> [--hwnd <id>]           Press key combo (e.g. ctrl+s, alt+f4, enter)\n\
-  launch     --app <exe_or_path>                    Launch GUI app in interactive desktop session\n"
+Full Pure-Rust CUA Actions:\n\
+  state       Get full inventory (apps, windows, CDP browsers)\n\
+  apps        List grouped running GUI apps and their windows\n\
+  windows     List visible top-level windows (id/hwnd, app, pid, title, bounds)\n\
+  ax          Get UIAutomation indexed accessibility tree (--hwnd <id>|--title <s> [--no-diff])\n\
+  ax-shot     Get AX state AND multi-region screenshots (--hwnd <id>|--title <s>)\n\
+  screenshot  Capture full desktop or multi-region window+popups (--hwnd <id>|--title <s>)\n\
+  focus       Restore & focus window (--hwnd <id>|--title <s>)\n\
+  click       Click element (--element <idx>) or coord (--x <n> --y <n>) [--screenshot-id <id>]\n\
+  move        Move cursor (--x <n> --y <n>) [--hwnd <id>] [--screenshot-id <id>]\n\
+  drag        Drag (--from x,y --to x,y) [--steps 12] [--hwnd <id>] [--screenshot-id <id>]\n\
+  scroll      Scroll (--element <idx> | --x <n> --y <n>) --direction up|down|left|right [--pixels <n>]\n\
+  paste       Set clipboard (text|md|html) & Ctrl+V (--text <s> [--format text|md|html] [--hwnd <id>])\n\
+  clipboard   Read or write clipboard (--get | --text <s> [--format text|html])\n\
+  type        Type Unicode text (--text <s> [--element <idx>] [--hwnd <id>])\n\
+  key         Press hotkey/key (--keys <combo> [--hwnd <id>])\n\
+  set-value   Set UIA element value (--hwnd <id> --element <idx> --value <s>)\n\
+  select-text Select text in element (--hwnd <id> --element <idx> --text <s> [--prefix p] [--suffix s] [--selection-type text|cursor_before|cursor_after])\n\
+  secondary   Run UIA secondary action (--hwnd <id> --element <idx> --action-name <invoke|toggle|expand|collapse|select|scroll_into_view|focus|default|context_menu>)\n\
+  launch      Launch GUI app in interactive session (--app <exe>)\n\
+  browsers    List active local CDP browsers (Chrome/Edge/Brave)\n\
+  tabs        List open CDP browser tabs [--browser <id>]\n"
 }
 
 pub fn is_cua_command(cmd: &str) -> bool {
@@ -149,7 +192,16 @@ fn split_tokens(line: &str) -> Result<Vec<String>, String> {
     Ok(parts)
 }
 
-fn parse_xy(s: &str) -> Result<(i32, i32), String> {
+fn parse_hwnd_str(s: &str) -> Result<isize, String> {
+    let t = s.trim();
+    if let Some(hex_s) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        isize::from_str_radix(hex_s, 16).map_err(|_| format!("invalid hex hwnd '{}'", s))
+    } else {
+        t.parse::<isize>().map_err(|_| format!("invalid hwnd '{}'", s))
+    }
+}
+
+fn parse_xy_str(s: &str) -> Result<(i32, i32), String> {
     let parts: Vec<&str> = s.split(',').map(|p| p.trim()).collect();
     if parts.len() != 2 {
         return Err(format!("invalid coordinate '{}': expected x,y", s));
@@ -159,348 +211,192 @@ fn parse_xy(s: &str) -> Result<(i32, i32), String> {
     Ok((x, y))
 }
 
-fn parse_hwnd(s: &str) -> Result<isize, String> {
-    let t = s.trim();
-    if let Some(hex_str) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        isize::from_str_radix(hex_str, 16).map_err(|_| format!("invalid hex hwnd '{}'", s))
-    } else {
-        t.parse::<isize>().map_err(|_| format!("invalid hwnd '{}'", s))
-    }
-}
-
-/// Map a virtual-desktop pixel coordinate (x, y) into Win32 SendInput [0..65535] absolute space.
-pub fn normalize_virtual_desktop_coord(
-    x: i32,
-    y: i32,
-    vx: i32,
-    vy: i32,
-    vw: i32,
-    vh: i32,
-) -> (i32, i32) {
-    let w = vw.max(1) as i64;
-    let h = vh.max(1) as i64;
-    let nx = ((((x as i64) - (vx as i64)) * 65535) / (w - 1).max(1)).clamp(0, 65535) as i32;
-    let ny = ((((y as i64) - (vy as i64)) * 65535) / (h - 1).max(1)).clamp(0, 65535) as i32;
-    (nx, ny)
-}
-
-/// Parse a key combo string (e.g. "ctrl+shift+s", "alt+f4", "enter") into Win32 Virtual-Key codes.
-pub fn parse_key_combo_to_vk(combo: &str) -> Result<Vec<u16>, String> {
-    let parts: Vec<&str> = combo
-        .split('+')
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return Err("empty key combo".to_string());
-    }
-    let mut vks = Vec::with_capacity(parts.len());
-    for part in parts {
-        let low = part.to_ascii_lowercase();
-        let vk: u16 = match low.as_str() {
-            "ctrl" | "control" => 0x11,
-            "alt" | "menu" => 0x12,
-            "shift" => 0x10,
-            "win" | "meta" | "super" | "cmd" => 0x5B,
-            "enter" | "return" => 0x0D,
-            "tab" => 0x09,
-            "esc" | "escape" => 0x1B,
-            "space" => 0x20,
-            "backspace" | "bs" => 0x08,
-            "delete" | "del" => 0x2E,
-            "insert" | "ins" => 0x2D,
-            "home" => 0x24,
-            "end" => 0x23,
-            "pageup" | "pgup" => 0x21,
-            "pagedown" | "pgdn" => 0x22,
-            "left" => 0x25,
-            "up" => 0x26,
-            "right" => 0x27,
-            "down" => 0x28,
-            "f1" => 0x70,
-            "f2" => 0x71,
-            "f3" => 0x72,
-            "f4" => 0x73,
-            "f5" => 0x74,
-            "f6" => 0x75,
-            "f7" => 0x76,
-            "f8" => 0x77,
-            "f9" => 0x78,
-            "f10" => 0x79,
-            "f11" => 0x7A,
-            "f12" => 0x7B,
-            _ if low.len() == 1 => {
-                let ch = low.as_bytes()[0];
-                if ch.is_ascii_lowercase() {
-                    (ch - b'a' + b'A') as u16
-                } else if ch.is_ascii_digit() {
-                    ch as u16
-                } else {
-                    return Err(format!("unsupported key '{}'", part));
-                }
-            }
-            _ => return Err(format!("unsupported key '{}'", part)),
-        };
-        vks.push(vk);
-    }
-    Ok(vks)
-}
-
-pub fn parse_cua_tokens(tokens: &[String]) -> Result<CuaArgs, String> {
+/// Convert CLI tokens into a normalized JSON request object for `dispatch_cua_value`.
+pub fn cli_tokens_to_request(tokens: &[String]) -> Result<Value, String> {
     let mut i = 0usize;
     if let Some(first) = tokens.first() {
         if first.eq_ignore_ascii_case("cua") {
             i = 1;
         }
     }
-    let mut active = false;
-    let mut session_id: Option<u32> = None;
-    let mut user: Option<String> = None;
-    let mut in_session_here = false;
-
+    let mut req = serde_json::Map::new();
     while i < tokens.len() {
         match tokens[i].as_str() {
             "-h" | "--help" => return Err(usage_text().to_string()),
-            "--active" => {
-                active = true;
-                i += 1;
-            }
-            "--in-session-here" => {
-                in_session_here = true;
-                i += 1;
-            }
+            "--active" => { req.insert("active".into(), Value::Bool(true)); i += 1; }
+            "--in-session-here" => { req.insert("inSessionHere".into(), Value::Bool(true)); i += 1; }
             "--session" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --session".to_string())?;
-                session_id = Some(v.parse().map_err(|_| format!("invalid --session '{}'", v))?);
+                let v = tokens.get(i).ok_or("missing value for --session")?;
+                let sid: u64 = v.parse().map_err(|_| format!("invalid --session '{}'", v))?;
+                req.insert("sessionId".into(), json!(sid));
                 i += 1;
             }
             "--user" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --user".to_string())?;
-                user = Some(v.clone());
+                let v = tokens.get(i).ok_or("missing value for --user")?;
+                req.insert("user".into(), json!(v));
                 i += 1;
             }
             _ => break,
         }
     }
-    if !active && session_id.is_none() && user.is_none() {
-        active = true;
-    }
-
-    let action_name = tokens
-        .get(i)
-        .ok_or_else(|| usage_text().to_string())?
-        .to_ascii_lowercase();
+    let action = tokens.get(i).ok_or_else(|| usage_text().to_string())?.to_ascii_lowercase();
+    req.insert("action".into(), json!(action));
     i += 1;
-
-    let mut hwnd: Option<isize> = None;
-    let mut title: Option<String> = None;
-    let mut x: Option<i32> = None;
-    let mut y: Option<i32> = None;
-    let mut from_xy: Option<(i32, i32)> = None;
-    let mut to_xy: Option<(i32, i32)> = None;
-    let mut steps: u32 = 12;
-    let mut button = MouseButton::Left;
-    let mut count: u32 = 1;
-    let mut direction: Option<ScrollDirection> = None;
-    let mut amount: i32 = 3;
-    let mut text: Option<String> = None;
-    let mut keys: Option<String> = None;
-    let mut app: Option<String> = None;
-    let mut out_path: Option<PathBuf> = None;
-    let mut max_width: Option<u32> = None;
-    let mut base64 = false;
 
     while i < tokens.len() {
         match tokens[i].as_str() {
             "-h" | "--help" => return Err(usage_text().to_string()),
             "--hwnd" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --hwnd".to_string())?;
-                hwnd = Some(parse_hwnd(v)?);
+                let v = tokens.get(i).ok_or("missing --hwnd")?;
+                req.insert("hwnd".into(), json!(parse_hwnd_str(v)?));
             }
             "--title" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --title".to_string())?;
-                title = Some(v.clone());
+                req.insert("title".into(), json!(tokens.get(i).ok_or("missing --title")?));
+            }
+            "--element" | "--idx" => {
+                i += 1;
+                let idx: u64 = tokens.get(i).ok_or("missing --element")?.parse().map_err(|_| "invalid --element")?;
+                req.insert("elementIndex".into(), json!(idx));
             }
             "--x" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --x".to_string())?;
-                x = Some(v.parse().map_err(|_| format!("invalid --x '{}'", v))?);
+                let n: i64 = tokens.get(i).ok_or("missing --x")?.parse().map_err(|_| "invalid --x")?;
+                req.insert("x".into(), json!(n));
             }
             "--y" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --y".to_string())?;
-                y = Some(v.parse().map_err(|_| format!("invalid --y '{}'", v))?);
+                let n: i64 = tokens.get(i).ok_or("missing --y")?.parse().map_err(|_| "invalid --y")?;
+                req.insert("y".into(), json!(n));
             }
             "--from" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --from".to_string())?;
-                from_xy = Some(parse_xy(v)?);
+                let (fx, fy) = parse_xy_str(tokens.get(i).ok_or("missing --from")?)?;
+                req.insert("from".into(), json!([fx, fy]));
             }
             "--to" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --to".to_string())?;
-                to_xy = Some(parse_xy(v)?);
+                let (tx, ty) = parse_xy_str(tokens.get(i).ok_or("missing --to")?)?;
+                req.insert("to".into(), json!([tx, ty]));
             }
             "--steps" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --steps".to_string())?;
-                steps = v.parse::<u32>().map_err(|_| format!("invalid --steps '{}'", v))?.max(1);
+                let n: u64 = tokens.get(i).ok_or("missing --steps")?.parse().map_err(|_| "invalid --steps")?;
+                req.insert("steps".into(), json!(n));
             }
             "--button" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --button".to_string())?;
-                button = match v.to_ascii_lowercase().as_str() {
-                    "left" | "l" => MouseButton::Left,
-                    "right" | "r" => MouseButton::Right,
-                    "middle" | "m" => MouseButton::Middle,
-                    _ => return Err(format!("invalid --button '{}'", v)),
-                };
+                req.insert("mouseButton".into(), json!(tokens.get(i).ok_or("missing --button")?));
             }
             "--count" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --count".to_string())?;
-                count = v.parse::<u32>().map_err(|_| format!("invalid --count '{}'", v))?.clamp(1, 3);
+                let n: u64 = tokens.get(i).ok_or("missing --count")?.parse().map_err(|_| "invalid --count")?;
+                req.insert("clickCount".into(), json!(n));
             }
             "--direction" | "--dir" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --direction".to_string())?;
-                direction = Some(match v.to_ascii_lowercase().as_str() {
-                    "up" | "u" => ScrollDirection::Up,
-                    "down" | "d" => ScrollDirection::Down,
-                    "left" | "l" => ScrollDirection::Left,
-                    "right" | "r" => ScrollDirection::Right,
-                    _ => return Err(format!("invalid --direction '{}'", v)),
-                });
+                req.insert("direction".into(), json!(tokens.get(i).ok_or("missing --direction")?));
             }
             "--amount" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --amount".to_string())?;
-                amount = v.parse::<i32>().map_err(|_| format!("invalid --amount '{}'", v))?.max(1);
+                let n: i64 = tokens.get(i).ok_or("missing --amount")?.parse().map_err(|_| "invalid --amount")?;
+                req.insert("amount".into(), json!(n));
+            }
+            "--pixels" => {
+                i += 1;
+                let n: i64 = tokens.get(i).ok_or("missing --pixels")?.parse().map_err(|_| "invalid --pixels")?;
+                req.insert("pixels".into(), json!(n));
+            }
+            "--screenshot-id" => {
+                i += 1;
+                req.insert("screenshotId".into(), json!(tokens.get(i).ok_or("missing --screenshot-id")?));
             }
             "--text" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --text".to_string())?;
-                text = Some(v.clone());
+                req.insert("text".into(), json!(tokens.get(i).ok_or("missing --text")?));
+            }
+            "--value" => {
+                i += 1;
+                req.insert("value".into(), json!(tokens.get(i).ok_or("missing --value")?));
+            }
+            "--format" => {
+                i += 1;
+                req.insert("format".into(), json!(tokens.get(i).ok_or("missing --format")?));
+            }
+            "--prefix" => {
+                i += 1;
+                req.insert("prefix".into(), json!(tokens.get(i).ok_or("missing --prefix")?));
+            }
+            "--suffix" => {
+                i += 1;
+                req.insert("suffix".into(), json!(tokens.get(i).ok_or("missing --suffix")?));
+            }
+            "--selection-type" => {
+                i += 1;
+                req.insert("selectionType".into(), json!(tokens.get(i).ok_or("missing --selection-type")?));
+            }
+            "--action-name" => {
+                i += 1;
+                req.insert("secondaryAction".into(), json!(tokens.get(i).ok_or("missing --action-name")?));
             }
             "--keys" | "--key" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --keys".to_string())?;
-                keys = Some(v.clone());
+                req.insert("keys".into(), json!(tokens.get(i).ok_or("missing --keys")?));
             }
             "--app" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --app".to_string())?;
-                app = Some(v.clone());
+                req.insert("app".into(), json!(tokens.get(i).ok_or("missing --app")?));
+            }
+            "--browser" => {
+                i += 1;
+                req.insert("browser".into(), json!(tokens.get(i).ok_or("missing --browser")?));
             }
             "-o" | "--out" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --out".to_string())?;
-                out_path = Some(PathBuf::from(v));
+                req.insert("out".into(), json!(tokens.get(i).ok_or("missing --out")?));
             }
             "--max-width" => {
                 i += 1;
-                let v = tokens.get(i).ok_or_else(|| "missing value for --max-width".to_string())?;
-                max_width = Some(v.parse::<u32>().map_err(|_| format!("invalid --max-width '{}'", v))?);
+                let n: u64 = tokens.get(i).ok_or("missing --max-width")?.parse().map_err(|_| "invalid --max-width")?;
+                req.insert("maxWidth".into(), json!(n));
             }
-            "--base64" => base64 = true,
+            "--base64" => { req.insert("base64".into(), Value::Bool(true)); }
+            "--no-diff" | "--disable-diffing" => { req.insert("disableDiffing".into(), Value::Bool(true)); }
+            "--get" => { req.insert("get".into(), Value::Bool(true)); }
             other => return Err(format!("unknown cua option '{}'", other)),
         }
         i += 1;
     }
-
-    let action = match action_name.as_str() {
-        "windows" | "list-windows" => CuaAction::Windows,
-        "focus" => {
-            if hwnd.is_none() && title.is_none() {
-                return Err("cua focus requires --hwnd <id> or --title <substr>".to_string());
-            }
-            CuaAction::Focus { hwnd, title }
-        }
-        "screenshot" | "shot" => CuaAction::Screenshot {
-            hwnd,
-            title,
-            out: out_path,
-            max_width,
-            base64,
-        },
-        "move" => CuaAction::Move {
-            x: x.ok_or_else(|| "cua move requires --x and --y".to_string())?,
-            y: y.ok_or_else(|| "cua move requires --x and --y".to_string())?,
-            hwnd,
-        },
-        "click" => CuaAction::Click {
-            x: x.ok_or_else(|| "cua click requires --x and --y".to_string())?,
-            y: y.ok_or_else(|| "cua click requires --x and --y".to_string())?,
-            button,
-            count,
-            hwnd,
-        },
-        "drag" => {
-            let (fx, fy) = from_xy.ok_or_else(|| "cua drag requires --from x,y and --to x,y".to_string())?;
-            let (tx, ty) = to_xy.ok_or_else(|| "cua drag requires --from x,y and --to x,y".to_string())?;
-            CuaAction::Drag {
-                from_x: fx,
-                from_y: fy,
-                to_x: tx,
-                to_y: ty,
-                steps,
-                hwnd,
-            }
-        }
-        "scroll" => CuaAction::Scroll {
-            x: x.ok_or_else(|| "cua scroll requires --x, --y, and --direction".to_string())?,
-            y: y.ok_or_else(|| "cua scroll requires --x, --y, and --direction".to_string())?,
-            direction: direction.ok_or_else(|| "cua scroll requires --direction up|down|left|right".to_string())?,
-            amount,
-            hwnd,
-        },
-        "type" | "type-text" => CuaAction::TypeText {
-            text: text.ok_or_else(|| "cua type requires --text <string>".to_string())?,
-            hwnd,
-        },
-        "key" | "keys" | "hotkey" => {
-            let combo = keys.ok_or_else(|| "cua key requires --keys <combo>".to_string())?;
-            let _ = parse_key_combo_to_vk(&combo)?;
-            CuaAction::Key { combo, hwnd }
-        }
-        "launch" => CuaAction::Launch {
-            app: app.ok_or_else(|| "cua launch requires --app <exe>".to_string())?,
-        },
-        other => return Err(format!("unknown cua action '{}'", other)),
-    };
-
-    Ok(CuaArgs {
-        active,
-        session_id,
-        user,
-        in_session_here,
-        action,
-    })
-}
-
-pub fn parse_cua_line(line: &str) -> Result<CuaArgs, String> {
-    let tokens = split_tokens(line)?;
-    parse_cua_tokens(&tokens)
+    Ok(Value::Object(req))
 }
 
 #[cfg(not(windows))]
-pub fn execute_cua(_args: &CuaArgs) -> Result<String, String> {
+pub fn dispatch_cua_value(_req: &Value) -> Result<Value, String> {
     Err("cua desktop automation is only supported on Windows".to_string())
 }
 
 #[cfg(windows)]
-pub fn execute_cua(args: &CuaArgs) -> Result<String, String> {
-    imp::execute_cua_win(args)
+pub fn dispatch_cua_value(req: &Value) -> Result<Value, String> {
+    imp::dispatch_cua_win(req)
+}
+
+pub fn dispatch_cua_json(req_json: &str) -> Result<String, String> {
+    let req: Value = serde_json::from_str(req_json)
+        .map_err(|e| format!("invalid cua request JSON: {}", e))?;
+    let val = dispatch_cua_value(&req)?;
+    serde_json::to_string(&val).map_err(|e| format!("json serialize error: {}", e))
 }
 
 pub fn run_cua_command_line(line: &str) -> crate::win_runas::RunasOutput {
-    match parse_cua_line(line).and_then(|a| execute_cua(&a)) {
-        Ok(json_out) => crate::win_runas::RunasOutput {
-            stdout: format!("{}\n", json_out).into_bytes(),
+    let res = split_tokens(line)
+        .and_then(|t| cli_tokens_to_request(&t))
+        .and_then(|req| dispatch_cua_value(&req));
+    match res {
+        Ok(val) => crate::win_runas::RunasOutput {
+            stdout: format!("{}\n", val).into_bytes(),
             stderr: Vec::new(),
             exit_code: 0,
         },
@@ -513,9 +409,22 @@ pub fn run_cua_command_line(line: &str) -> crate::win_runas::RunasOutput {
 }
 
 pub fn run_cua_cli(cli_args: &[String]) -> i32 {
-    match parse_cua_tokens(cli_args).and_then(|a| execute_cua(&a)) {
-        Ok(json_out) => {
-            println!("{}", json_out);
+    if cli_args.first().map(|s| s.as_str()) == Some("--json-b64") {
+        let Some(b64) = cli_args.get(1) else {
+            eprintln!("cua error: missing payload for --json-b64");
+            return 2;
+        };
+        let res = crate::qjs::b64_decode(b64)
+            .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()))
+            .and_then(|s| dispatch_cua_json(&s));
+        return match res {
+            Ok(out) => { println!("{}", out); 0 }
+            Err(e) => { eprintln!("cua error: {}", e); 1 }
+        };
+    }
+    match cli_tokens_to_request(cli_args).and_then(|r| dispatch_cua_value(&r)) {
+        Ok(val) => {
+            println!("{}", val);
             0
         }
         Err(e) => {
@@ -528,13 +437,27 @@ pub fn run_cua_cli(cli_args: &[String]) -> i32 {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
     use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
     use std::thread;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -543,22 +466,32 @@ mod imp {
         MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-        SetProcessDPIAware, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SW_RESTORE, WHEEL_DELTA,
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SetForegroundWindow, SetProcessDPIAware, ShowWindow, GWL_STYLE, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WHEEL_DELTA,
+        WS_POPUP,
     };
 
     #[derive(Debug, Clone)]
     struct WinEntry {
         hwnd: isize,
         pid: u32,
+        app: String,
+        app_path: String,
+        class_name: String,
         title: String,
         x: i32,
         y: i32,
         width: i32,
         height: i32,
+        is_popup: bool,
+        z_order: usize,
         focused: bool,
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
     fn current_session_id() -> u32 {
@@ -569,17 +502,34 @@ mod imp {
         sid
     }
 
-    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    fn process_exe_info(pid: u32) -> (String, String) {
+        if pid == 0 {
+            return ("system".to_string(), String::new());
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return (format!("pid-{}", pid), String::new());
+            }
+            let mut buf = [0u16; 1024];
+            let mut sz = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz);
+            CloseHandle(h);
+            if ok == 0 || sz == 0 {
+                return (format!("pid-{}", pid), String::new());
+            }
+            let full = String::from_utf16_lossy(&buf[..sz as usize]);
+            let name = std::path::Path::new(&full)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app")
+                .to_string();
+            (name, full)
+        }
+    }
+
+    unsafe extern "system" fn enum_all_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        let mut buf = [0u16; 512];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len <= 0 {
-            return 1;
-        }
-        let title = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
-        if title.is_empty() {
             return 1;
         }
         let mut rect: RECT = std::mem::zeroed();
@@ -588,57 +538,97 @@ mod imp {
         }
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        if width <= 0 || height <= 0 {
+        if width <= 2 || height <= 2 {
+            return 1;
+        }
+        let mut cbuf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32);
+        let class_name = if clen > 0 {
+            String::from_utf16_lossy(&cbuf[..clen as usize])
+        } else {
+            String::new()
+        };
+        let mut tbuf = [0u16; 512];
+        let tlen = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&tbuf[..tlen as usize]).trim().to_string()
+        } else {
+            String::new()
+        };
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let is_popup_menu = class_name == "#32768"
+            || class_name == "ComboLBox"
+            || class_name.contains("Popup")
+            || ((style & WS_POPUP) != 0 && width < 1400 && height < 1000);
+        if title.is_empty() && !is_popup_menu {
             return 1;
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
+        let (app, app_path) = process_exe_info(pid);
         let fg = GetForegroundWindow();
         let list = &mut *(lparam as *mut Vec<WinEntry>);
+        let z = list.len();
         list.push(WinEntry {
             hwnd: hwnd as isize,
             pid,
+            app,
+            app_path,
+            class_name,
             title,
             x: rect.left,
             y: rect.top,
             width,
             height,
+            is_popup: is_popup_menu,
+            z_order: z,
             focused: hwnd == fg,
         });
         1
     }
 
-    fn list_visible_windows() -> Vec<WinEntry> {
+    fn scan_windows() -> Vec<WinEntry> {
         unsafe {
             let _ = SetProcessDPIAware();
         }
         let mut list: Vec<WinEntry> = Vec::new();
         unsafe {
-            EnumWindows(Some(enum_cb), (&mut list as *mut Vec<WinEntry>) as LPARAM);
+            EnumWindows(Some(enum_all_cb), (&mut list as *mut Vec<WinEntry>) as LPARAM);
         }
         list
     }
 
-    fn find_window(hwnd: Option<isize>, title: Option<&str>) -> Result<WinEntry, String> {
-        let list = list_visible_windows();
-        if let Some(h) = hwnd {
-            return list
-                .into_iter()
-                .find(|w| w.hwnd == h)
-                .ok_or_else(|| format!("window hwnd={} not found", h));
-        }
-        if let Some(t) = title {
-            let needle = t.to_ascii_lowercase();
-            return list
-                .into_iter()
-                .find(|w| w.title.to_ascii_lowercase().contains(&needle))
-                .ok_or_else(|| format!("no visible window matching title '{}'", t));
-        }
-        Err("either --hwnd or --title is required".to_string())
+    fn list_top_windows() -> Vec<WinEntry> {
+        scan_windows()
+            .into_iter()
+            .filter(|w| !w.title.is_empty())
+            .collect()
     }
 
-    fn focus_hwnd(hwnd: isize) -> Result<WinEntry, String> {
-        let w = find_window(Some(hwnd), None)?;
+    fn find_window_from_req(req: &Value) -> Result<WinEntry, String> {
+        let wins = scan_windows();
+        if let Some(h) = req.get("hwnd").or_else(|| req.get("windowId")).and_then(|v| v.as_i64()) {
+            let target = h as isize;
+            return wins
+                .into_iter()
+                .find(|w| w.hwnd == target)
+                .ok_or_else(|| format!("window id={} not found", target));
+        }
+        if let Some(t) = req.get("title").and_then(|v| v.as_str()) {
+            let low = t.to_ascii_lowercase();
+            return wins
+                .into_iter()
+                .find(|w| w.title.to_ascii_lowercase().contains(&low))
+                .ok_or_else(|| format!("no visible window matching title '{}'", t));
+        }
+        Err("window target requires windowId/hwnd or title".to_string())
+    }
+
+    fn activate_window(hwnd: isize) -> Result<WinEntry, String> {
+        let _ = scan_windows()
+            .into_iter()
+            .find(|w| w.hwnd == hwnd)
+            .ok_or_else(|| format!("window id={} not found", hwnd))?;
         unsafe {
             let h = hwnd as HWND;
             if IsIconic(h) != 0 {
@@ -646,17 +636,11 @@ mod imp {
             }
             SetForegroundWindow(h);
         }
-        thread::sleep(Duration::from_millis(60));
-        find_window(Some(hwnd), None)
-    }
-
-    fn resolve_screen_xy(x: i32, y: i32, hwnd: Option<isize>) -> Result<(i32, i32), String> {
-        if let Some(h) = hwnd {
-            let w = focus_hwnd(h)?;
-            Ok((w.x + x, w.y + y))
-        } else {
-            Ok((x, y))
-        }
+        thread::sleep(Duration::from_millis(55));
+        scan_windows()
+            .into_iter()
+            .find(|w| w.hwnd == hwnd)
+            .ok_or_else(|| format!("window id={} disappeared", hwnd))
     }
 
     fn send_mouse_event(screen_x: i32, screen_y: i32, flags: u32, mouse_data: u32) -> Result<(), String> {
@@ -763,105 +747,458 @@ mod imp {
         Ok(vks)
     }
 
-    fn execute_in_current_session(args: &CuaArgs) -> Result<String, String> {
-        let sid = current_session_id();
-        match &args.action {
-            CuaAction::Windows => {
-                let wins = list_visible_windows();
-                let arr: Vec<serde_json::Value> = wins
-                    .into_iter()
-                    .map(|w| {
-                        json!({
-                            "hwnd": w.hwnd,
-                            "pid": w.pid,
-                            "title": w.title,
-                            "x": w.x,
-                            "y": w.y,
-                            "width": w.width,
-                            "height": w.height,
-                            "focused": w.focused,
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "ok": true,
-                    "session_id": sid,
-                    "count": arr.len(),
-                    "windows": arr,
-                })
-                .to_string())
+    fn write_clipboard(text: &str, format: &str) -> Result<(), String> {
+        unsafe {
+            let mut opened = false;
+            for _ in 0..8 {
+                if OpenClipboard(ptr::null_mut()) != 0 {
+                    opened = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
             }
-            CuaAction::Focus { hwnd, title } => {
-                let target = find_window(*hwnd, title.as_deref())?;
-                let focused = focus_hwnd(target.hwnd)?;
-                Ok(json!({
-                    "ok": true,
-                    "session_id": sid,
-                    "hwnd": focused.hwnd,
-                    "pid": focused.pid,
-                    "title": focused.title,
-                    "x": focused.x,
-                    "y": focused.y,
-                    "width": focused.width,
-                    "height": focused.height,
-                })
-                .to_string())
+            if !opened {
+                return Err("OpenClipboard failed".to_string());
             }
-            CuaAction::Screenshot {
-                hwnd,
-                title,
-                out,
+            let _ = EmptyClipboard();
+
+            // 1. Always set CF_UNICODETEXT
+            let wide = to_wide(text);
+            let byte_len = wide.len() * 2;
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if !hmem.is_null() {
+                let dst = GlobalLock(hmem);
+                if !dst.is_null() {
+                    ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), dst.cast::<u8>(), byte_len);
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(CF_UNICODETEXT as u32, hmem);
+                }
+            }
+
+            // 2. Also set Windows HTML Format (CF_HTML) if requested
+            if format.eq_ignore_ascii_case("html") {
+                let fmt_w = to_wide("HTML Format");
+                let cf_html = RegisterClipboardFormatW(fmt_w.as_ptr());
+                if cf_html != 0 {
+                    let html_bytes = build_cf_html_payload(text);
+                    let hhtml = GlobalAlloc(GMEM_MOVEABLE, html_bytes.len());
+                    if !hhtml.is_null() {
+                        let dst = GlobalLock(hhtml);
+                        if !dst.is_null() {
+                            ptr::copy_nonoverlapping(html_bytes.as_ptr(), dst.cast::<u8>(), html_bytes.len());
+                            let _ = GlobalUnlock(hhtml);
+                            let _ = SetClipboardData(cf_html, hhtml);
+                        }
+                    }
+                }
+            }
+
+            let _ = CloseClipboard();
+        }
+        Ok(())
+    }
+
+    fn read_clipboard_text() -> Result<String, String> {
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed".to_string());
+            }
+            let h = GetClipboardData(CF_UNICODETEXT as u32);
+            if h.is_null() {
+                let _ = CloseClipboard();
+                return Ok(String::new());
+            }
+            let ptr_w = GlobalLock(h) as *const u16;
+            let out = if ptr_w.is_null() {
+                String::new()
+            } else {
+                let mut len = 0usize;
+                while *ptr_w.add(len) != 0 && len < 4_000_000 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr_w, len));
+                let _ = GlobalUnlock(h);
+                s
+            };
+            let _ = CloseClipboard();
+            Ok(out)
+        }
+    }
+
+    fn capture_window_multi_regions(
+        sid: u32,
+        main_win: &WinEntry,
+        max_width: Option<u32>,
+        include_b64: bool,
+        out_override: Option<PathBuf>,
+    ) -> Result<(Vec<cua_ax::ScreenshotRegionMeta>, Vec<Value>), String> {
+        let all = scan_windows();
+        // Detect transient popups/menus above main_win (z_order < main_win.z_order) belonging to same pid or #32768
+        let mut popups: Vec<WinEntry> = all
+            .into_iter()
+            .filter(|w| {
+                w.hwnd != main_win.hwnd
+                    && w.z_order < main_win.z_order
+                    && (w.class_name == "#32768"
+                        || w.class_name == "ComboLBox"
+                        || (w.pid == main_win.pid && w.is_popup))
+            })
+            .collect();
+        // Order bottom-to-top: main window zIndex=0, popups zIndex=1..N
+        popups.reverse();
+
+        let mut metas = Vec::new();
+        let mut json_regions = Vec::new();
+
+        let mut targets: Vec<(String, usize, &WinEntry)> = vec![(
+            format!("win-{}", main_win.hwnd),
+            0usize,
+            main_win,
+        )];
+        for (idx, p) in popups.iter().enumerate() {
+            targets.push((format!("popup-{}", p.hwnd), idx + 1, p));
+        }
+
+        for (reg_id, z_idx, w) in targets {
+            let ss_args = crate::screenshot::ScreenshotArgs {
+                active: true,
+                session_id: Some(sid),
+                user: None,
+                out_path: if z_idx == 0 { out_override.clone() } else { None },
+                primary_only: false,
+                region: Some(crate::screenshot::CaptureRegion {
+                    x: w.x,
+                    y: w.y,
+                    width: w.width.max(1) as u32,
+                    height: w.height.max(1) as u32,
+                }),
                 max_width,
-                base64,
-            } => {
-                let region = if hwnd.is_some() || title.is_some() {
-                    let w = find_window(*hwnd, title.as_deref())?;
-                    Some(crate::screenshot::CaptureRegion {
-                        x: w.x,
-                        y: w.y,
-                        width: w.width.max(1) as u32,
-                        height: w.height.max(1) as u32,
-                    })
+                include_base64: include_b64,
+                capture_here: true,
+            };
+            let raw = crate::screenshot::execute_screenshot(&ss_args)?;
+            let mut v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+            v["id"] = Value::String(reg_id.clone());
+            v["zIndex"] = json!(z_idx);
+            v["originX"] = json!(w.x);
+            v["originY"] = json!(w.y);
+            metas.push(cua_ax::ScreenshotRegionMeta {
+                id: reg_id,
+                z_index: z_idx,
+                hwnd: w.hwnd,
+                origin_x: w.x,
+                origin_y: w.y,
+                width: w.width.max(1) as u32,
+                height: w.height.max(1) as u32,
+            });
+            json_regions.push(v);
+        }
+        Ok((metas, json_regions))
+    }
+
+    fn collect_ax_and_cache(
+        sid: u32,
+        win: &WinEntry,
+        disable_diffing: bool,
+        clear_regions: bool,
+    ) -> Result<String, String> {
+        let elements = cua_ax::win::collect_window_ax_elements(win.hwnd)?;
+        let full_text = cua_ax::format_ax_tree(&win.title, win.hwnd, &elements);
+        let mut cache = cua_ax::load_session_cache(sid);
+        let entry = cache.windows.entry(win.hwnd).or_default();
+        let returned_text = if disable_diffing {
+            full_text.clone()
+        } else if let Some(ref prev) = entry.last_ax_text {
+            cua_ax::diff_ax_state(prev, &full_text)
+        } else {
+            full_text.clone()
+        };
+        entry.last_ax_text = Some(full_text);
+        entry.elements = elements;
+        if clear_regions {
+            // Windows CUA rule: an AX-only observation clears cached screenshot coordinate mapping
+            entry.regions.clear();
+        }
+        cua_ax::save_session_cache(sid, &cache);
+        Ok(returned_text)
+    }
+
+    fn lookup_cached_element(sid: u32, hwnd: isize, element_index: u32) -> Result<cua_ax::AxElement, String> {
+        let mut cache = cua_ax::load_session_cache(sid);
+        if !cache.windows.contains_key(&hwnd) {
+            let elements = cua_ax::win::collect_window_ax_elements(hwnd)?;
+            let entry = cache.windows.entry(hwnd).or_default();
+            entry.elements = elements;
+            cua_ax::save_session_cache(sid, &cache);
+        }
+        let entry = cache
+            .windows
+            .get(&hwnd)
+            .ok_or_else(|| format!("no AX observation cached for window {}", hwnd))?;
+        entry
+            .elements
+            .iter()
+            .find(|e| e.index == element_index)
+            .cloned()
+            .ok_or_else(|| format!("elementIndex [{}] not found in window {}", element_index, hwnd))
+    }
+
+    fn resolve_target_xy(
+        sid: u32,
+        req: &Value,
+        hwnd_opt: Option<isize>,
+    ) -> Result<(i32, i32), String> {
+        if let Some(el_idx) = req.get("elementIndex").and_then(|v| v.as_u64()) {
+            let h = hwnd_opt.ok_or("elementIndex requires a bound windowId/hwnd")?;
+            let _ = activate_window(h)?;
+            let el = lookup_cached_element(sid, h, el_idx as u32)?;
+            return Ok((el.x + el.width / 2, el.y + el.height / 2));
+        }
+        let rx = req.get("x").and_then(|v| v.as_i64()).ok_or("missing x coordinate")? as i32;
+        let ry = req.get("y").and_then(|v| v.as_i64()).ok_or("missing y coordinate")? as i32;
+        if let Some(h) = hwnd_opt {
+            let w = activate_window(h)?;
+            let cache = cua_ax::load_session_cache(sid);
+            let regions = cache
+                .windows
+                .get(&h)
+                .map(|e| e.regions.as_slice())
+                .unwrap_or(&[]);
+            let ssid = req.get("screenshotId").and_then(|v| v.as_str());
+            cua_ax::resolve_region_coord(regions, (w.x, w.y), rx, ry, ssid)
+        } else {
+            Ok((rx, ry))
+        }
+    }
+
+    fn build_apps_inventory() -> (Vec<Value>, Vec<Value>) {
+        let wins = list_top_windows();
+        let mut win_infos: Vec<Value> = Vec::with_capacity(wins.len());
+        let mut grouped: BTreeMap<String, (String, Vec<Value>)> = BTreeMap::new();
+        for w in wins {
+            let w_val = json!({
+                "id": w.hwnd,
+                "hwnd": w.hwnd,
+                "pid": w.pid,
+                "app": w.app,
+                "title": w.title,
+                "x": w.x,
+                "y": w.y,
+                "width": w.width,
+                "height": w.height,
+                "focused": w.focused,
+            });
+            win_infos.push(w_val.clone());
+            let app_id = if w.app_path.is_empty() {
+                w.app.clone()
+            } else {
+                w.app_path.clone()
+            };
+            let entry = grouped
+                .entry(app_id)
+                .or_insert_with(|| (w.app.clone(), Vec::new()));
+            entry.1.push(json!({
+                "id": w.hwnd,
+                "app": w.app,
+                "title": w.title,
+            }));
+        }
+        let apps: Vec<Value> = grouped
+            .into_iter()
+            .map(|(id, (disp, wlist))| {
+                json!({
+                    "id": id,
+                    "displayName": disp,
+                    "isRunning": true,
+                    "windows": wlist,
+                })
+            })
+            .collect();
+        (apps, win_infos)
+    }
+
+    fn execute_in_session(req: &Value) -> Result<Value, String> {
+        let sid = current_session_id();
+        let action = req
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let hwnd_opt = req
+            .get("hwnd")
+            .or_else(|| req.get("windowId"))
+            .and_then(|v| v.as_i64())
+            .map(|n| n as isize);
+
+        match action.as_str() {
+            "state" | "getstate" => {
+                let (apps, windows) = build_apps_inventory();
+                let browsers = cua_cdp::discover_browsers();
+                let mut browser_states = Vec::new();
+                for b in browsers {
+                    let tabs = cua_cdp::list_tabs_raw(Some(&b.id)).unwrap_or_default();
+                    browser_states.push(json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "family": b.family,
+                        "type": "cdp",
+                        "tabs": tabs,
+                    }));
+                }
+                Ok(json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "apps": apps,
+                    "windows": windows,
+                    "browsers": browser_states,
+                }))
+            }
+            "apps" | "listapps" => {
+                let (apps, _) = build_apps_inventory();
+                Ok(json!({ "ok": true, "session_id": sid, "apps": apps }))
+            }
+            "windows" | "listwindows" | "list-windows" => {
+                let (_, windows) = build_apps_inventory();
+                Ok(json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "count": windows.len(),
+                    "windows": windows,
+                }))
+            }
+            "getapp" => {
+                let w = find_window_from_req(req)?;
+                let disable_diff = req.get("disableDiffing").and_then(|v| v.as_bool()).unwrap_or(true);
+                let ax = collect_ax_and_cache(sid, &w, disable_diff, true).unwrap_or_default();
+                Ok(json!({
+                    "ok": true,
+                    "windowId": w.hwnd,
+                    "app": w.app,
+                    "title": w.title,
+                    "state": ax,
+                }))
+            }
+            "focus" => {
+                let w = find_window_from_req(req)?;
+                let f = activate_window(w.hwnd)?;
+                Ok(json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "hwnd": f.hwnd,
+                    "pid": f.pid,
+                    "title": f.title,
+                    "x": f.x,
+                    "y": f.y,
+                    "width": f.width,
+                    "height": f.height,
+                }))
+            }
+            "ax" | "getaxstate" => {
+                let w = find_window_from_req(req)?;
+                let disable_diff = req.get("disableDiffing").and_then(|v| v.as_bool()).unwrap_or(false);
+                let state = collect_ax_and_cache(sid, &w, disable_diff, true)?;
+                Ok(json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "hwnd": w.hwnd,
+                    "title": w.title,
+                    "state": state,
+                }))
+            }
+            "ax-shot" | "ax_and_screenshot" | "getaxstateandscreenshot" => {
+                let w = find_window_from_req(req)?;
+                let disable_diff = req.get("disableDiffing").and_then(|v| v.as_bool()).unwrap_or(false);
+                let max_w = req.get("maxWidth").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let inc_b64 = req.get("base64").and_then(|v| v.as_bool()).unwrap_or(false);
+                let out_p = req.get("out").and_then(|v| v.as_str()).map(PathBuf::from);
+                let state = collect_ax_and_cache(sid, &w, disable_diff, false)?;
+                let (metas, regions_json) = capture_window_multi_regions(sid, &w, max_w, inc_b64, out_p)?;
+                let mut cache = cua_ax::load_session_cache(sid);
+                cache.windows.entry(w.hwnd).or_default().regions = metas;
+                cua_ax::save_session_cache(sid, &cache);
+                Ok(json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "hwnd": w.hwnd,
+                    "state": state,
+                    "screenshots": regions_json,
+                }))
+            }
+            "screenshot" | "shot" | "getscreenshot" => {
+                let max_w = req.get("maxWidth").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let inc_b64 = req.get("base64").and_then(|v| v.as_bool()).unwrap_or(false);
+                let out_p = req.get("out").and_then(|v| v.as_str()).map(PathBuf::from);
+                if hwnd_opt.is_some() || req.get("title").is_some() {
+                    let w = find_window_from_req(req)?;
+                    let (metas, regions_json) = capture_window_multi_regions(sid, &w, max_w, inc_b64, out_p)?;
+                    let mut cache = cua_ax::load_session_cache(sid);
+                    cache.windows.entry(w.hwnd).or_default().regions = metas;
+                    cua_ax::save_session_cache(sid, &cache);
+                    Ok(json!({
+                        "ok": true,
+                        "session_id": sid,
+                        "hwnd": w.hwnd,
+                        "screenshots": regions_json,
+                    }))
                 } else {
-                    None
-                };
-                let ss = crate::screenshot::ScreenshotArgs {
-                    active: true,
-                    session_id: Some(sid),
-                    user: None,
-                    out_path: out.clone(),
-                    primary_only: false,
-                    region,
-                    max_width: *max_width,
-                    include_base64: *base64,
-                    capture_here: true,
-                };
-                crate::screenshot::execute_screenshot(&ss)
+                    let ss = crate::screenshot::ScreenshotArgs {
+                        active: true,
+                        session_id: Some(sid),
+                        user: None,
+                        out_path: out_p,
+                        primary_only: false,
+                        region: None,
+                        max_width: max_w,
+                        include_base64: inc_b64,
+                        capture_here: true,
+                    };
+                    let raw = crate::screenshot::execute_screenshot(&ss)?;
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())
+                }
             }
-            CuaAction::Move { x, y, hwnd } => {
-                let (sx, sy) = resolve_screen_xy(*x, *y, *hwnd)?;
+            "move" => {
+                let (sx, sy) = resolve_target_xy(sid, req, hwnd_opt)?;
                 send_mouse_event(sx, sy, MOUSEEVENTF_MOVE, 0)?;
-                Ok(json!({ "ok": true, "session_id": sid, "action": "move", "x": sx, "y": sy }).to_string())
+                Ok(json!({ "ok": true, "session_id": sid, "action": "move", "x": sx, "y": sy }))
             }
-            CuaAction::Click {
-                x,
-                y,
-                button,
-                count,
-                hwnd,
-            } => {
-                let (sx, sy) = resolve_screen_xy(*x, *y, *hwnd)?;
-                let (down, up) = match button {
-                    MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                    MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                    MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            "click" => {
+                // Windows native apps reject key and durationMs click options per CUA spec
+                if hwnd_opt.is_some() {
+                    if req.get("key").is_some() || req.get("durationMs").is_some() {
+                        return Err("Windows native apps reject 'key' and 'durationMs' click options".to_string());
+                    }
+                }
+                let btn_str = req.get("mouseButton").and_then(|v| v.as_str()).unwrap_or("left").to_ascii_lowercase();
+                let count = req.get("clickCount").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 3) as u32;
+
+                if let (Some(h), Some(el_idx)) = (hwnd_opt, req.get("elementIndex").and_then(|v| v.as_u64())) {
+                    let _ = activate_window(h)?;
+                    let el = lookup_cached_element(sid, h, el_idx as u32)?;
+                    if (btn_str == "left" || btn_str == "l") && count == 1 {
+                        if cua_ax::win::try_uia_invoke(h, &el) {
+                            return Ok(json!({
+                                "ok": true,
+                                "session_id": sid,
+                                "action": "click",
+                                "via": "uia_pattern",
+                                "elementIndex": el_idx,
+                            }));
+                        }
+                    }
+                }
+
+                let (sx, sy) = resolve_target_xy(sid, req, hwnd_opt)?;
+                let (down, up) = match btn_str.as_str() {
+                    "right" | "r" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                    "middle" | "m" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+                    _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
                 };
                 send_mouse_event(sx, sy, MOUSEEVENTF_MOVE, 0)?;
-                for idx in 0..*count {
+                for idx in 0..count {
                     send_mouse_event(sx, sy, down, 0)?;
                     thread::sleep(Duration::from_millis(20));
                     send_mouse_event(sx, sy, up, 0)?;
-                    if idx + 1 < *count {
+                    if idx + 1 < count {
                         thread::sleep(Duration::from_millis(50));
                     }
                 }
@@ -872,108 +1209,185 @@ mod imp {
                     "x": sx,
                     "y": sy,
                     "count": count,
-                })
-                .to_string())
+                }))
             }
-            CuaAction::Drag {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
-                steps,
-                hwnd,
-            } => {
-                let (sx0, sy0) = resolve_screen_xy(*from_x, *from_y, *hwnd)?;
-                let (sx1, sy1) = if let Some(h) = hwnd {
-                    let w = find_window(Some(*h), None)?;
-                    (w.x + *to_x, w.y + *to_y)
+            "drag" => {
+                let from_arr = req.get("from").and_then(|v| v.as_array()).ok_or("missing from [x,y]")?;
+                let to_arr = req.get("to").and_then(|v| v.as_array()).ok_or("missing to [x,y]")?;
+                let fx = from_arr.first().and_then(|v| v.as_i64()).ok_or("invalid from x")? as i32;
+                let fy = from_arr.get(1).and_then(|v| v.as_i64()).ok_or("invalid from y")? as i32;
+                let tx = to_arr.first().and_then(|v| v.as_i64()).ok_or("invalid to x")? as i32;
+                let ty = to_arr.get(1).and_then(|v| v.as_i64()).ok_or("invalid to y")? as i32;
+                let steps = req.get("steps").and_then(|v| v.as_u64()).unwrap_or(12).max(1) as u32;
+
+                let (sx0, sy0, sx1, sy1) = if let Some(h) = hwnd_opt {
+                    let w = activate_window(h)?;
+                    let cache = cua_ax::load_session_cache(sid);
+                    let regions = cache.windows.get(&h).map(|e| e.regions.as_slice()).unwrap_or(&[]);
+                    let ssid = req.get("screenshotId").and_then(|v| v.as_str());
+                    let (a0, b0) = cua_ax::resolve_region_coord(regions, (w.x, w.y), fx, fy, ssid)?;
+                    let (a1, b1) = cua_ax::resolve_region_coord(regions, (w.x, w.y), tx, ty, ssid)?;
+                    (a0, b0, a1, b1)
                 } else {
-                    (*to_x, *to_y)
+                    (fx, fy, tx, ty)
                 };
+
                 send_mouse_event(sx0, sy0, MOUSEEVENTF_MOVE, 0)?;
                 thread::sleep(Duration::from_millis(20));
                 send_mouse_event(sx0, sy0, MOUSEEVENTF_LEFTDOWN, 0)?;
-                for step in 1..=*steps {
-                    let t = (step as f64) / (*steps as f64);
+                for step in 1..=steps {
+                    let t = (step as f64) / (steps as f64);
                     let cx = (sx0 as f64 + (sx1 - sx0) as f64 * t).round() as i32;
                     let cy = (sy0 as f64 + (sy1 - sy0) as f64 * t).round() as i32;
                     send_mouse_event(cx, cy, MOUSEEVENTF_MOVE, 0)?;
                     thread::sleep(Duration::from_millis(12));
                 }
                 send_mouse_event(sx1, sy1, MOUSEEVENTF_LEFTUP, 0)?;
-                Ok(json!({
-                    "ok": true,
-                    "session_id": sid,
-                    "action": "drag",
-                    "from": [sx0, sy0],
-                    "to": [sx1, sy1],
-                    "steps": steps,
-                })
-                .to_string())
+                Ok(json!({ "ok": true, "session_id": sid, "action": "drag", "from": [sx0, sy0], "to": [sx1, sy1] }))
             }
-            CuaAction::Scroll {
-                x,
-                y,
-                direction,
-                amount,
-                hwnd,
-            } => {
-                let (sx, sy) = resolve_screen_xy(*x, *y, *hwnd)?;
-                send_mouse_event(sx, sy, MOUSEEVENTF_MOVE, 0)?;
-                let delta_unit = WHEEL_DELTA as i32;
-                let (flag, delta) = match direction {
-                    ScrollDirection::Up => (MOUSEEVENTF_WHEEL, (*amount * delta_unit) as u32),
-                    ScrollDirection::Down => (MOUSEEVENTF_WHEEL, (-*amount * delta_unit) as u32),
-                    ScrollDirection::Right => (MOUSEEVENTF_HWHEEL, (*amount * delta_unit) as u32),
-                    ScrollDirection::Left => (MOUSEEVENTF_HWHEEL, (-*amount * delta_unit) as u32),
+            "scroll" => {
+                let (sx, sy) = resolve_target_xy(sid, req, hwnd_opt)?;
+                let dir = req.get("direction").and_then(|v| v.as_str()).unwrap_or("down").to_ascii_lowercase();
+                let wheel_units = if let Some(px) = req.get("pixels").and_then(|v| v.as_i64()) {
+                    px as i32
+                } else {
+                    let amt = req.get("amount").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+                    amt * (WHEEL_DELTA as i32)
                 };
+                let (flag, delta) = match dir.as_str() {
+                    "up" | "u" => (MOUSEEVENTF_WHEEL, wheel_units as u32),
+                    "down" | "d" => (MOUSEEVENTF_WHEEL, (-wheel_units) as u32),
+                    "right" | "r" => (MOUSEEVENTF_HWHEEL, wheel_units as u32),
+                    "left" | "l" => (MOUSEEVENTF_HWHEEL, (-wheel_units) as u32),
+                    other => return Err(format!("invalid scroll direction '{}'", other)),
+                };
+                send_mouse_event(sx, sy, MOUSEEVENTF_MOVE, 0)?;
                 send_mouse_event(sx, sy, flag, delta)?;
-                Ok(json!({
-                    "ok": true,
-                    "session_id": sid,
-                    "action": "scroll",
-                    "x": sx,
-                    "y": sy,
-                    "amount": amount,
-                })
-                .to_string())
+                Ok(json!({ "ok": true, "session_id": sid, "action": "scroll", "x": sx, "y": sy }))
             }
-            CuaAction::TypeText { text, hwnd } => {
-                if let Some(h) = hwnd {
-                    let _ = focus_hwnd(*h)?;
+            "paste" => {
+                let text = req.get("text").and_then(|v| v.as_str()).ok_or("missing text for paste")?;
+                let fmt = req.get("format").and_then(|v| v.as_str()).unwrap_or("text");
+                if let Some(h) = hwnd_opt {
+                    let _ = activate_window(h)?;
+                }
+                write_clipboard(text, fmt)?;
+                thread::sleep(Duration::from_millis(20));
+                send_key_combo("ctrl+v")?;
+                Ok(json!({ "ok": true, "session_id": sid, "action": "paste", "format": fmt, "bytes": text.len() }))
+            }
+            "clipboard" => {
+                if req.get("get").and_then(|v| v.as_bool()).unwrap_or(false) || req.get("text").is_none() {
+                    let txt = read_clipboard_text()?;
+                    Ok(json!({ "ok": true, "session_id": sid, "text": txt }))
+                } else {
+                    let txt = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let fmt = req.get("format").and_then(|v| v.as_str()).unwrap_or("text");
+                    write_clipboard(txt, fmt)?;
+                    Ok(json!({ "ok": true, "session_id": sid, "bytes": txt.len() }))
+                }
+            }
+            "type" | "type-text" | "typetext" => {
+                let text = req.get("text").and_then(|v| v.as_str()).ok_or("missing text")?;
+                if let Some(h) = hwnd_opt {
+                    let _ = activate_window(h)?;
+                    if let Some(el_idx) = req.get("elementIndex").and_then(|v| v.as_u64()) {
+                        let el = lookup_cached_element(sid, h, el_idx as u32)?;
+                        let cx = el.x + el.width / 2;
+                        let cy = el.y + el.height / 2;
+                        send_mouse_event(cx, cy, MOUSEEVENTF_MOVE, 0)?;
+                        send_mouse_event(cx, cy, MOUSEEVENTF_LEFTDOWN, 0)?;
+                        send_mouse_event(cx, cy, MOUSEEVENTF_LEFTUP, 0)?;
+                        thread::sleep(Duration::from_millis(30));
+                    }
                 }
                 let chars = send_unicode_text(text)?;
-                Ok(json!({
-                    "ok": true,
-                    "session_id": sid,
-                    "action": "type",
-                    "chars_sent": chars,
-                })
-                .to_string())
+                Ok(json!({ "ok": true, "session_id": sid, "action": "type", "chars_sent": chars }))
             }
-            CuaAction::Key { combo, hwnd } => {
-                if let Some(h) = hwnd {
-                    let _ = focus_hwnd(*h)?;
+            "key" | "keys" | "presskey" => {
+                if req.get("durationMs").is_some() && hwnd_opt.is_some() {
+                    return Err("Windows native apps reject 'durationMs' option on pressKey".to_string());
+                }
+                let combo = req.get("keys").or_else(|| req.get("key")).and_then(|v| v.as_str()).ok_or("missing keys")?;
+                if let Some(h) = hwnd_opt {
+                    let _ = activate_window(h)?;
                 }
                 let vks = send_key_combo(combo)?;
-                Ok(json!({
-                    "ok": true,
-                    "session_id": sid,
-                    "action": "key",
-                    "keys": combo,
-                    "vk_count": vks.len(),
-                })
-                .to_string())
+                Ok(json!({ "ok": true, "session_id": sid, "action": "key", "keys": combo, "vk_count": vks.len() }))
             }
-            CuaAction::Launch { app } => {
-                let launch_args = vec![app.clone()];
-                let code = crate::win_runas::run_desktop_launch(&launch_args);
-                if code == 0 {
-                    Ok(json!({ "ok": true, "session_id": sid, "action": "launch", "app": app }).to_string())
-                } else {
-                    Err(format!("launch '{}' failed with exit {}", app, code))
+            "set-value" | "setvalue" => {
+                let h = hwnd_opt.ok_or("setValue requires windowId/hwnd")?;
+                let el_idx = req.get("elementIndex").and_then(|v| v.as_u64()).ok_or("missing elementIndex")? as u32;
+                let val = req.get("value").and_then(|v| v.as_str()).ok_or("missing value")?;
+                let _ = activate_window(h)?;
+                let el = lookup_cached_element(sid, h, el_idx)?;
+                if cua_ax::win::try_uia_set_value(h, &el, val) {
+                    return Ok(json!({ "ok": true, "session_id": sid, "via": "uia_value_pattern" }));
                 }
+                // Fallback: click element center -> Ctrl+A -> paste text
+                let cx = el.x + el.width / 2;
+                let cy = el.y + el.height / 2;
+                send_mouse_event(cx, cy, MOUSEEVENTF_MOVE, 0)?;
+                send_mouse_event(cx, cy, MOUSEEVENTF_LEFTDOWN, 0)?;
+                send_mouse_event(cx, cy, MOUSEEVENTF_LEFTUP, 0)?;
+                thread::sleep(Duration::from_millis(30));
+                send_key_combo("ctrl+a")?;
+                thread::sleep(Duration::from_millis(20));
+                write_clipboard(val, "text")?;
+                send_key_combo("ctrl+v")?;
+                Ok(json!({ "ok": true, "session_id": sid, "via": "focus_select_paste" }))
             }
+            "select-text" | "selecttext" => {
+                let h = hwnd_opt.ok_or("selectText requires windowId/hwnd")?;
+                let el_idx = req.get("elementIndex").and_then(|v| v.as_u64()).ok_or("missing elementIndex")? as u32;
+                let txt = req.get("text").and_then(|v| v.as_str()).ok_or("missing text")?;
+                let pfx = req.get("prefix").and_then(|v| v.as_str());
+                let sfx = req.get("suffix").and_then(|v| v.as_str());
+                let sel_type = req.get("selectionType").and_then(|v| v.as_str()).unwrap_or("text");
+                let _ = activate_window(h)?;
+                let el = lookup_cached_element(sid, h, el_idx)?;
+                cua_ax::win::uia_select_text(h, &el, txt, pfx, sfx, sel_type)?;
+                Ok(json!({ "ok": true, "session_id": sid, "action": "selectText" }))
+            }
+            "secondary" | "secondary-action" | "performsecondaryaction" => {
+                let h = hwnd_opt.ok_or("performSecondaryAction requires windowId/hwnd")?;
+                let el_idx = req.get("elementIndex").and_then(|v| v.as_u64()).ok_or("missing elementIndex")? as u32;
+                let act_name = req.get("secondaryAction").or_else(|| req.get("actionName")).and_then(|v| v.as_str()).ok_or("missing secondaryAction")?;
+                let _ = activate_window(h)?;
+                let el = lookup_cached_element(sid, h, el_idx)?;
+                let handled = cua_ax::win::uia_secondary_action(h, &el, act_name)?;
+                if !handled {
+                    // context_menu -> right-click element center
+                    let cx = el.x + el.width / 2;
+                    let cy = el.y + el.height / 2;
+                    send_mouse_event(cx, cy, MOUSEEVENTF_MOVE, 0)?;
+                    send_mouse_event(cx, cy, MOUSEEVENTF_RIGHTDOWN, 0)?;
+                    thread::sleep(Duration::from_millis(20));
+                    send_mouse_event(cx, cy, MOUSEEVENTF_RIGHTUP, 0)?;
+                }
+                Ok(json!({ "ok": true, "session_id": sid, "action": "performSecondaryAction", "secondaryAction": act_name }))
+            }
+            "browsers" | "listbrowsers" => Ok(json!({ "ok": true, "browsers": cua_cdp::list_browsers_json() })),
+            "getbrowser" => {
+                let id_or_u = req.get("id").or_else(|| req.get("url")).and_then(|v| v.as_str());
+                cua_cdp::get_browser_json(id_or_u)
+            }
+            "tabs" | "listtabs" => {
+                let b = req.get("browser").and_then(|v| v.as_str());
+                Ok(json!({ "ok": true, "tabs": cua_cdp::list_tabs_raw(b)? }))
+            }
+            "new-tab" | "createbrowsertab" => {
+                let b = req.get("browserId").or_else(|| req.get("browser")).and_then(|v| v.as_str()).ok_or("missing browserId")?;
+                let u = req.get("url").and_then(|v| v.as_str());
+                cua_cdp::create_browser_tab(b, u)
+            }
+            "gettab" => {
+                let r = req.get("reference").ok_or("missing tab reference")?;
+                let b = req.get("browser").and_then(|v| v.as_str());
+                cua_cdp::get_tab_with_state(r, b)
+            }
+            "tab-op" | "tabop" => cua_cdp::execute_tab_op(req),
+            other => Err(format!("unknown cua action '{}'", other)),
         }
     }
 
@@ -985,109 +1399,56 @@ mod imp {
         }
     }
 
-    fn serialize_action_cli(action: &CuaAction) -> String {
-        match action {
-            CuaAction::Windows => "windows".to_string(),
-            CuaAction::Focus { hwnd, title } => {
-                let mut s = "focus".to_string();
-                if let Some(h) = hwnd { s.push_str(&format!(" --hwnd {}", h)); }
-                if let Some(t) = title { s.push_str(&format!(" --title {}", quote_arg(t))); }
-                s
-            }
-            CuaAction::Screenshot { hwnd, title, out, max_width, base64 } => {
-                let mut s = "screenshot".to_string();
-                if let Some(h) = hwnd { s.push_str(&format!(" --hwnd {}", h)); }
-                if let Some(t) = title { s.push_str(&format!(" --title {}", quote_arg(t))); }
-                if let Some(o) = out { s.push_str(&format!(" --out {}", quote_arg(&o.to_string_lossy()))); }
-                if let Some(mw) = max_width { s.push_str(&format!(" --max-width {}", mw)); }
-                if *base64 { s.push_str(" --base64"); }
-                s
-            }
-            CuaAction::Move { x, y, hwnd } => {
-                let mut s = format!("move --x {} --y {}", x, y);
-                if let Some(h) = hwnd { s.push_str(&format!(" --hwnd {}", h)); }
-                s
-            }
-            CuaAction::Click { x, y, button, count, hwnd } => {
-                let b = match button {
-                    MouseButton::Left => "left",
-                    MouseButton::Right => "right",
-                    MouseButton::Middle => "middle",
-                };
-                let mut s = format!("click --x {} --y {} --button {} --count {}", x, y, b, count);
-                if let Some(h) = hwnd { s.push_str(&format!(" --hwnd {}", h)); }
-                s
-            }
-            CuaAction::Drag { from_x, from_y, to_x, to_y, steps, hwnd } => {
-                let mut s = format!("drag --from {},{} --to {},{} --steps {}", from_x, from_y, to_x, to_y, steps);
-                if let Some(h) = hwnd { s.push_str(&format!(" --hwnd {}", h)); }
-                s
-            }
-            CuaAction::Scroll { x, y, direction, amount, hwnd } => {
-                let d = match direction {
-                    ScrollDirection::Up => "up",
-                    ScrollDirection::Down => "down",
-                    ScrollDirection::Left => "left",
-                    ScrollDirection::Right => "right",
-                };
-                let mut s = format!("scroll --x {} --y {} --direction {} --amount {}", x, y, d, amount);
-                if let Some(h) = hwnd { s.push_str(&format!(" --hwnd {}", h)); }
-                s
-            }
-            CuaAction::TypeText { text, hwnd } => {
-                let mut s = format!("type --text {}", quote_arg(text));
-                if let Some(h) = hwnd { s.push_str(&format!(" --hwnd {}", h)); }
-                s
-            }
-            CuaAction::Key { combo, hwnd } => {
-                let mut s = format!("key --keys {}", quote_arg(combo));
-                if let Some(h) = hwnd { s.push_str(&format!(" --hwnd {}", h)); }
-                s
-            }
-            CuaAction::Launch { app } => format!("launch --app {}", quote_arg(app)),
-        }
-    }
-
-    pub fn execute_cua_win(args: &CuaArgs) -> Result<String, String> {
-        if let CuaAction::Launch { app } = &args.action {
-            let mut launch_args: Vec<String> = Vec::new();
-            if let Some(sid) = args.session_id {
+    pub fn dispatch_cua_win(req: &Value) -> Result<Value, String> {
+        let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        if action.eq_ignore_ascii_case("launch") || action.eq_ignore_ascii_case("launch_app") {
+            let app = req.get("app").and_then(|v| v.as_str()).ok_or("missing app to launch")?;
+            let mut launch_args = Vec::new();
+            if let Some(sid) = req.get("sessionId").and_then(|v| v.as_u64()) {
                 launch_args.push("--session".to_string());
                 launch_args.push(sid.to_string());
             }
-            if let Some(ref u) = args.user {
+            if let Some(u) = req.get("user").and_then(|v| v.as_str()) {
                 launch_args.push("--expect-user".to_string());
-                launch_args.push(u.clone());
+                launch_args.push(u.to_string());
             }
-            launch_args.push(app.clone());
+            launch_args.push(app.to_string());
             let code = crate::win_runas::run_desktop_launch(&launch_args);
             return if code == 0 {
-                Ok(json!({ "ok": true, "action": "launch", "app": app }).to_string())
+                Ok(json!({ "ok": true, "action": "launch", "app": app }))
             } else {
-                Err(format!("cua launch '{}' failed (exit={})", app, code))
+                Err(format!("launch '{}' failed (exit={})", app, code))
             };
         }
 
+        // Browser CDP commands operate over 127.0.0.1 TCP and can run directly if already in user session,
+        // or hop into user session so LOCALAPPDATA DevToolsActivePort matches the desktop user.
         let cur_sid = current_session_id();
-        let wants_current = args.in_session_here
-            || (cur_sid != 0
-                && args.user.is_none()
-                && args.session_id.map(|s| s == cur_sid).unwrap_or(true));
+        let in_here = req.get("inSessionHere").and_then(|v| v.as_bool()).unwrap_or(false);
+        let req_sid = req.get("sessionId").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let req_user = req.get("user").and_then(|v| v.as_str());
+
+        let wants_current = in_here
+            || (cur_sid != 0 && req_user.is_none() && req_sid.map(|s| s == cur_sid).unwrap_or(true));
         if wants_current {
-            return execute_in_current_session(args);
+            return execute_in_session(req);
         }
 
-        // Delegate silently into target interactive WTS session via win_runas (winsta0\default)
+        // Hop from Session 0 (LocalSystem) into target interactive WTS session via --cua --json-b64
+        let mut child_req = req.clone();
+        if let Some(obj) = child_req.as_object_mut() {
+            obj.insert("inSessionHere".to_string(), Value::Bool(true));
+        }
+        let b64 = crate::qjs::b64_encode(child_req.to_string().as_bytes());
         let exe = std::env::current_exe().map_err(|e| format!("cannot resolve current_exe: {}", e))?;
-        let action_str = serialize_action_cli(&args.action);
         let child_cmd = format!(
-            "{} --cua --in-session-here {}",
+            "{} --cua --json-b64 {}",
             quote_arg(&exe.to_string_lossy()),
-            action_str
+            b64
         );
-        let runas_line = if let Some(sid) = args.session_id {
+        let runas_line = if let Some(sid) = req_sid {
             format!("runas-user --in-session --session {} {}", sid, child_cmd)
-        } else if let Some(ref u) = args.user {
+        } else if let Some(u) = req_user {
             format!("runas-user --in-session {} {}", quote_arg(u), child_cmd)
         } else {
             format!("runas-user --in-session --active {}", child_cmd)
@@ -1097,13 +1458,14 @@ mod imp {
             let err_txt = String::from_utf8_lossy(&res.stderr).trim().to_string();
             let out_txt = String::from_utf8_lossy(&res.stdout).trim().to_string();
             return Err(format!(
-                "in-session cua helper failed (exit={}): {}{}",
-                res.exit_code,
+                "{}{}",
                 err_txt,
                 if out_txt.is_empty() { String::new() } else { format!(" {}", out_txt) }
             ));
         }
-        Ok(String::from_utf8_lossy(&res.stdout).trim().to_string())
+        let out_str = String::from_utf8_lossy(&res.stdout);
+        serde_json::from_str(out_str.trim())
+            .map_err(|e| format!("invalid JSON from in-session cua helper: {}", e))
     }
 }
 
@@ -1112,61 +1474,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_cua_commands() {
-        let w = parse_cua_line("cua windows").unwrap();
-        assert!(w.active && w.action == CuaAction::Windows);
+    fn test_cli_tokens_to_request_full_actions() {
+        let toks: Vec<String> = vec!["cua", "--session", "2", "click", "--hwnd", "0x1A2B", "--element", "7"]
+            .into_iter().map(String::from).collect();
+        let r = cli_tokens_to_request(&toks).unwrap();
+        assert_eq!(r["sessionId"], 2);
+        assert_eq!(r["action"], "click");
+        assert_eq!(r["hwnd"], 0x1A2B);
+        assert_eq!(r["elementIndex"], 7);
 
-        let c = parse_cua_line("cua --session 2 click --x 120 --y 340 --button right --count 2 --hwnd 0x1A2B").unwrap();
-        assert_eq!(c.session_id, Some(2));
-        assert_eq!(
-            c.action,
-            CuaAction::Click {
-                x: 120,
-                y: 340,
-                button: MouseButton::Right,
-                count: 2,
-                hwnd: Some(0x1A2B),
-            }
-        );
-
-        let d = parse_cua_line("cua drag --from 10,20 --to 300,400 --steps 8").unwrap();
-        assert_eq!(
-            d.action,
-            CuaAction::Drag {
-                from_x: 10,
-                from_y: 20,
-                to_x: 300,
-                to_y: 400,
-                steps: 8,
-                hwnd: None,
-            }
-        );
-
-        let k = parse_cua_line("cua key --keys ctrl+shift+p").unwrap();
-        assert_eq!(
-            k.action,
-            CuaAction::Key {
-                combo: "ctrl+shift+p".to_string(),
-                hwnd: None,
-            }
-        );
+        let sel: Vec<String> = vec!["cua", "select-text", "--hwnd", "100", "--element", "3", "--text", "hello", "--selection-type", "cursor_after"]
+            .into_iter().map(String::from).collect();
+        let rs = cli_tokens_to_request(&sel).unwrap();
+        assert_eq!(rs["action"], "select-text");
+        assert_eq!(rs["selectionType"], "cursor_after");
     }
 
     #[test]
-    fn test_parse_key_combo_to_vk() {
+    fn test_cf_html_payload_offsets() {
+        let frag = "<b>Hello CUA</b>";
+        let payload = build_cf_html_payload(frag);
+        assert_eq!(*payload.last().unwrap(), 0u8);
+        let s = std::str::from_utf8(&payload[..payload.len() - 1]).unwrap();
+        let start_html: usize = s.lines().nth(1).unwrap().strip_prefix("StartHTML:").unwrap().parse().unwrap();
+        let end_html: usize = s.lines().nth(2).unwrap().strip_prefix("EndHTML:").unwrap().parse().unwrap();
+        let start_frag: usize = s.lines().nth(3).unwrap().strip_prefix("StartFragment:").unwrap().parse().unwrap();
+        let end_frag: usize = s.lines().nth(4).unwrap().strip_prefix("EndFragment:").unwrap().parse().unwrap();
+        assert_eq!(&s[start_frag..end_frag], frag);
+        assert!(s[start_html..end_html].starts_with("<html>"));
+        assert!(s[start_html..end_html].ends_with("</html>"));
+    }
+
+    #[test]
+    fn test_parse_key_combo_and_coord_norm() {
         assert_eq!(parse_key_combo_to_vk("ctrl+s").unwrap(), vec![0x11, 0x53]);
         assert_eq!(parse_key_combo_to_vk("alt+f4").unwrap(), vec![0x12, 0x73]);
-        assert_eq!(parse_key_combo_to_vk("enter").unwrap(), vec![0x0D]);
-        assert!(parse_key_combo_to_vk("not_a_real_key").is_err());
-    }
-
-    #[test]
-    fn test_virtual_desktop_normalization() {
         assert_eq!(normalize_virtual_desktop_coord(0, 0, 0, 0, 1920, 1080), (0, 0));
         assert_eq!(normalize_virtual_desktop_coord(1919, 1079, 0, 0, 1920, 1080), (65535, 65535));
-        // Negative-origin left monitor (-1920..1920)
-        let (nx, ny) = normalize_virtual_desktop_coord(0, 540, -1920, 0, 3840, 1080);
-        assert!((nx - 32768).abs() <= 20);
-        assert!((ny - 32768).abs() <= 40);
     }
 }

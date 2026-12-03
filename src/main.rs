@@ -1,6 +1,8 @@
 mod account;
 mod agent;
 mod cua;
+mod cua_ax;
+mod cua_cdp;
 mod dbx;
 mod exec;
 mod hot_upgrade;
@@ -90,6 +92,13 @@ fn main() {
             "-V" | "--version" => {
                 println!("{}", agent::SERVER_VERSION);
                 return;
+            }
+            "--cua-repl" => {
+                let code_str = args.get(i + 1).cloned().unwrap_or_default();
+                match qjs::eval_cua_repl_persistent(&code_str, false) {
+                    Ok(out) => { println!("{}", out); process::exit(0); }
+                    Err(e) => { eprintln!("cua-repl error: {}", e); process::exit(1); }
+                }
             }
             "--cua" => {
                 let code = cua::run_cua_cli(&args[i + 1..]);
