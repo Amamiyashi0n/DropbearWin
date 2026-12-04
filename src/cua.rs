@@ -781,11 +781,38 @@ mod imp {
             .find(|w| w.hwnd == hwnd)
             .ok_or_else(|| format!("window id={} not found", hwnd))?;
         unsafe {
+            use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SwitchToThisWindow};
             let h = hwnd as HWND;
             if IsIconic(h) != 0 {
                 ShowWindow(h, SW_RESTORE);
+                thread::sleep(Duration::from_millis(35));
             }
-            SetForegroundWindow(h);
+            let cur_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, ptr::null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(h, ptr::null_mut());
+            let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+            if GetForegroundWindow() != h {
+                SwitchToThisWindow(h, 1);
+                let _ = SetForegroundWindow(h);
+            }
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
         }
         thread::sleep(Duration::from_millis(55));
         scan_windows()
