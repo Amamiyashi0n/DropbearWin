@@ -377,7 +377,7 @@ mod imp {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible,
+        EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible,
         SetProcessDPIAware, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
@@ -440,6 +440,11 @@ mod imp {
         let w = r.right - r.left;
         let h = r.bottom - r.top;
         if w <= 4 || h <= 4 || r.left <= -20000 || r.top <= -20000 {
+            return 1;
+        }
+        let mut cbuf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32);
+        if clen > 0 && crate::cua_overlay::is_cua_overlay_class(&String::from_utf16_lossy(&cbuf[..clen as usize])) {
             return 1;
         }
         let vec = &mut *(lparam as *mut Vec<VisWin>);
@@ -545,6 +550,8 @@ mod imp {
                     }
                 }
             } else {
+                let cap_sid = current_session_id();
+                crate::cua_overlay::client::notify_capture_visibility(cap_sid, false);
                 if !screen_dc.is_null() {
                     if BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY | CAPTUREBLT) != 0 {
                         let s = std::slice::from_raw_parts(bits_ptr, byte_len);
@@ -553,6 +560,7 @@ mod imp {
                         }
                     }
                 }
+                crate::cua_overlay::client::notify_capture_visibility(cap_sid, true);
                 // Automatic fallback for minimized/suppressed RDP sessions:
                 // composite all visible top-level windows back-to-front via PrintWindow!
                 if !captured {

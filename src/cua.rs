@@ -505,6 +505,7 @@ pub fn cli_tokens_to_request(tokens: &[String]) -> Result<Value, String> {
             "--base64" => { req.insert("base64".into(), Value::Bool(true)); }
             "--no-diff" | "--disable-diffing" => { req.insert("disableDiffing".into(), Value::Bool(true)); }
             "--get" => { req.insert("get".into(), Value::Bool(true)); }
+            "--stop" => { req.insert("stop".into(), Value::Bool(true)); }
             other => return Err(format!("unknown cua option '{}'", other)),
         }
         i += 1;
@@ -687,6 +688,9 @@ mod imp {
         } else {
             String::new()
         };
+        if crate::cua_overlay::is_cua_overlay_class(&class_name) {
+            return 1;
+        }
         let mut tbuf = [0u16; 512];
         let tlen = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
         let title = if tlen > 0 {
@@ -821,8 +825,34 @@ mod imp {
             .ok_or_else(|| format!("window id={} disappeared", hwnd))
     }
 
+    fn overlay_sync_win(sid: u32, w: &WinEntry) -> Result<(), String> {
+        crate::cua_overlay::client::ensure_overlay(sid, Some(w.hwnd), Some(&w.title))
+    }
+
+    fn overlay_glide_to(sid: u32, sx: i32, sy: i32, hwnd_opt: Option<isize>) -> Result<(), String> {
+        let title_str = hwnd_opt.and_then(|h| scan_windows().into_iter().find(|w| w.hwnd == h).map(|w| w.title));
+        crate::cua_overlay::client::ensure_overlay(sid, hwnd_opt, title_str.as_deref())?;
+        let mut wait_glide = false;
+        unsafe {
+            use windows_sys::Win32::Foundation::POINT;
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+            let mut pt = POINT { x: sx, y: sy };
+            if GetCursorPos(&mut pt) != 0 {
+                let dx = (sx - pt.x) as i64;
+                let dy = (sy - pt.y) as i64;
+                if dx * dx + dy * dy > 60 * 60 {
+                    wait_glide = true;
+                }
+            }
+        }
+        crate::cua_overlay::client::notify_move(sid, sx, sy, hwnd_opt, title_str.as_deref(), wait_glide);
+        Ok(())
+    }
+
     fn send_mouse_event(screen_x: i32, screen_y: i32, flags: u32, mouse_data: u32) -> Result<(), String> {
         unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+            let _ = SetCursorPos(screen_x, screen_y);
             let _ = SetProcessDPIAware();
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -1252,6 +1282,7 @@ mod imp {
             "getapp" => {
                 cua_ax::wait_post_action_settle(sid);
                 let w = find_window_from_req(req)?;
+                let _ = overlay_sync_win(sid, &w);
                 let ax = collect_ax_and_cache(sid, &w, true, true).unwrap_or_default();
                 Ok(json!({
                     "ok": true,
@@ -1264,6 +1295,7 @@ mod imp {
             "focus" => {
                 let w = find_window_from_req(req)?;
                 let f = activate_window(w.hwnd)?;
+                overlay_sync_win(sid, &f)?;
                 cua_ax::record_mutation(sid);
                 Ok(json!({
                     "ok": true,
@@ -1346,6 +1378,7 @@ mod imp {
             }
             "move" => {
                 let (sx, sy) = resolve_target_xy(sid, req, hwnd_opt)?;
+                overlay_glide_to(sid, sx, sy, hwnd_opt)?;
                 send_mouse_event(sx, sy, MOUSEEVENTF_MOVE, 0)?;
                 cua_ax::record_mutation(sid);
                 Ok(json!({ "ok": true, "session_id": sid, "action": "move", "x": sx, "y": sy }))
@@ -1364,7 +1397,13 @@ mod imp {
                     let _ = activate_window(h)?;
                     let el = lookup_cached_element(sid, h, el_idx as u32)?;
                     if (btn_str == "left" || btn_str == "l") && count == 1 {
+                        let cx = el.x + el.width / 2;
+                        let cy = el.y + el.height / 2;
+                        overlay_glide_to(sid, cx, cy, Some(h))?;
                         if cua_ax::win::try_uia_invoke(h, &el) {
+                            crate::cua_overlay::client::notify_press(sid, cx, cy);
+                            thread::sleep(Duration::from_millis(35));
+                            crate::cua_overlay::client::notify_release(sid, cx, cy);
                             return Ok(json!({
                                 "ok": true,
                                 "session_id": sid,
@@ -1382,11 +1421,14 @@ mod imp {
                     "middle" | "m" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
                     _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
                 };
+                overlay_glide_to(sid, sx, sy, hwnd_opt)?;
                 send_mouse_event(sx, sy, MOUSEEVENTF_MOVE, 0)?;
                 for idx in 0..count {
+                    crate::cua_overlay::client::notify_press(sid, sx, sy);
                     send_mouse_event(sx, sy, down, 0)?;
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(Duration::from_millis(24));
                     send_mouse_event(sx, sy, up, 0)?;
+                    crate::cua_overlay::client::notify_release(sid, sx, sy);
                     if idx + 1 < count {
                         thread::sleep(Duration::from_millis(50));
                     }
@@ -1422,17 +1464,21 @@ mod imp {
                     (fx, fy, tx, ty)
                 };
 
+                overlay_glide_to(sid, sx0, sy0, hwnd_opt)?;
                 send_mouse_event(sx0, sy0, MOUSEEVENTF_MOVE, 0)?;
                 thread::sleep(Duration::from_millis(20));
+                crate::cua_overlay::client::notify_press(sid, sx0, sy0);
                 send_mouse_event(sx0, sy0, MOUSEEVENTF_LEFTDOWN, 0)?;
                 for step in 1..=steps {
                     let t = (step as f64) / (steps as f64);
                     let cx = (sx0 as f64 + (sx1 - sx0) as f64 * t).round() as i32;
                     let cy = (sy0 as f64 + (sy1 - sy0) as f64 * t).round() as i32;
+                    let _ = crate::cua_overlay::client::send_udp(sid, &json!({ "cmd": "drag_to", "x": cx, "y": cy }));
                     send_mouse_event(cx, cy, MOUSEEVENTF_MOVE, 0)?;
-                    thread::sleep(Duration::from_millis(12));
+                    thread::sleep(Duration::from_millis(14));
                 }
                 send_mouse_event(sx1, sy1, MOUSEEVENTF_LEFTUP, 0)?;
+                crate::cua_overlay::client::notify_release(sid, sx1, sy1);
                 Ok(json!({ "ok": true, "session_id": sid, "action": "drag", "from": [sx0, sy0], "to": [sx1, sy1] }))
             }
             "scroll" => {
@@ -1462,6 +1508,8 @@ mod imp {
                     "left" | "l" => (MOUSEEVENTF_HWHEEL, (-wheel_units) as u32),
                     other => return Err(format!("invalid scroll direction '{}'", other)),
                 };
+                overlay_glide_to(sid, sx, sy, hwnd_opt)?;
+                crate::cua_overlay::client::notify_ripple(sid, sx, sy);
                 send_mouse_event(sx, sy, MOUSEEVENTF_MOVE, 0)?;
                 send_mouse_event(sx, sy, flag, delta)?;
                 cua_ax::record_mutation(sid);
@@ -1517,7 +1565,13 @@ mod imp {
                 }
                 let combo = req.get("keys").or_else(|| req.get("key")).and_then(|v| v.as_str()).ok_or("missing keys")?;
                 if let Some(h) = hwnd_opt {
-                    let _ = activate_window(h)?;
+                    let f = activate_window(h)?;
+                    overlay_sync_win(sid, &f)?;
+                } else {
+                    crate::cua_overlay::client::ensure_overlay(sid, None, None)?;
+                }
+                if parse_key_combo_to_vk(combo).map(|v| v.contains(&0x1Bu16)).unwrap_or(false) {
+                    crate::cua_overlay::client::notify_suppress_esc(sid, 550);
                 }
                 let vks = send_key_combo(combo)?;
                 cua_ax::record_mutation(sid);
@@ -1527,8 +1581,13 @@ mod imp {
                 let h = hwnd_opt.ok_or("setValue requires windowId/hwnd")?;
                 let el_idx = req.get("elementIndex").and_then(|v| v.as_u64()).ok_or("missing elementIndex")? as u32;
                 let val = req.get("value").and_then(|v| v.as_str()).ok_or("missing value")?;
-                let _ = activate_window(h)?;
+                let f = activate_window(h)?;
+                overlay_sync_win(sid, &f)?;
                 let el = lookup_cached_element(sid, h, el_idx)?;
+                let cx_v = el.x + el.width / 2;
+                let cy_v = el.y + el.height / 2;
+                overlay_glide_to(sid, cx_v, cy_v, Some(h))?;
+                crate::cua_overlay::client::notify_ripple(sid, cx_v, cy_v);
                 if cua_ax::win::try_uia_set_value(h, &el, val) {
                     cua_ax::record_mutation(sid);
                     return Ok(json!({ "ok": true, "session_id": sid, "via": "uia_value_pattern" }));
@@ -1556,7 +1615,12 @@ mod imp {
                 let act_name = req.get("secondaryAction").or_else(|| req.get("actionName")).and_then(|v| v.as_str()).ok_or("missing secondaryAction")?;
                 let el = lookup_cached_element(sid, h, el_idx)?;
                 let _ = cua_ax::validate_exposed_secondary_action(&el, act_name)?;
-                let _ = activate_window(h)?;
+                let f = activate_window(h)?;
+                overlay_sync_win(sid, &f)?;
+                let cx_s = el.x + el.width / 2;
+                let cy_s = el.y + el.height / 2;
+                overlay_glide_to(sid, cx_s, cy_s, Some(h))?;
+                crate::cua_overlay::client::notify_ripple(sid, cx_s, cy_s);
                 let _ = cua_ax::win::uia_secondary_action(h, &el, act_name)?;
                 cua_ax::record_mutation(sid);
                 Ok(json!({ "ok": true, "session_id": sid, "action": "performSecondaryAction", "secondaryAction": act_name }))
@@ -1582,6 +1646,18 @@ mod imp {
             }
             "tab-op" | "tabop" => cua_cdp::execute_tab_op(req),
             "reset-tab-cache" | "resettabcache" => { cua_cdp::reset_tab_obs_cache(); Ok(json!({ "ok": true })) },
+            "overlay" => {
+                if req.get("stop") == Some(&Value::Bool(true)) {
+                    crate::cua_overlay::client::notify_stop(sid);
+                } else {
+                    crate::cua_overlay::client::ensure_overlay(sid, hwnd_opt, req.get("title").and_then(|v| v.as_str()))?;
+                }
+                Ok(json!({ "ok": true, "session_id": sid, "action": "overlay" }))
+            }
+            "turn-ended" | "turn_ended" | "end_turn" => {
+                crate::cua_overlay::client::notify_stop(sid);
+                Ok(json!({ "ok": true, "session_id": sid, "action": "turn_ended" }))
+            }
             other => Err(format!("unknown cua action '{}'", other)),
         }
     }

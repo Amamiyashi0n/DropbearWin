@@ -723,7 +723,10 @@ fn call_cua_repl_tool(name: &str, args: &Value) -> Value {
             qjs::reset_cua_repl_persistent();
             tool_text("REPL state reset (running apps and browser tabs left intact).".to_string(), false)
         }
-        "turn_ended" => tool_text("ok".to_string(), false),
+        "turn_ended" => {
+            crate::cua_overlay::notify_all_sessions_stop();
+            tool_text("ok".to_string(), false)
+        }
         _ => tool_text(format!("unknown cua_repl tool: {}", name), true),
     }
 }

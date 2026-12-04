@@ -3,6 +3,7 @@ mod agent;
 mod cua;
 mod cua_ax;
 mod cua_cdp;
+mod cua_overlay;
 mod dbx;
 mod exec;
 mod hot_upgrade;
@@ -105,6 +106,10 @@ fn main() {
                     Ok(out) => { println!("{}", out); process::exit(0); }
                     Err(e) => { eprintln!("cua-repl error: {}", e); process::exit(1); }
                 }
+            }
+            "--cua-overlay-daemon" => {
+                let code = cua_overlay::run_overlay_daemon_cli();
+                process::exit(code);
             }
             "--cua" => {
                 let code = cua::run_cua_cli(&args[i + 1..]);
