@@ -2067,6 +2067,7 @@ fn get_cua_repl_sender() -> std::sync::mpsc::Sender<ReplMsg> {
                 match msg {
                     ReplMsg::Reset(ack) => {
                         crate::cua_cdp::reset_tab_obs_cache();
+                        let _ = crate::cua::dispatch_cua_value(&json!({ "action": "resetTabCache" }));
                         state = init_persistent_repl_runtime().ok();
                         let _ = ack.send(());
                     }

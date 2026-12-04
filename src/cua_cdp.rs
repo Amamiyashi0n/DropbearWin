@@ -32,10 +32,59 @@ fn tab_obs_map() -> &'static Mutex<HashMap<String, TabObsEntry>> {
     TAB_OBS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn tab_obs_disk_path() -> PathBuf {
+    let dir = crate::sftp::default_transfer_dir();
+    let _ = fs::create_dir_all(&dir);
+    dir.join("dropbear-cua-tabs-cache.json")
+}
+
+fn load_tab_obs_disk(map: &mut HashMap<String, TabObsEntry>) {
+    if !map.is_empty() {
+        return;
+    }
+    let Ok(txt) = fs::read_to_string(tab_obs_disk_path()) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+        return;
+    };
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            map.insert(
+                k.clone(),
+                TabObsEntry {
+                    last_ax_text: v.get("last_ax_text").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                    last_was_screenshot_only: v
+                        .get("last_was_screenshot_only")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false),
+                },
+            );
+        }
+    }
+}
+
+fn save_tab_obs_disk(map: &HashMap<String, TabObsEntry>) {
+    let mut obj = serde_json::Map::new();
+    for (k, v) in map {
+        obj.insert(
+            k.clone(),
+            json!({
+                "last_ax_text": v.last_ax_text,
+                "last_was_screenshot_only": v.last_was_screenshot_only,
+            }),
+        );
+    }
+    if let Ok(s) = serde_json::to_string(&Value::Object(obj)) {
+        let _ = fs::write(tab_obs_disk_path(), s);
+    }
+}
+
 pub fn reset_tab_obs_cache() {
     if let Ok(mut m) = tab_obs_map().lock() {
         m.clear();
     }
+    let _ = fs::remove_file(tab_obs_disk_path());
 }
 
 pub fn format_tab_ax_observation(tab_id: &str, curr_full: &str, disable_diffing: bool) -> String {
@@ -43,6 +92,7 @@ pub fn format_tab_ax_observation(tab_id: &str, curr_full: &str, disable_diffing:
         Ok(g) => g,
         Err(_) => return curr_full.to_string(),
     };
+    load_tab_obs_disk(&mut guard);
     let entry = guard.entry(tab_id.to_string()).or_default();
     let out = if disable_diffing || entry.last_was_screenshot_only {
         curr_full.to_string()
@@ -53,13 +103,16 @@ pub fn format_tab_ax_observation(tab_id: &str, curr_full: &str, disable_diffing:
     };
     entry.last_ax_text = Some(curr_full.to_string());
     entry.last_was_screenshot_only = false;
+    save_tab_obs_disk(&guard);
     out
 }
 
 pub fn mark_tab_screenshot_only(tab_id: &str) {
     if let Ok(mut guard) = tab_obs_map().lock() {
+        load_tab_obs_disk(&mut guard);
         let entry = guard.entry(tab_id.to_string()).or_default();
         entry.last_was_screenshot_only = true;
+        save_tab_obs_disk(&guard);
     }
 }
 

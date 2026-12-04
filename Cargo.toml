@@ -1,6 +1,6 @@
 [package]
 name = "dropbear-win"
-version = "2026.95.1"
+version = "2026.95.2"
 edition = "2021"
 description = "DropbearWin — Rust native Windows SSH2/SFTP/SCP server with embedded QuickJS-NG (qjs), stdio MCP, in-binary Skills, and Rust-mux WSL1/WSL2 bridge"
 

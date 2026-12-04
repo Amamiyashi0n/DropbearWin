@@ -1162,6 +1162,16 @@ mod imp {
     }
 
     fn execute_in_session(req: &Value) -> Result<Value, String> {
+        if let Some(ports) = req.get("__cdpPorts").and_then(|v| v.as_str()) {
+            if !ports.is_empty() {
+                std::env::set_var("CUA_CDP_PORTS", ports);
+            }
+        }
+        if let Some(benv) = req.get("__browserEnv").and_then(|v| v.as_str()) {
+            if !benv.is_empty() {
+                std::env::set_var("CUA_REPL_BROWSER_ENV", benv);
+            }
+        }
         let sid = current_session_id();
         let action = req
             .get("action")
@@ -1542,6 +1552,7 @@ mod imp {
                 cua_cdp::get_tab_with_state(r, b)
             }
             "tab-op" | "tabop" => cua_cdp::execute_tab_op(req),
+            "reset-tab-cache" | "resettabcache" => { cua_cdp::reset_tab_obs_cache(); Ok(json!({ "ok": true })) },
             other => Err(format!("unknown cua action '{}'", other)),
         }
     }
@@ -1593,6 +1604,16 @@ mod imp {
         let mut child_req = req.clone();
         if let Some(obj) = child_req.as_object_mut() {
             obj.insert("inSessionHere".to_string(), Value::Bool(true));
+            if let Ok(ports) = std::env::var("CUA_CDP_PORTS") {
+                if !ports.trim().is_empty() {
+                    obj.insert("__cdpPorts".to_string(), Value::String(ports));
+                }
+            }
+            if let Ok(benv) = std::env::var("CUA_REPL_BROWSER_ENV") {
+                if !benv.trim().is_empty() {
+                    obj.insert("__browserEnv".to_string(), Value::String(benv));
+                }
+            }
         }
         let b64 = crate::qjs::b64_encode(child_req.to_string().as_bytes());
         let exe = std::env::current_exe().map_err(|e| format!("cannot resolve current_exe: {}", e))?;
