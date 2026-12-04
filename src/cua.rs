@@ -1015,6 +1015,7 @@ mod imp {
                 active: true,
                 session_id: Some(sid),
                 user: None,
+                hwnd: Some(w.hwnd),
                 out_path: if z_idx == 0 { out_override.clone() } else { None },
                 primary_only: false,
                 region: Some(crate::screenshot::CaptureRegion {
@@ -1304,6 +1305,7 @@ mod imp {
                         active: true,
                         session_id: Some(sid),
                         user: None,
+                        hwnd: None,
                         out_path: out_p,
                         primary_only: false,
                         region: None,

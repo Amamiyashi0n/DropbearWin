@@ -29,6 +29,7 @@ pub struct ScreenshotArgs {
     pub active: bool,
     pub session_id: Option<u32>,
     pub user: Option<String>,
+    pub hwnd: Option<isize>,
     pub out_path: Option<PathBuf>,
     pub primary_only: bool,
     pub region: Option<CaptureRegion>,
@@ -140,6 +141,16 @@ pub fn parse_screenshot_tokens(tokens: &[String]) -> Result<ScreenshotArgs, Stri
                 i += 1;
                 let v = tokens.get(i).ok_or_else(|| "missing value for --user".to_string())?;
                 out.user = Some(v.clone());
+            }
+            "--hwnd" => {
+                i += 1;
+                let v = tokens.get(i).ok_or_else(|| "missing value for --hwnd".to_string())?;
+                let h = if let Some(hx) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                    isize::from_str_radix(hx, 16).map_err(|_| format!("invalid --hwnd '{}'", v))?
+                } else {
+                    v.parse::<isize>().map_err(|_| format!("invalid --hwnd '{}'", v))?
+                };
+                out.hwnd = Some(h);
             }
             "-o" | "--out" => {
                 i += 1;
@@ -356,17 +367,22 @@ pub fn run_screenshot_cli(cli_args: &[String]) -> i32 {
 mod imp {
     use super::*;
     use std::ptr;
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-        DIB_RGB_COLORS, SRCCOPY,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+        ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+        DIB_RGB_COLORS, HBITMAP, HDC, SRCCOPY,
     };
+    use windows_sys::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SetProcessDPIAware, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        EnumWindows, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible,
+        SetProcessDPIAware, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
+
+    const PW_RENDERFULLCONTENT_FLAG: PRINT_WINDOW_FLAGS = 2;
 
     fn current_session_id() -> u32 {
         let mut sid: u32 = 0;
@@ -376,84 +392,197 @@ mod imp {
         sid
     }
 
+    unsafe fn alloc_dib32(dc: HDC, w: i32, h: i32) -> Result<(HBITMAP, *mut u8), String> {
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down BGRA32
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+        let hbmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if hbmp.is_null() || bits.is_null() {
+            return Err("CreateDIBSection failed".to_string());
+        }
+        Ok((hbmp, bits.cast::<u8>()))
+    }
+
+    fn has_non_black_pixels(bgra: &[u8]) -> bool {
+        let step = (bgra.len() / 4096).max(4) & !3;
+        let mut idx = 0usize;
+        while idx + 2 < bgra.len() {
+            if bgra[idx] != 0 || bgra[idx + 1] != 0 || bgra[idx + 2] != 0 {
+                return true;
+            }
+            idx += step.max(4);
+        }
+        false
+    }
+
+    #[derive(Clone, Copy)]
+    struct VisWin {
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    }
+
+    unsafe extern "system" fn enum_vis_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return 1;
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 4 || h <= 4 || r.left <= -20000 || r.top <= -20000 {
+            return 1;
+        }
+        let vec = &mut *(lparam as *mut Vec<VisWin>);
+        vec.push(VisWin { hwnd, x: r.left, y: r.top, w, h });
+        1
+    }
+
+    unsafe fn render_hwnd_via_print_window(hwnd: HWND, dst_dc: HDC, dst_x: i32, dst_y: i32, w: i32, h: i32) -> bool {
+        let win_dc = CreateCompatibleDC(ptr::null_mut());
+        if win_dc.is_null() {
+            return false;
+        }
+        let Ok((wbmp, wbits)) = alloc_dib32(win_dc, w, h) else {
+            DeleteDC(win_dc);
+            return false;
+        };
+        let old = SelectObject(win_dc, wbmp);
+        let mut ok = PrintWindow(hwnd, win_dc, PW_RENDERFULLCONTENT_FLAG) != 0;
+        let slice = std::slice::from_raw_parts(wbits, (w as usize) * (h as usize) * 4);
+        if !ok || !has_non_black_pixels(slice) {
+            ok = PrintWindow(hwnd, win_dc, 0) != 0;
+        }
+        if ok {
+            let _ = BitBlt(dst_dc, dst_x, dst_y, w, h, win_dc, 0, 0, SRCCOPY);
+        }
+        SelectObject(win_dc, old);
+        DeleteObject(wbmp);
+        DeleteDC(win_dc);
+        ok
+    }
+
     fn capture_desktop_here(args: &ScreenshotArgs) -> Result<String, String> {
         unsafe {
             let _ = SetProcessDPIAware();
         }
-        let (x, y, w, h, mode) = if let Some(ref r) = args.region {
+        let (x, y, w, h, mut mode) = if let Some(target_h) = args.hwnd {
+            let mut r: RECT = unsafe { std::mem::zeroed() };
+            if unsafe { GetWindowRect(target_h as HWND, &mut r) } == 0 {
+                return Err(format!("GetWindowRect(hwnd={}) failed", target_h));
+            }
+            let rw = (r.right - r.left).max(1);
+            let rh = (r.bottom - r.top).max(1);
+            (r.left, r.top, rw, rh, "window")
+        } else if let Some(ref r) = args.region {
             (r.x, r.y, r.width as i32, r.height as i32, "region")
         } else if args.primary_only {
-            let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-            let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+            let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1920);
+            let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1080);
             (0, 0, w, h, "primary")
         } else {
-            let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-            let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-            let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-            let h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            let mut x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let mut y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let mut w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let mut h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if w <= 0 || h <= 0 {
+                x = 0;
+                y = 0;
+                w = 1920;
+                h = 1080;
+            }
             (x, y, w, h, "virtual_desktop")
         };
 
-        if w <= 0 || h <= 0 {
-            return Err(format!(
-                "invalid desktop dimensions {}x{} (no active interactive desktop attached)",
-                w, h
-            ));
-        }
-
         let (orig_w, orig_h) = (w as u32, h as u32);
-        let mut bgra = vec![0u8; (orig_w as usize) * (orig_h as usize) * 4];
+        let byte_len = (orig_w as usize) * (orig_h as usize) * 4;
+        let mut bgra = vec![0u8; byte_len];
 
         unsafe {
             let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
-                return Err("GetDC(NULL) failed".to_string());
-            }
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
+                if !screen_dc.is_null() {
+                    ReleaseDC(ptr::null_mut(), screen_dc);
+                }
                 return Err("CreateCompatibleDC failed".to_string());
             }
-            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-            if bmp.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return Err("CreateCompatibleBitmap failed".to_string());
-            }
-            let old_obj = SelectObject(mem_dc, bmp);
-            let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY | CAPTUREBLT);
-            if blt_ok == 0 {
-                SelectObject(mem_dc, old_obj);
-                DeleteObject(bmp);
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return Err("BitBlt failed (desktop may be locked or disconnected)".to_string());
+            let (dib, bits_ptr) = match alloc_dib32(mem_dc, w, h) {
+                Ok(v) => v,
+                Err(e) => {
+                    DeleteDC(mem_dc);
+                    if !screen_dc.is_null() {
+                        ReleaseDC(ptr::null_mut(), screen_dc);
+                    }
+                    return Err(e);
+                }
+            };
+            let old_obj = SelectObject(mem_dc, dib);
+            let mut captured = false;
+
+            if let Some(target_h) = args.hwnd {
+                // Prefer DWM offscreen PrintWindow(PW_RENDERFULLCONTENT) for bound window capture:
+                // works even when occluded or when RDP session display is minimized/suppressed!
+                if render_hwnd_via_print_window(target_h as HWND, mem_dc, 0, 0, w, h) {
+                    let s = std::slice::from_raw_parts(bits_ptr, byte_len);
+                    if has_non_black_pixels(s) {
+                        captured = true;
+                        mode = "print_window";
+                    }
+                }
+                if !captured && !screen_dc.is_null() {
+                    if BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY | CAPTUREBLT) != 0 {
+                        captured = true;
+                    }
+                }
+            } else {
+                if !screen_dc.is_null() {
+                    if BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY | CAPTUREBLT) != 0 {
+                        let s = std::slice::from_raw_parts(bits_ptr, byte_len);
+                        if has_non_black_pixels(s) {
+                            captured = true;
+                        }
+                    }
+                }
+                // Automatic fallback for minimized/suppressed RDP sessions:
+                // composite all visible top-level windows back-to-front via PrintWindow!
+                if !captured {
+                    let mut wins: Vec<VisWin> = Vec::new();
+                    EnumWindows(Some(enum_vis_cb), (&mut wins as *mut Vec<VisWin>) as LPARAM);
+                    wins.reverse(); // Back-to-front Z-order
+                    let mut any_ok = false;
+                    for vw in wins {
+                        if render_hwnd_via_print_window(vw.hwnd, mem_dc, vw.x - x, vw.y - y, vw.w, vw.h) {
+                            any_ok = true;
+                        }
+                    }
+                    if any_ok {
+                        captured = true;
+                        mode = "composited_windows";
+                    }
+                }
             }
 
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h; // top-down DIB
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            let lines = GetDIBits(
-                mem_dc,
-                bmp,
-                0,
-                orig_h,
-                bgra.as_mut_ptr().cast(),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
+            if captured {
+                ptr::copy_nonoverlapping(bits_ptr, bgra.as_mut_ptr(), byte_len);
+            }
             SelectObject(mem_dc, old_obj);
-            DeleteObject(bmp);
+            DeleteObject(dib);
             DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-
-            if lines == 0 {
-                return Err("GetDIBits returned 0 scanlines".to_string());
+            if !screen_dc.is_null() {
+                ReleaseDC(ptr::null_mut(), screen_dc);
+            }
+            if !captured {
+                return Err("BitBlt and PrintWindow fallback failed (desktop locked or no renderable windows)".to_string());
             }
         }
 
@@ -545,6 +674,9 @@ mod imp {
         );
         if args.primary_only {
             child_cmd.push_str(" --primary");
+        }
+        if let Some(h) = args.hwnd {
+            child_cmd.push_str(&format!(" --hwnd {}", h));
         }
         if let Some(ref r) = args.region {
             child_cmd.push_str(&format!(
