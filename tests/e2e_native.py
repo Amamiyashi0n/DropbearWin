@@ -1,6 +1,7 @@
 """Windows loopback E2E for the Rust executable. Requires Python and paramiko."""
 
 import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Thread
 
 import paramiko
 
@@ -78,7 +80,7 @@ def check_token_policy(client):
     assert ssh_ok(client, command="--system echo policy-bypass").strip() == b"policy-bypass"
 
 
-def check_qjs(client, work):
+def check_qjs(client, work, binary):
     exe = json.dumps(PYTHON)
     code = """
 const exe = %s;
@@ -102,6 +104,121 @@ print(JSON.stringify({state: fs.readFile("state.txt"), status: child.exitCode,
     status, stdout, stderr = ssh_call(client, command=cmd, stdin=bad.encode("utf-8"))
     assert status != 0 and stdout == b"" and b"stdoutPath" in stderr, (status, stdout, stderr)
     assert not (work / "missing").exists()
+
+
+    lib = work / "qjslib"
+    lib.mkdir()
+    (lib / "value.json").write_text('{"value":42}', encoding="utf-8")
+    (lib / "nested.cjs").write_text('module.exports = require("./value.json").value;', encoding="utf-8")
+    (lib / "include.js").write_text('globalThis.fromInclude = require("./nested");', encoding="utf-8")
+    (lib / "late.mjs").write_text('export const marker = "dynamic";', encoding="utf-8")
+    (lib / "entry.mjs").write_text(r"""
+import path, {join, win32} from 'node:path';
+import {sprintf, open} from 'qjs:std';
+import os, {sleepAsync} from 'qjs:os';
+import {write, read} from 'qjs:bjson';
+import {sha256} from 'node:crypto';
+const check = (v, label) => { if (!v) throw Error(label); };
+check(path === require('path') && join('a','..','b') === 'b', 'native path identity');
+check(win32.relative('C:\\A', 'c:/a/b') === 'b', 'win32 relative');
+check(fromInclude === 42 && sprintf('%04d', 12) === '0012', 'include and CJS');
+check(__filename.endsWith('entry.mjs') && __dirname.endsWith('qjslib'), 'entry filename');
+check(typeof std === 'object' && os.platform === 'win32', '--std');
+check(import.meta.url.endsWith('/qjslib/entry.mjs'), 'module URL');
+const pipe = std.popen('echo m4-pipe', 'r');
+check(pipe.getline() === 'm4-pipe' && pipe.close() === 0, 'stdio process pipe');
+check(os.getcwd()[1] === 0 && os.stat('qjslib/entry.mjs')[0].is_file, 'os result convention');
+proc.kill(proc.pid, 0);
+const stream = open('stream.bin', 'w+');
+stream.puts('line 1\n雪\n');
+stream.seek(0);
+check(stream.getline() === 'line 1' && stream.readAsString() === '雪\n', 'std stream');
+stream.close();
+check(read(write({ok:true})).ok, 'bjson');
+const fd = fs.open('stream.bin', 'w+');
+check(fs.write(fd, new Uint8Array([0, 10, 255, 33]), 1, 2) === 2, 'fd write');
+fs.seek(fd, 0);
+const buf = new Uint8Array(4);
+check(fs.read(fd, buf.subarray(1, 4), 0, 2) === 2 && String(buf) === '0,10,255,0', 'fd positional view');
+check(fs.fstat(fd).size === 2, 'fd metadata');
+fs.fsync(fd);
+fs.close(fd);
+env.set('Dropbear_M4', 'yes');
+check(env.get('DROPBEAR_m4') === 'yes', 'Windows case-insensitive env');
+const getEnv = 'import os; print(os.getenv("Dropbear_M4", "unset"))';
+check(proc.exec(ARGS[0], ['-c', getEnv]).stdout.trim() === 'yes', 'child env set');
+env.unset('DROPBEAR_M4');
+check(proc.exec(ARGS[0], ['-c', getEnv]).stdout.trim() === 'unset', 'child env unset');
+env.chdir('qjslib');
+check(require('./value.json').value === 42 && fs.readJson('value.json').value === 42, 'relative file/cwd');
+check(typeof fs.lstat('value.json').mtimeMs === 'number', 'mtime');
+check(fs.glob('*.json').includes('value.json'), 'glob');
+const {marker} = await import('./late');
+await sleepAsync(2);
+check(marker === 'dynamic' && sha256('abc').startsWith('ba7816bf'), 'dynamic import and sha256');
+check(crypto.randomUUID().match(/^[\da-f-]{36}$/), 'uuid');
+check(hash.hmacSha256('key','abc') === '9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab', 'hmac');
+const a = new Uint8Array(4);
+const enc = new TextEncoder().encodeInto('雪a', a);
+check(enc.read === 2 && enc.written === 4 && new TextDecoder().decode(a) === '雪a', 'utf8');
+const url = new URL('/payload?q=a+b', ARGS[1]);
+check(url.searchParams.get('q') === 'a b', 'query decoding');
+url.searchParams.set('n', '雪');
+const response = await fetch(url);
+check(response.ok && response.url === url.href && response.statusText === 'M4 loopback', 'fetch metadata');
+check(response.headers.get('X-M4') === 'native' && (await response.json()).value === 42, 'fetch body');
+let n = 0;
+const id = setInterval(() => {
+  if (++n === 2) { clearInterval(id); print('m4-native-ok'); }
+}, 2);
+""", encoding="utf-8")
+
+    class LoopbackHttp(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            payload = b'{"value":42}'
+            self.send_response(200, "M4 loopback")
+            self.send_header("X-M4", "native")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer((LOOPBACK, 0), LoopbackHttp) as http:
+        listener = Thread(target=http.serve_forever, daemon=True)
+        listener.start()
+        try:
+            url = f"http://{LOOPBACK}:{http.server_port}"
+            opts = ["--std", "--memory-limit", "256M", "--stack-size", "4M", "-I", "qjslib/include.js"]
+            ran = subprocess.run([binary, "--qjs", *opts, "qjslib/entry.mjs", PYTHON, url],
+                                 cwd=work, check=False, capture_output=True, timeout=TIMEOUT)
+            assert (ran.returncode, ran.stdout.strip(), ran.stderr) == (0, b"m4-native-ok", b""), ran
+
+            line_repl = subprocess.run([binary, "--qjs", "-i", "-e", "globalThis.count = 40"],
+                                       input=b"count + 2\n", cwd=work, capture_output=True, timeout=TIMEOUT)
+            assert (line_repl.returncode, line_repl.stdout.strip(), line_repl.stderr) == (0, b"42", b""), line_repl
+            (lib / "mode.mjs").write_text("print(this === globalThis ? 'classic' : 'module');", encoding="utf-8")
+            forced = subprocess.check_output([binary, "--qjs", "--script", "qjslib/mode.mjs"],
+                                             cwd=work, timeout=TIMEOUT)
+            assert forced.strip() == b"classic", forced
+
+
+            header = {"file": "qjslib/entry.mjs", "cwd": str(work), "args": [PYTHON, url],
+                      "std": True, "module": True, "include": ["qjslib/include.js"],
+                      "memory-limit": "256M", "stack-size": 4194304}
+            framed = b"QJS1\n" + json.dumps(header).encode() + b"\n"
+            assert ssh_ok(client, subsystem="dropbear-qjs-v1", stdin=framed).strip() == b"m4-native-ok"
+        finally:
+            http.shutdown()
+            listener.join()
+
+    assert ssh_ok(client, command=f"cd -- '{work}' && --system qjs -m -").strip() == b""
+    assert ssh_ok(client, command=f"cd -- '{work}' && --system qjs -m -", stdin=b"""\
+import {sleepAsync} from 'qjs:os';
+await sleepAsync(2);
+print('m4-ssh-module');
+""").strip() == b"m4-ssh-module"
 
 
 def check_cd_redirections(client, work):
@@ -261,7 +378,7 @@ def main(artifact):
                     connect(ssh, port, username, password, key)
                     checks = [
                         ("SSH2 authentication and short exec", lambda: check_ssh(ssh, version, port)),
-                        ("Tier 1 qjs file/process/error paths", lambda: check_qjs(ssh, work)),
+                        ("qjs CLI, SSH exec and QJS1 runtime contracts", lambda: check_qjs(ssh, work, exe)),
                         ("Leading cd and ordered redirects", lambda: check_cd_redirections(ssh, work)),
                         ("Default token policy and --system", lambda: check_token_policy(ssh)),
                         ("SFTP v3 read/write", lambda: check_sftp(ssh, work)),

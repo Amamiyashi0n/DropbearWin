@@ -1,3 +1,10 @@
+#[path = "qjs_host.rs"]
+mod qjs_host;
+#[path = "qjs_modules.rs"]
+mod qjs_modules;
+use qjs_host::HostState;
+pub(crate) use qjs_host::{ProcEnvironment, env_key_eq};
+use qjs_modules::install_loader;
 use rquickjs::{CatchResultExt, Context, Function, Runtime, Value};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -8,7 +15,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+type OutputBuffer = Arc<Mutex<Vec<u8>>>;
+type OutputSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+type OutputHook = Option<OutputSink>;
+type ExitSlot = Arc<Mutex<Option<u32>>>;
+
+const MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 static CUA_REPL_TARGET: std::sync::OnceLock<Mutex<(Option<u32>, Option<String>)>> = std::sync::OnceLock::new();
@@ -39,9 +51,6 @@ fn dispatch_cua_json_with_target(req_json: &str) -> Result<String, String> {
     }
     let out = crate::cua::dispatch_cua_value(&val)?;
     serde_json::to_string(&out).map_err(|e| format!("json serialize error: {}", e))
-}
-fn now_ms_f64() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
 pub struct QjsOutput {
@@ -87,7 +96,31 @@ pub struct QjsParsedArgs {
     pub merge_stderr: bool,
     pub show_help: bool,
     pub show_version: bool,
+    pub options: QjsOptions,
+    pub(crate) implicit_stdin: bool,
 }
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct QjsOptions {
+    pub module: Option<bool>,
+    pub std: bool,
+    pub includes: Vec<String>,
+    pub interactive: bool,
+    pub memory_limit: Option<usize>,
+    pub stack_size: Option<usize>,
+}
+
+pub fn parse_limit(text: &str) -> Result<usize, String> {
+    let (digits, multiplier) = match text.as_bytes().last().map(u8::to_ascii_uppercase) {
+        Some(b'K') => (&text[..text.len()-1], 1024),
+        Some(b'M') => (&text[..text.len()-1], 1024 * 1024),
+        Some(b'G') => (&text[..text.len()-1], 1024 * 1024 * 1024),
+        _ => (text, 1),
+    };
+    digits.parse::<usize>().ok().and_then(|n| n.checked_mul(multiplier))
+        .ok_or_else(|| format!("qjs: invalid size '{text}' (expected bytes or K/M/G)"))
+}
+
 
 pub fn is_qjs_program(prog: &str) -> bool {
     let trimmed = prog.trim().trim_matches('"').trim_matches('\'');
@@ -112,6 +145,7 @@ pub fn is_qjs_command(trimmed: &str) -> bool {
 
 pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
     let mut i = 0usize;
+    let mut options = QjsOptions::default();
     let mut read_stdin = false;
     let mut cwd: Option<PathBuf> = None;
     let mut source: Option<QjsSource> = None;
@@ -134,6 +168,8 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
                     merge_stderr: false,
                     show_help: true,
                     show_version: false,
+                    options,
+                    implicit_stdin: false,
                 });
             }
             "-v" | "-V" | "--version" => {
@@ -145,7 +181,26 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
                     merge_stderr: false,
                     show_help: false,
                     show_version: true,
+                    options,
+                    implicit_stdin: false,
                 });
+            }
+            "-m" | "--module" | "--script" => {
+                options.module = Some(a != "--script");
+                i += 1;
+            }
+            "--std" | "-i" | "--interactive" => {
+                if a == "--std" { options.std = true; } else { options.interactive = true; }
+                i += 1;
+            }
+            "-I" | "--include" | "--memory-limit" | "--stack-size" => {
+                let value = args.get(i + 1).ok_or_else(|| format!("qjs: {a} requires an argument"))?;
+                match a {
+                    "--memory-limit" => options.memory_limit = Some(parse_limit(value)?),
+                    "--stack-size" => options.stack_size = Some(parse_limit(value)?),
+                    _ => options.includes.push(value.clone()),
+                }
+                i += 2;
             }
             "--stdin" => {
                 read_stdin = true;
@@ -205,6 +260,7 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
         }
     }
 
+    let implicit_stdin = source.is_none() && !read_stdin;
     let final_source = match source {
         Some(s) => s,
         None => {
@@ -221,27 +277,38 @@ pub fn parse_qjs_args(args: &[String]) -> Result<QjsParsedArgs, String> {
         merge_stderr: false,
         show_help: false,
         show_version: false,
+        options,
+        implicit_stdin,
     })
 }
 
 const HELP_TEXT: &str = "\
-DropbearWin built-in QuickJS-NG (qjs) — in-process, no 8KB cmd.exe limit\n\
-Usage:\n\
-  qjs [-C|--cwd <dir>] -e \"<js>\" [args...]   Evaluate JS code\n\
-  qjs [-C|--cwd <dir>] -p \"<expr>\" [args...] Evaluate JS expression and print result\n\
-  qjs [-C|--cwd <dir>] <file.js> [args...]    Execute JS file\n\
-  qjs [-C|--cwd <dir>] - [args...]            Read JS script from stdin (up to 16MB, zero temp files)\n\
-  qjs --stdin -e \"<js>\"                      Read stdin into global STDIN string\n\
-  qjs -v | -V | --version                     Print version\n\
-Host globals:\n\
-  print(...), console.log/info/warn/error, exit(code), ARGS, STDIN\n\
-  fs:     read/readFile(p), write/writeFile(p,s|bytes), writeAtomic(p,s|bytes), append/appendFile(p,s), readBytes(p), writeBytes(p,b), readJson(p), writeJson(p,v,indent?), copy(s,d), rename(s,d), exists(p), ls/readdir(p?), stat(p), mkdir(p), rm/remove/unlink(p)\n\
-  proc:   exec(file,args?,{cwd,env,stdin,user,session,active,elevated,timeoutMs,stdoutPath,stderrPath}), spawn(file,args?,opts?), sessions()\n\
-  base64: encode(s|bytes), decode(s)->Uint8Array, decodeText(s)->string (aliases: b64encode, b64decode)\n\
-  env:    get(k), all(), cwd(), temp()\n\
-  hash:   sha256(s), sha256File(p)\n\
-  net:    resolve(host), tcpPing(host,port,ms?), tcpRequest(host,port,data?,opts?), udpSend(host,port,data,opts?)\n\
-  http:   request(url,opts?), get(url,opts?), post(url,body?,opts?), put(url,body?,opts?), delete(url,opts?)\n";
+DropbearWin embedded QuickJS-NG (qjs)
+Usage: qjs [options] [-e code | -p expression | file | -] [args...]
+  -m, --module       Evaluate as an ES module (default for .mjs); supports top-level await
+  --script           Evaluate as a classic script
+  --std              Expose std, os and bjson globals (also import/require qjs:std, qjs:os, qjs:bjson)
+  -I, --include FILE Execute FILE before the entry point (repeatable)
+  -i, --interactive  Start a line REPL after the entry point; automatic on a bare terminal
+  -C, --cwd DIR      Set the initial working directory
+  --stdin            Deliver piped input in STDIN and std.in for a file, -e or -p
+  --memory-limit N   Set the QuickJS heap limit (default 256M)
+  --stack-size N     Set the QuickJS stack limit (default 2M); sizes accept bytes or K/M/G
+  -v, --version      Print version
+Without a script, piped stdin is JavaScript. Options precede the script or expression.
+Modules: local import/export/dynamic import, require (incl. JSON and node_modules),
+         fs, path (posix/win32), proc, child_process, http/https, net, crypto, url, util, events
+Host globals: print, console, exit, ARGS, STDIN, sleep, setTimeout/setInterval, base64
+  fs    Text/JSON and raw bytes; atomic writes; open/read/write/seek/fstat/fsync/close;
+        stat/lstat, realpath, symlink/readlink, chmod, walk/glob
+  env   get/set/unset/all, cwd/chdir, temp (changes apply to this runtime and its children)
+  proc  exec/spawn, user/session options, sessions, pid, kill
+  hash  sha256/sha256File/hmacSha256
+  Web   UTF-8 TextEncoder/TextDecoder, URL, URLSearchParams, Headers, Response,
+        async fetch via WinHTTP, crypto random values/UUID/SHA-256/HMAC
+SSH: the dropbear-qjs-v1 QJS1 JSON header accepts module, script, std, include (array),
+     interactive, memory-limit and stack-size in addition to code/file/expr/args/cwd/env.
+";
 
 const BOOTSTRAP_JS: &str = r#"
 (function () {
@@ -353,27 +420,27 @@ const BOOTSTRAP_JS: &str = r#"
   globalThis.setTimeout = function (cb, delay) {
     if (typeof cb !== 'function') throw new TypeError('setTimeout callback must be a function');
     const id = _nextTimerId++;
-    const ms = Math.max(0, Number(delay) || 0);
+    const ms = Math.min(2147483647, Math.max(0, Number(delay) || 0));
     const args = [];
     for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
-    _timers.set(id, { id, due: __host_now_ms() + ms, cb, args, interval: null });
+    _timers.set(id, { id, due: __host_monotonic_ms() + ms, cb, args, interval: null });
     return id;
   };
   globalThis.clearTimeout = function (id) { _timers.delete(Number(id)); };
   globalThis.setInterval = function (cb, delay) {
     if (typeof cb !== 'function') throw new TypeError('setInterval callback must be a function');
     const id = _nextTimerId++;
-    const ms = Math.max(1, Number(delay) || 1);
+    const ms = Math.min(2147483647, Math.max(1, Number(delay) || 1));
     const args = [];
     for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
-    _timers.set(id, { id, due: __host_now_ms() + ms, cb, args, interval: ms });
+    _timers.set(id, { id, due: __host_monotonic_ms() + ms, cb, args, interval: ms });
     return id;
   };
   globalThis.clearInterval = globalThis.clearTimeout;
   globalThis.queueMicrotask = function (cb) { Promise.resolve().then(cb); };
   globalThis.__pumpTimers = function () {
     if (_timers.size === 0) return -1;
-    const now = __host_now_ms();
+    const now = __host_monotonic_ms();
     let earliest = null;
     for (const t of _timers.values()) { if (!earliest || t.due < earliest.due) earliest = t; }
     if (!earliest) return -1;
@@ -383,7 +450,7 @@ const BOOTSTRAP_JS: &str = r#"
       earliest.cb.apply(globalThis, earliest.args);
       return 0;
     }
-    return Math.min(50, Math.ceil(earliest.due - now));
+    return Math.ceil(earliest.due - now);
   };
   globalThis.__inCuaRepl = false;
   globalThis.__cuaEmittedBlocks = [];
@@ -393,46 +460,7 @@ const BOOTSTRAP_JS: &str = r#"
   globalThis.__cuaShownDocs = [];
   globalThis.__cuaShownBrowserIds = {};
   globalThis.__cuaNodeModuleDirs = [];
-  globalThis.__cuaModuleCache = {};
-  globalThis.require = function (spec) {
-    const id = String(spec || '');
-    const clean = id.startsWith('node:') ? id.slice(5) : id;
-    if (clean === 'fs') return globalThis.fs;
-    if (clean === 'proc') return globalThis.proc;
-    if (clean === 'path') return globalThis.path;
-    if (clean === 'http' || clean === 'https') return globalThis.http;
-    const bs = String.fromCharCode(92);
-    const dirs = Array.isArray(globalThis.__cuaNodeModuleDirs) ? globalThis.__cuaNodeModuleDirs : [];
-    for (let i = 0; i < dirs.length; i++) {
-      let base = String(dirs[i]).split(bs).join('/');
-      while (base.endsWith('/')) base = base.slice(0, -1);
-      const candidates = [base + '/' + id, base + '/' + id + '.js', base + '/' + id + '/index.js'];
-      const pkgJson = base + '/' + id + '/package.json';
-      if (globalThis.fs.exists(pkgJson)) {
-        try {
-          const pj = globalThis.fs.readJson(pkgJson);
-          if (pj && typeof pj.main === 'string') candidates.unshift(base + '/' + id + '/' + pj.main);
-        } catch (_) {}
-      }
-      for (let j = 0; j < candidates.length; j++) {
-        const fp = candidates[j];
-        if (globalThis.fs.exists(fp) && globalThis.fs.stat(fp).is_file) {
-          if (globalThis.__cuaModuleCache[fp]) return globalThis.__cuaModuleCache[fp].exports;
-          const mod = { exports: {} };
-          globalThis.__cuaModuleCache[fp] = mod;
-          const code = globalThis.fs.read(fp);
-          const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', code);
-          const norm = fp.split(bs).join('/');
-          const slash = norm.lastIndexOf('/');
-          fn(mod.exports, globalThis.require, mod, fp, slash >= 0 ? norm.slice(0, slash) : base);
-          return mod.exports;
-        }
-      }
-    }
-    throw new Error("Cannot find module '" + id + "'");
-  };
-
-  function _pushTextBlock(text, isAutoObs) {
+    function _pushTextBlock(text, isAutoObs) {
     if (Array.isArray(globalThis.__cuaEmittedBlocks)) {
       globalThis.__cuaEmittedBlocks.push({ type: 'text', text: String(text) });
     }
@@ -495,29 +523,22 @@ const BOOTSTRAP_JS: &str = r#"
   const _fsRead = (p) => __host_unwrap(__host_fs_read(String(p)));
   const _fsWrite = (p, s) => { __host_unwrap(__host_fs_write(String(p), String(s))); };
   const _fsAppend = (p, s) => { __host_unwrap(__host_fs_append(String(p), String(s))); };
-  const _fsReadBytes = (p) => _b64ToBytes(__host_unwrap(__host_fs_read_bytes(String(p))));
-  const _fsWriteBytes = (p, data) => {
-    const b64 = (typeof data === 'string') ? __host_b64_encode_str(data) : _bytesToB64(data);
-    __host_unwrap(__host_fs_write_bytes(String(p), b64));
-  };
-  const _fsWriteAtomic = (p, data) => {
-    const b64 = (typeof data === 'string') ? __host_b64_encode_str(data) : _bytesToB64(data);
-    __host_unwrap(__host_fs_write_atomic(String(p), b64));
-  };
-  const _fsWriteAny = (p, data) => {
-    if (data instanceof Uint8Array || ArrayBuffer.isView(data) || data instanceof ArrayBuffer) {
-      _fsWriteBytes(p, data);
-    } else {
-      _fsWrite(p, data);
-    }
-  };
-  const _fsLs = (p) => JSON.parse(__host_unwrap(__host_fs_ls(p === undefined ? '.' : String(p))));
+  const _fsReadBytes = (p) => __host_fs_read_bytes(String(p));
+  const _bytes = (data) => typeof data === 'string' ? new TextEncoder().encode(data) :
+    ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+  const _fsWriteBytes = (p, data) => __host_fs_write_bytes(String(p), _bytes(data), false);
+  const _fsWriteAtomic = (p, data) => __host_fs_write_bytes(String(p), _bytes(data), true);
+  function _fsWriteFile(p, data) {
+    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) _fsWriteBytes(p, data);
+    else _fsWrite(p, data);
+  }
+  const _fsLs = (p) => JSON.parse(__host_fs_ls(p === undefined ? '.' : String(p)));
   const _fsRm = (p) => { __host_unwrap(__host_fs_rm(String(p))); };
   globalThis.fs = {
     read: _fsRead,
     readFile: _fsRead,
     write: _fsWrite,
-    writeFile: _fsWriteAny,
+    writeFile: _fsWriteFile,
     writeAtomic: _fsWriteAtomic,
     append: _fsAppend,
     appendFile: _fsAppend,
@@ -529,11 +550,11 @@ const BOOTSTRAP_JS: &str = r#"
       _fsWrite(p, JSON.stringify(v, null, ind) + '\n');
     },
     copy: (src, dst) => { __host_unwrap(__host_fs_copy(String(src), String(dst))); },
-    rename: (src, dst) => { __host_unwrap(__host_fs_rename(String(src), String(dst))); },
+    rename: (src, dst) => __host_fs_rename(String(src), String(dst)),
     exists: (p) => __host_fs_exists(String(p)),
     ls: _fsLs,
     readdir: _fsLs,
-    stat: (p) => JSON.parse(__host_unwrap(__host_fs_stat(String(p)))),
+    stat: (p) => JSON.parse(__host_fs_stat(String(p), true)),
     mkdir: (p) => { __host_unwrap(__host_fs_mkdir(String(p))); },
     rm: _fsRm,
     remove: _fsRm,
@@ -549,7 +570,6 @@ const BOOTSTRAP_JS: &str = r#"
     temp: () => __host_env_temp(),
   };
   globalThis.hash = {
-    sha256: (s) => __host_hash_sha256(String(s)),
     sha256File: (p) => __host_unwrap(__host_hash_sha256_file(String(p))),
   };
   function _toB64Payload(data) {
@@ -1398,6 +1418,341 @@ pub fn resolve_path(base: &Path, raw: &str) -> PathBuf {
     }
 }
 
+fn register_host<'js>(ctx: &rquickjs::Ctx<'js>, state: &HostState, stdout_buf: &OutputBuffer, stderr_buf: &OutputBuffer, exit_override: &ExitSlot, out_hook: OutputHook, err_hook: OutputHook) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+    let cwd_arc = &state.cwd;
+
+    let sink = |buf: &OutputBuffer, hook: OutputHook| -> OutputSink {
+        if let Some(hook) = hook { return hook; }
+        let buf = buf.clone();
+        Arc::new(move |data| buf.lock().unwrap().extend_from_slice(data))
+    };
+    let outputs = [sink(stdout_buf, out_hook), sink(stderr_buf, err_hook)];
+    for (text, bytes, emit) in [
+        ("__host_stdout", "__host_stdout_bytes", outputs[0].clone()),
+        ("__host_stderr", "__host_stderr_bytes", outputs[1].clone()),
+    ] {
+        let write_text = emit.clone();
+        globals.set(text, Function::new(ctx.clone(), move |s: String| write_text(s.as_bytes()))?)?;
+        globals.set(bytes, Function::new(ctx.clone(), move |c: rquickjs::Ctx<'js>, a: rquickjs::TypedArray<'js, u8>| {
+            // Hooks synchronously consume bytes without re-entering JS.
+            let data = unsafe { a.as_bytes() }.ok_or_else(|| rquickjs::Exception::throw_message(&c, "detached buffer"))?;
+            emit(data);
+            Ok::<_, rquickjs::Error>(data.len())
+        })?)?;
+    }
+    let ex_c = exit_override.clone();
+    globals.set(
+        "__host_exit",
+        Function::new(ctx.clone(), move |code: i32| {
+            if let Ok(mut slot) = ex_c.lock() {
+                *slot = Some(if code < 0 { 1 } else { code as u32 });
+            }
+        }),
+    )?;
+
+    globals.set(
+        "__host_b64_encode_str",
+        Function::new(ctx.clone(), |s: String| b64_encode(s.as_bytes())),
+    )?;
+    globals.set(
+        "__host_b64_decode_text",
+        Function::new(ctx.clone(), |s: String| match b64_decode(&s) {
+            Ok(bytes) => ok_str(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(e) => err_str(e),
+        }),
+    )?;
+
+    let c_read = cwd_arc.clone();
+    globals.set(
+        "__host_fs_read",
+        Function::new(ctx.clone(), move |p: String| {
+            match fs::read_to_string(resolve_path(&c_read.lock().unwrap(), &p)) {
+                Ok(s) => ok_str(s),
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+    let c_write = cwd_arc.clone();
+    globals.set(
+        "__host_fs_write",
+        Function::new(ctx.clone(), move |p: String, s: String| {
+            match fs::write(resolve_path(&c_write.lock().unwrap(), &p), s.as_bytes()) {
+                Ok(()) => ok_str(String::new()),
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+    let c_append = cwd_arc.clone();
+    globals.set(
+        "__host_fs_append",
+        Function::new(ctx.clone(), move |p: String, s: String| {
+            match OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(resolve_path(&c_append.lock().unwrap(), &p))
+            {
+                Ok(mut f) => match f.write_all(s.as_bytes()) {
+                    Ok(()) => ok_str(String::new()),
+                    Err(e) => err_str(e),
+                },
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+    let c_proc = cwd_arc.clone();
+    let proc_env = state.env_changes.clone();
+    globals.set(
+        "__host_proc_run",
+        Function::new(ctx.clone(), move |req_json: String| {
+            match crate::win_runas::run_native_proc_json(&req_json, &c_proc.lock().unwrap(), &proc_env.lock().unwrap()) {
+                Ok(resp) => ok_str(resp),
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+    globals.set(
+        "__host_proc_sessions",
+        Function::new(ctx.clone(), host_proc_sessions_json),
+    )?;
+    let c_copy = cwd_arc.clone();
+    globals.set(
+        "__host_fs_copy",
+        Function::new(ctx.clone(), move |src: String, dst: String| {
+            let cwd = c_copy.lock().unwrap();
+            match fs::copy(resolve_path(&cwd, &src), resolve_path(&cwd, &dst)) {
+                Ok(_) => ok_str(String::new()),
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+    let c_exists = cwd_arc.clone();
+    globals.set(
+        "__host_fs_exists",
+        Function::new(ctx.clone(), move |p: String| resolve_path(&c_exists.lock().unwrap(), &p).exists()),
+    )?;
+    let c_mkdir = cwd_arc.clone();
+    globals.set(
+        "__host_fs_mkdir",
+        Function::new(ctx.clone(), move |p: String| {
+            match fs::create_dir_all(resolve_path(&c_mkdir.lock().unwrap(), &p)) {
+                Ok(()) => ok_str(String::new()),
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+    let c_rm = cwd_arc.clone();
+    globals.set(
+        "__host_fs_rm",
+        Function::new(ctx.clone(), move |p: String| {
+            let path = resolve_path(&c_rm.lock().unwrap(), &p);
+            let res = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            match res {
+                Ok(()) => ok_str(String::new()),
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+
+    let c_cwd = cwd_arc.clone();
+    globals.set(
+        "__host_env_cwd",
+        Function::new(ctx.clone(), move || c_cwd.lock().unwrap().to_string_lossy().into_owned()),
+    )?;
+    globals.set(
+        "__host_env_temp",
+        Function::new(ctx.clone(), || {
+            crate::sftp::default_transfer_dir()
+                .to_string_lossy()
+                .into_owned()
+        }),
+    )?;
+
+    let c_hash = cwd_arc.clone();
+    globals.set(
+        "__host_hash_sha256_file",
+        Function::new(ctx.clone(), move |p: String| {
+            let run = || -> std::io::Result<String> {
+                let mut file = fs::File::open(resolve_path(&c_hash.lock().unwrap(), &p))?;
+                let mut h = Sha256::new();
+                std::io::copy(&mut file, &mut h)?;
+                Ok(hex::encode(h.finalize()))
+            };
+            match run() { Ok(digest) => ok_str(digest), Err(e) => err_str(e) }
+        }),
+    )?;
+
+    globals.set(
+        "__host_net_resolve",
+        Function::new(ctx.clone(), |host: String| match crate::qjs_net::dns_resolve(&host) {
+            Ok(list) => ok_str(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())),
+            Err(e) => err_str(e),
+        }),
+    )?;
+    globals.set(
+        "__host_net_tcp_ping",
+        Function::new(ctx.clone(), |host: String, port: i32, timeout_ms: i32| {
+            if !(1..=65535).contains(&port) {
+                return false;
+            }
+            crate::qjs_net::tcp_ping(&host, port as u16, timeout_ms.max(50) as u64)
+        }),
+    )?;
+    globals.set(
+        "__host_net_tcp_request",
+        Function::new(
+            ctx.clone(),
+            |host: String, port: i32, payload_b64: String, timeout_ms: i32, max_bytes: i32, shutdown_write: bool| {
+                if !(1..=65535).contains(&port) {
+                    return err_str("invalid tcp port");
+                }
+                match crate::qjs_net::tcp_request(
+                    &host,
+                    port as u16,
+                    &payload_b64,
+                    timeout_ms.max(50) as u64,
+                    max_bytes.max(1) as usize,
+                    shutdown_write,
+                ) {
+                    Ok(b64) => ok_str(b64),
+                    Err(e) => err_str(e),
+                }
+            },
+        ),
+    )?;
+    globals.set(
+        "__host_net_udp_send",
+        Function::new(
+            ctx.clone(),
+            |host: String, port: i32, payload_b64: String, timeout_ms: i32, wait_reply: bool| {
+                if !(1..=65535).contains(&port) {
+                    return err_str("invalid udp port");
+                }
+                match crate::qjs_net::udp_send(
+                    &host,
+                    port as u16,
+                    &payload_b64,
+                    timeout_ms.max(50) as u64,
+                    wait_reply,
+                ) {
+                    Ok(json_str) => ok_str(json_str),
+                    Err(e) => err_str(e),
+                }
+            },
+        ),
+    )?;
+    globals.set(
+        "__host_cua_json",
+        Function::new(ctx.clone(), |req_json: String| {
+            match dispatch_cua_json_with_target(&req_json) {
+                Ok(resp_json) => ok_str(resp_json),
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+    globals.set(
+        "__host_http_request",
+        Function::new(ctx.clone(), |req_json: String| {
+            match crate::qjs_net::http_request_json(&req_json) {
+                Ok(resp_json) => ok_str(resp_json),
+                Err(e) => err_str(e),
+            }
+        }),
+    )?;
+
+    qjs_host::register(ctx, state, outputs)
+}
+
+fn bootstrap(ctx: &rquickjs::Ctx<'_>, args: &[String], input: &[u8], std: bool, tty: [bool; 3]) -> Result<(), String> {
+    let init = || -> rquickjs::Result<()> {
+        let g = ctx.globals();
+        g.set("__host_platform", if cfg!(windows) { "win32" } else { env::consts::OS })?;
+        g.set("__host_tty", ctx.json_parse(serde_json::to_vec(&tty).unwrap())?)?;
+        g.set("ARGS", ctx.json_parse(serde_json::to_vec(args).unwrap())?)?;
+        g.set("STDIN", String::from_utf8_lossy(input).as_ref())?;
+        g.set("__host_input", rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), input)?)?;
+        g.set("__filename", Value::new_undefined(ctx.clone()))?;
+        g.set("__dirname", Value::new_undefined(ctx.clone()))?;
+        ctx.eval::<(), _>(BOOTSTRAP_JS)?;
+        ctx.eval::<(), _>(include_str!("qjs_path.js"))?;
+        ctx.eval::<(), _>(include_str!("qjs_web.js"))?;
+        ctx.eval::<(), _>(include_str!("qjs_runtime.js"))?;
+        if std {
+            ctx.eval::<(), _>("Object.assign(globalThis, {std: require('std'), os: require('os'), bjson: require('bjson')})")?;
+        }
+        Ok(())
+    };
+    init().catch(ctx).map_err(|e| format!("bootstrap: {e}"))
+}
+
+fn pump_events(
+    ctx: &rquickjs::Ctx<'_>,
+    quit: impl Fn() -> bool,
+) -> Result<(), String> {
+    while !quit() {
+        ctx.drain_jobs().map_err(|e| e.to_string())?;
+        if quit() { break; }
+        let network = ctx.eval::<i32, _>("__qjs_poll_fetch()").catch(ctx).map_err(|e| e.to_string())?;
+        if network < 0 { continue; } // Fetch settlement queued JS jobs.
+        let wait = ctx.eval::<i32, _>("__pumpTimers()").catch(ctx).map_err(|e| e.to_string())?;
+        if wait < 0 && network == 0 { break; }
+        if wait != 0 {
+            let sleep: Function = ctx.globals().get("__host_wait").map_err(|e| e.to_string())?;
+            sleep.call::<_, ()>((wait,)).catch(ctx).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn evaluate(
+    ctx: &rquickjs::Ctx<'_>, state: &HostState, exit: &ExitSlot,
+    source: &QjsSource, input: &[u8], module: Option<bool>,
+) -> Result<(), String> {
+    let (code, name, print) = match source {
+        QjsSource::Stdin => (input.to_vec(), None, false),
+        QjsSource::Eval { code, print_result } => (code.as_bytes().to_vec(), None, *print_result),
+        QjsSource::File(raw) => {
+            let path = resolve_path(&state.cwd.lock().unwrap(), raw);
+            let code = fs::read(&path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+            let path = qjs_host::canonical(&path).map_err(|e| format!("cannot resolve '{}': {e}", path.display()))?;
+            (code, Some(path.to_string_lossy().into_owned()), false)
+        }
+    };
+    let _file = name.clone().map(|name| state.script(name));
+    let g = ctx.globals();
+    let is_module = module.unwrap_or_else(|| name.as_ref().is_some_and(|name| name.ends_with(".mjs")));
+    let eval = || -> rquickjs::Result<_> {
+        g.set("__filename", name.as_deref())?;
+        let dirname = name.as_deref().and_then(|n| Path::new(n).parent()).map(Path::to_string_lossy);
+        g.set("__dirname", dirname.as_deref())?;
+        if is_module {
+            let promise = qjs_modules::evaluate_module(ctx, name.as_deref(), code)?;
+            return Ok(Some(promise));
+        }
+        let mut opts = rquickjs::context::EvalOptions::default();
+        opts.filename = name;
+        let result: Value = ctx.eval_with_options(code, opts)?;
+        if print {
+            let fmt: Function = g.get("__dropbear_fmt")?;
+            let text: String = fmt.call((result.clone(),))?;
+            let out: Function = g.get("print")?;
+            out.call::<_, ()>((text,))?;
+        }
+        Ok(result.into_promise())
+    };
+    let promise: Option<rquickjs::Promise> = eval().catch(ctx).map_err(|e| e.to_string())?;
+    pump_events(ctx, || exit.lock().unwrap().is_some())?;
+    if let Some(promise) = promise {
+        promise.result::<Value>().ok_or("unsettled promise with no pending jobs or timers")?
+            .catch(ctx).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn execute_qjs(
     parsed: &QjsParsedArgs,
     stdin_bytes: Vec<u8>,
@@ -1411,6 +1766,17 @@ pub fn execute_qjs_streaming(
     stdin_bytes: Vec<u8>,
     extra_env: &HashMap<String, String>,
     hooks: Option<QjsStreamHooks>,
+) -> QjsOutput {
+    execute_inner(parsed, stdin_bytes, extra_env, hooks, None, [false; 3])
+}
+
+fn execute_inner(
+    parsed: &QjsParsedArgs,
+    stdin_bytes: Vec<u8>,
+    extra_env: &HashMap<String, String>,
+    hooks: Option<QjsStreamHooks>,
+    repl: Option<&mut dyn std::io::BufRead>,
+    tty: [bool; 3],
 ) -> QjsOutput {
     if parsed.show_help {
         return QjsOutput {
@@ -1452,39 +1818,9 @@ pub fn execute_qjs_streaming(
         }
         None => process_cwd,
     };
-    let cwd_arc = Arc::new(base_cwd);
+    let state = HostState::new(base_cwd, extra_env, tty[0]);
 
-    let (script_code, print_result, stdin_str) = match &parsed.source {
-        QjsSource::Eval { code, print_result } => (
-            code.clone(),
-            *print_result,
-            String::from_utf8_lossy(&stdin_bytes).into_owned(),
-        ),
-        QjsSource::File(path) => {
-            let full_path = resolve_path(&cwd_arc, path);
-            match fs::read_to_string(&full_path) {
-                Ok(content) => (
-                    content,
-                    false,
-                    String::from_utf8_lossy(&stdin_bytes).into_owned(),
-                ),
-                Err(e) => {
-                    let err = format!("qjs: cannot read '{}': {}\n", path, e).into_bytes();
-                    return if parsed.merge_stderr {
-                        QjsOutput { stdout: err, stderr: Vec::new(), exit_code: 1 }
-                    } else {
-                        QjsOutput { stdout: Vec::new(), stderr: err, exit_code: 1 }
-                    };
-                }
-            }
-        }
-        QjsSource::Stdin => (
-            String::from_utf8_lossy(&stdin_bytes).into_owned(),
-            false,
-            String::new(),
-        ),
-    };
-
+    let exit_override: ExitSlot = Arc::default();
     let rt = match Runtime::new() {
         Ok(r) => r,
         Err(e) => {
@@ -1495,8 +1831,11 @@ pub fn execute_qjs_streaming(
             };
         }
     };
-    rt.set_memory_limit(MAX_MEMORY_BYTES);
-    rt.set_max_stack_size(MAX_STACK_BYTES);
+    rt.set_memory_limit(parsed.options.memory_limit.unwrap_or(MAX_MEMORY_BYTES));
+    rt.set_max_stack_size(parsed.options.stack_size.unwrap_or(MAX_STACK_BYTES));
+    install_loader(&rt, &state);
+    let exiting = exit_override.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || exiting.lock().unwrap().is_some())));
 
     let ctx = match Context::full(&rt) {
         Ok(c) => c,
@@ -1515,450 +1854,61 @@ pub fn execute_qjs_streaming(
     } else {
         Arc::new(Mutex::new(Vec::new()))
     };
-    let exit_override: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-
-    let mut merged_env: HashMap<String, String> = env::vars().collect();
-    for (k, v) in extra_env {
-        merged_env.insert(k.clone(), v.clone());
-    }
-    let env_map = Arc::new(merged_env);
-
     let exit_code: u32 = ctx.with(|ctx| {
-        let globals = ctx.globals();
-        let _ = globals.set("__host_now_ms", Function::new(ctx.clone(), now_ms_f64));
-
         let out_hook = hooks.as_ref().and_then(|h| h.on_stdout.clone());
-        let err_hook = if parsed.merge_stderr {
-            out_hook.clone()
-        } else {
-            hooks.as_ref().and_then(|h| h.on_stderr.clone())
+        let err_hook = if parsed.merge_stderr { out_hook.clone() } else { hooks.as_ref().and_then(|h| h.on_stderr.clone()) };
+        if let Err(e) = register_host(&ctx, &state, &stdout_buf, &stderr_buf, &exit_override, out_hook.clone(), err_hook.clone()).catch(&ctx) {
+            stderr_buf.lock().unwrap().extend_from_slice(format!("qjs host setup: {e}\n").as_bytes());
+            return 1;
+        }
+
+        let exiting = || *exit_override.lock().unwrap();
+        let has_repl = repl.is_some() || parsed.options.interactive;
+        let stdin_is_code = matches!(parsed.source, QjsSource::Stdin);
+        let input = if stdin_is_code { &[][..] } else { &stdin_bytes };
+        let run = || -> Result<(), String> {
+            bootstrap(&ctx, &parsed.script_args, input, parsed.options.std, tty)?;
+            for file in &parsed.options.includes {
+                evaluate(&ctx, &state, &exit_override, &QjsSource::File(file.clone()), &[], None)?;
+                if exiting().is_some() { return Ok(()); }
+            }
+            if !stdin_is_code || !has_repl {
+                evaluate(&ctx, &state, &exit_override, &parsed.source, &stdin_bytes, parsed.options.module)?;
+            }
+            Ok(())
         };
-
-        let out_c = stdout_buf.clone();
-        let out_h = out_hook.clone();
-        let _ = globals.set(
-            "__host_stdout",
-            Function::new(ctx.clone(), move |s: String| {
-                if let Some(ref cb) = out_h {
-                    cb(s.as_bytes());
-                } else if let Ok(mut b) = out_c.lock() {
-                    b.extend_from_slice(s.as_bytes());
-                }
-            }),
-        );
-
-        let err_c = stderr_buf.clone();
-        let err_h = err_hook.clone();
-        let _ = globals.set(
-            "__host_stderr",
-            Function::new(ctx.clone(), move |s: String| {
-                if let Some(ref cb) = err_h {
-                    cb(s.as_bytes());
-                } else if let Ok(mut b) = err_c.lock() {
-                    b.extend_from_slice(s.as_bytes());
-                }
-            }),
-        );
-
-        let ex_c = exit_override.clone();
-        let _ = globals.set(
-            "__host_exit",
-            Function::new(ctx.clone(), move |code: i32| {
-                if let Ok(mut slot) = ex_c.lock() {
-                    *slot = Some(if code < 0 { 1 } else { code as u32 });
-                }
-            }),
-        );
-
-        let _ = globals.set(
-            "__host_b64_encode_str",
-            Function::new(ctx.clone(), |s: String| b64_encode(s.as_bytes())),
-        );
-        let _ = globals.set(
-            "__host_b64_decode_text",
-            Function::new(ctx.clone(), |s: String| match b64_decode(&s) {
-                Ok(bytes) => ok_str(String::from_utf8_lossy(&bytes).into_owned()),
-                Err(e) => err_str(e),
-            }),
-        );
-
-        let c_read = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_read",
-            Function::new(ctx.clone(), move |p: String| {
-                match fs::read_to_string(resolve_path(&c_read, &p)) {
-                    Ok(s) => ok_str(s),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_write = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_write",
-            Function::new(ctx.clone(), move |p: String, s: String| {
-                match fs::write(resolve_path(&c_write, &p), s.as_bytes()) {
-                    Ok(()) => ok_str(String::new()),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_append = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_append",
-            Function::new(ctx.clone(), move |p: String, s: String| {
-                match OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(resolve_path(&c_append, &p))
-                {
-                    Ok(mut f) => match f.write_all(s.as_bytes()) {
-                        Ok(()) => ok_str(String::new()),
-                        Err(e) => err_str(e),
-                    },
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_read_b = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_read_bytes",
-            Function::new(ctx.clone(), move |p: String| {
-                match fs::read(resolve_path(&c_read_b, &p)) {
-                    Ok(bytes) => ok_str(b64_encode(&bytes)),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_write_b = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_write_bytes",
-            Function::new(ctx.clone(), move |p: String, b64: String| {
-                match b64_decode(&b64) {
-                    Ok(bytes) => match fs::write(resolve_path(&c_write_b, &p), &bytes) {
-                        Ok(()) => ok_str(String::new()),
-                        Err(e) => err_str(e),
-                    },
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_write_at = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_write_atomic",
-            Function::new(ctx.clone(), move |p: String, b64: String| {
-                match b64_decode(&b64) {
-                    Ok(bytes) => match write_atomic_preserve_existing(&resolve_path(&c_write_at, &p), &bytes) {
-                        Ok(()) => ok_str(String::new()),
-                        Err(e) => err_str(e),
-                    },
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_proc = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_proc_run",
-            Function::new(ctx.clone(), move |req_json: String| {
-                match crate::win_runas::run_native_proc_json(&req_json, &c_proc) {
-                    Ok(resp) => ok_str(resp),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let _ = globals.set(
-            "__host_proc_sessions",
-            Function::new(ctx.clone(), host_proc_sessions_json),
-        );
-        let c_copy = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_copy",
-            Function::new(ctx.clone(), move |src: String, dst: String| {
-                match fs::copy(resolve_path(&c_copy, &src), resolve_path(&c_copy, &dst)) {
-                    Ok(_) => ok_str(String::new()),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_rename = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_rename",
-            Function::new(ctx.clone(), move |src: String, dst: String| {
-                match rename_replace(&resolve_path(&c_rename, &src), &resolve_path(&c_rename, &dst)) {
-                    Ok(()) => ok_str(String::new()),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_exists = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_exists",
-            Function::new(ctx.clone(), move |p: String| resolve_path(&c_exists, &p).exists()),
-        );
-        let c_ls = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_ls",
-            Function::new(ctx.clone(), move |p: String| {
-                match fs::read_dir(resolve_path(&c_ls, &p)) {
-                    Ok(rd) => {
-                        let mut names: Vec<String> = rd
-                            .filter_map(|e| e.ok())
-                            .map(|e| e.file_name().to_string_lossy().into_owned())
-                            .collect();
-                        names.sort();
-                        ok_str(serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string()))
-                    }
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_stat = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_stat",
-            Function::new(ctx.clone(), move |p: String| {
-                match fs::metadata(resolve_path(&c_stat, &p)) {
-                    Ok(m) => ok_str(
-                        json!({
-                            "is_file": m.is_file(),
-                            "is_dir": m.is_dir(),
-                            "size": m.len(),
-                            "readonly": m.permissions().readonly(),
-                        })
-                        .to_string(),
-                    ),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_mkdir = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_mkdir",
-            Function::new(ctx.clone(), move |p: String| {
-                match fs::create_dir_all(resolve_path(&c_mkdir, &p)) {
-                    Ok(()) => ok_str(String::new()),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let c_rm = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_fs_rm",
-            Function::new(ctx.clone(), move |p: String| {
-                let path = resolve_path(&c_rm, &p);
-                let res = if path.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                match res {
-                    Ok(()) => ok_str(String::new()),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-
-        let em1 = env_map.clone();
-        let _ = globals.set(
-            "__host_env_get",
-            Function::new(ctx.clone(), move |k: String| {
-                if let Some(v) = em1.get(&k) {
-                    format!("1{}", v)
-                } else {
-                    let kl = k.to_ascii_lowercase();
-                    for (ek, ev) in em1.iter() {
-                        if ek.to_ascii_lowercase() == kl {
-                            return format!("1{}", ev);
-                        }
-                    }
-                    String::new()
-                }
-            }),
-        );
-        let em2 = env_map.clone();
-        let _ = globals.set(
-            "__host_env_all",
-            Function::new(ctx.clone(), move || {
-                serde_json::to_string(&*em2).unwrap_or_else(|_| "{}".to_string())
-            }),
-        );
-        let c_cwd = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_env_cwd",
-            Function::new(ctx.clone(), move || c_cwd.to_string_lossy().into_owned()),
-        );
-        let _ = globals.set(
-            "__host_env_temp",
-            Function::new(ctx.clone(), || {
-                crate::sftp::default_transfer_dir()
-                    .to_string_lossy()
-                    .into_owned()
-            }),
-        );
-
-        let _ = globals.set(
-            "__host_hash_sha256",
-            Function::new(ctx.clone(), |s: String| {
-                let mut h = Sha256::new();
-                h.update(s.as_bytes());
-                hex::encode(h.finalize())
-            }),
-        );
-        let c_hash = cwd_arc.clone();
-        let _ = globals.set(
-            "__host_hash_sha256_file",
-            Function::new(ctx.clone(), move |p: String| {
-                match fs::read(resolve_path(&c_hash, &p)) {
-                    Ok(bytes) => {
-                        let mut h = Sha256::new();
-                        h.update(&bytes);
-                        ok_str(hex::encode(h.finalize()))
-                    }
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-
-        let _ = globals.set(
-            "__host_net_resolve",
-            Function::new(ctx.clone(), |host: String| match crate::qjs_net::dns_resolve(&host) {
-                Ok(list) => ok_str(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())),
-                Err(e) => err_str(e),
-            }),
-        );
-        let _ = globals.set(
-            "__host_net_tcp_ping",
-            Function::new(ctx.clone(), |host: String, port: i32, timeout_ms: i32| {
-                if !(1..=65535).contains(&port) {
-                    return false;
-                }
-                crate::qjs_net::tcp_ping(&host, port as u16, timeout_ms.max(50) as u64)
-            }),
-        );
-        let _ = globals.set(
-            "__host_net_tcp_request",
-            Function::new(
-                ctx.clone(),
-                |host: String, port: i32, payload_b64: String, timeout_ms: i32, max_bytes: i32, shutdown_write: bool| {
-                    if !(1..=65535).contains(&port) {
-                        return err_str("invalid tcp port");
-                    }
-                    match crate::qjs_net::tcp_request(
-                        &host,
-                        port as u16,
-                        &payload_b64,
-                        timeout_ms.max(50) as u64,
-                        max_bytes.max(1) as usize,
-                        shutdown_write,
-                    ) {
-                        Ok(b64) => ok_str(b64),
-                        Err(e) => err_str(e),
-                    }
-                },
-            ),
-        );
-        let _ = globals.set(
-            "__host_net_udp_send",
-            Function::new(
-                ctx.clone(),
-                |host: String, port: i32, payload_b64: String, timeout_ms: i32, wait_reply: bool| {
-                    if !(1..=65535).contains(&port) {
-                        return err_str("invalid udp port");
-                    }
-                    match crate::qjs_net::udp_send(
-                        &host,
-                        port as u16,
-                        &payload_b64,
-                        timeout_ms.max(50) as u64,
-                        wait_reply,
-                    ) {
-                        Ok(json_str) => ok_str(json_str),
-                        Err(e) => err_str(e),
-                    }
-                },
-            ),
-        );
-        let _ = globals.set(
-            "__host_cua_json",
-            Function::new(ctx.clone(), |req_json: String| {
-                match dispatch_cua_json_with_target(&req_json) {
-                    Ok(resp_json) => ok_str(resp_json),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-        let _ = globals.set(
-            "__host_http_request",
-            Function::new(ctx.clone(), |req_json: String| {
-                match crate::qjs_net::http_request_json(&req_json) {
-                    Ok(resp_json) => ok_str(resp_json),
-                    Err(e) => err_str(e),
-                }
-            }),
-        );
-
-        let args_json =
-            serde_json::to_string(&parsed.script_args).unwrap_or_else(|_| "[]".to_string());
-        let _ = globals.set("__host_args_json", args_json);
-        let _ = globals.set("STDIN", stdin_str);
-
-        if let Err(e) = ctx.eval::<(), _>(BOOTSTRAP_JS).catch(&ctx) {
-            if let Ok(mut b) = stderr_buf.lock() {
-                b.extend_from_slice(format!("qjs bootstrap error: {}\n", e).as_bytes());
-            }
-            return 1;
+        let report = |e: String| {
+            let line = format!("qjs: {e}\n");
+            if let Some(hook) = &err_hook { hook(line.as_bytes()); }
+            else { stderr_buf.lock().unwrap().extend_from_slice(line.as_bytes()); }
+        };
+        if let Err(e) = run() {
+            if let Some(code) = exiting() { return code; }
+            report(e);
+            if !has_repl { return 1; }
         }
-        if let Err(e) = ctx
-            .eval::<(), _>(
-                "globalThis.ARGS = JSON.parse(__host_args_json); delete globalThis.__host_args_json;",
-            )
-            .catch(&ctx)
-        {
-            if let Ok(mut b) = stderr_buf.lock() {
-                b.extend_from_slice(format!("qjs args init error: {}\n", e).as_bytes());
-            }
-            return 1;
-        }
-
-        let eval_res: Result<Value, _> = ctx.eval(script_code).catch(&ctx);
-        if let Ok(slot) = exit_override.lock() {
-            if let Some(code) = *slot {
-                return code;
+        if has_repl && exiting().is_none() {
+            let mut buffered = std::io::Cursor::new(stdin_bytes.as_slice());
+            let reader: &mut dyn std::io::BufRead = match repl { Some(r) => r, None => &mut buffered };
+            let mut line = String::new();
+            while exiting().is_none() {
+                if tty[0] {
+                    if let Some(hook) = &out_hook { hook(b"qjs> "); }
+                }
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) if line.trim().is_empty() => continue,
+                    Ok(_) => (),
+                    Err(e) => { report(e.to_string()); return 1; }
+                }
+                let cmd = QjsSource::Eval { code: line.clone(), print_result: true };
+                if let Err(e) = evaluate(&ctx, &state, &exit_override, &cmd, &[], Some(false)) {
+                    if exiting().is_none() { report(e); }
+                }
             }
         }
-        match eval_res {
-            Ok(val) => {
-                if print_result {
-                    let _ = globals.set("__dropbear_res", val);
-                    let _ = ctx
-                        .eval::<(), _>("print(__dropbear_fmt(__dropbear_res));")
-                        .catch(&ctx);
-                }
-                if let Err(job_err) = ctx.drain_jobs() {
-                    if let Ok(slot) = exit_override.lock() {
-                        if let Some(code) = *slot {
-                            return code;
-                        }
-                    }
-                    if let Ok(mut b) = stderr_buf.lock() {
-                        b.extend_from_slice(
-                            format!("qjs promise error: {}\n", job_err).as_bytes(),
-                        );
-                    }
-                    return 1;
-                }
-                if let Ok(slot) = exit_override.lock() {
-                    if let Some(code) = *slot {
-                        return code;
-                    }
-                }
-                0
-            }
-            Err(caught) => {
-                if let Ok(mut b) = stderr_buf.lock() {
-                    b.extend_from_slice(format!("qjs error: {}\n", caught).as_bytes());
-                }
-                1
-            }
-        }
+        exiting().unwrap_or(0)
     });
 
     let mut stdout = stdout_buf.lock().map(|v| v.clone()).unwrap_or_default();
@@ -1990,19 +1940,30 @@ pub fn execute_qjs_streaming(
 }
 
 pub fn run_qjs_cli(cli_args: &[String]) -> i32 {
+    use std::io::{IsTerminal, Read};
     let parsed = match parse_qjs_args(cli_args) {
         Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", e);
-            return 2;
-        }
+        Err(e) => { eprintln!("{}", e); return 2; }
     };
+    let tty = [std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), std::io::stderr().is_terminal()];
+    let interactive = parsed.options.interactive || (parsed.implicit_stdin && tty[0]);
     let mut stdin_bytes = Vec::new();
-    if parsed.read_stdin {
-        use std::io::Read;
-        let _ = std::io::stdin().read_to_end(&mut stdin_bytes);
+    let mut stdin = std::io::stdin().lock();
+    if parsed.read_stdin && !(interactive && matches!(parsed.source, QjsSource::Stdin)) {
+        if let Err(e) = stdin.read_to_end(&mut stdin_bytes) {
+            eprintln!("qjs: stdin: {e}");
+            return 1;
+        }
     }
-    let out = execute_qjs(&parsed, stdin_bytes, &HashMap::new());
+    let hooks = interactive.then(|| QjsStreamHooks {
+        on_stdout: Some(Arc::new(|bytes| {
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(bytes).and_then(|_| stdout.flush());
+        })),
+        on_stderr: Some(Arc::new(|bytes| { let _ = std::io::stderr().write_all(bytes); })),
+    });
+    let repl = interactive.then_some(&mut stdin as &mut dyn std::io::BufRead);
+    let out = execute_inner(&parsed, stdin_bytes, &HashMap::new(), hooks, repl, tty);
     let _ = std::io::stdout().write_all(&out.stdout);
     let _ = std::io::stderr().write_all(&out.stderr);
     out.exit_code as i32
@@ -2160,167 +2121,17 @@ static CUA_REPL_TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<ReplMsg>>>
 
 fn init_persistent_repl_runtime() -> Result<(Runtime, Context, Arc<Mutex<Vec<u8>>>, Arc<Mutex<Vec<u8>>>), String> {
     let rt = Runtime::new().map_err(|e| e.to_string())?;
-    rt.set_memory_limit(256 * 1024 * 1024);
+    rt.set_memory_limit(MAX_MEMORY_BYTES);
     rt.set_max_stack_size(MAX_STACK_BYTES);
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
     let out_b = Arc::new(Mutex::new(Vec::<u8>::new()));
     let err_b = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let cwd_arc = Arc::new(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let env_map = Arc::new(env::vars().collect::<HashMap<String, String>>());
-
-    let out_c = out_b.clone();
-    let err_c = err_b.clone();
+    let state = HostState::new(env::current_dir().map_err(|e| e.to_string())?, &HashMap::new(), false);
+    install_loader(&rt, &state);
     ctx.with(|c| -> Result<(), String> {
-        let g = c.globals();
-        let _ = g.set("__host_now_ms", Function::new(c.clone(), now_ms_f64));
-        let o1 = out_c.clone();
-        let _ = g.set("__host_stdout", Function::new(c.clone(), move |s: String| {
-            if let Ok(mut b) = o1.lock() { b.extend_from_slice(s.as_bytes()); }
-        }));
-        let e1 = err_c.clone();
-        let _ = g.set("__host_stderr", Function::new(c.clone(), move |s: String| {
-            if let Ok(mut b) = e1.lock() { b.extend_from_slice(s.as_bytes()); }
-        }));
-        let _ = g.set("__host_exit", Function::new(c.clone(), |_code: i32| {}));
-        let _ = g.set("__host_b64_encode_str", Function::new(c.clone(), |s: String| b64_encode(s.as_bytes())));
-        let _ = g.set("__host_b64_decode_text", Function::new(c.clone(), |s: String| match b64_decode(&s) {
-            Ok(bytes) => ok_str(String::from_utf8_lossy(&bytes).into_owned()),
-            Err(e) => err_str(e),
-        }));
-        let cr = cwd_arc.clone();
-        let _ = g.set("__host_fs_read", Function::new(c.clone(), move |p: String| match fs::read_to_string(resolve_path(&cr, &p)) {
-            Ok(s) => ok_str(s),
-            Err(e) => err_str(e),
-        }));
-        let cw = cwd_arc.clone();
-        let _ = g.set("__host_fs_write", Function::new(c.clone(), move |p: String, s: String| match fs::write(resolve_path(&cw, &p), s.as_bytes()) {
-            Ok(()) => ok_str(String::new()),
-            Err(e) => err_str(e),
-        }));
-        let ca = cwd_arc.clone();
-        let _ = g.set("__host_fs_append", Function::new(c.clone(), move |p: String, s: String| match OpenOptions::new().create(true).append(true).open(resolve_path(&ca, &p)) {
-            Ok(mut f) => match f.write_all(s.as_bytes()) { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) },
-            Err(e) => err_str(e),
-        }));
-        let crb = cwd_arc.clone();
-        let _ = g.set("__host_fs_read_bytes", Function::new(c.clone(), move |p: String| match fs::read(resolve_path(&crb, &p)) {
-            Ok(bytes) => ok_str(b64_encode(&bytes)),
-            Err(e) => err_str(e),
-        }));
-        let cwb = cwd_arc.clone();
-        let _ = g.set("__host_fs_write_bytes", Function::new(c.clone(), move |p: String, b64: String| match b64_decode(&b64) {
-            Ok(bytes) => match fs::write(resolve_path(&cwb, &p), &bytes) { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) },
-            Err(e) => err_str(e),
-        }));
-        let cwat = cwd_arc.clone();
-        let _ = g.set("__host_fs_write_atomic", Function::new(c.clone(), move |p: String, b64: String| match b64_decode(&b64) {
-            Ok(bytes) => match write_atomic_preserve_existing(&resolve_path(&cwat, &p), &bytes) { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) },
-            Err(e) => err_str(e),
-        }));
-        let cprc = cwd_arc.clone();
-        let _ = g.set("__host_proc_run", Function::new(c.clone(), move |req_json: String| match crate::win_runas::run_native_proc_json(&req_json, &cprc) {
-            Ok(resp) => ok_str(resp),
-            Err(e) => err_str(e),
-        }));
-        let _ = g.set("__host_proc_sessions", Function::new(c.clone(), host_proc_sessions_json));
-        let ccp = cwd_arc.clone();
-        let _ = g.set("__host_fs_copy", Function::new(c.clone(), move |src: String, dst: String| match fs::copy(resolve_path(&ccp, &src), resolve_path(&ccp, &dst)) {
-            Ok(_) => ok_str(String::new()),
-            Err(e) => err_str(e),
-        }));
-        let crn = cwd_arc.clone();
-        let _ = g.set("__host_fs_rename", Function::new(c.clone(), move |src: String, dst: String| match rename_replace(&resolve_path(&crn, &src), &resolve_path(&crn, &dst)) {
-            Ok(()) => ok_str(String::new()),
-            Err(e) => err_str(e),
-        }));
-        let cex = cwd_arc.clone();
-        let _ = g.set("__host_fs_exists", Function::new(c.clone(), move |p: String| resolve_path(&cex, &p).exists()));
-        let cls = cwd_arc.clone();
-        let _ = g.set("__host_fs_ls", Function::new(c.clone(), move |p: String| match fs::read_dir(resolve_path(&cls, &p)) {
-            Ok(rd) => {
-                let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-                names.sort();
-                ok_str(serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string()))
-            }
-            Err(e) => err_str(e),
-        }));
-        let cst = cwd_arc.clone();
-        let _ = g.set("__host_fs_stat", Function::new(c.clone(), move |p: String| match fs::metadata(resolve_path(&cst, &p)) {
-            Ok(m) => ok_str(json!({ "is_file": m.is_file(), "is_dir": m.is_dir(), "size": m.len(), "readonly": m.permissions().readonly() }).to_string()),
-            Err(e) => err_str(e),
-        }));
-        let cmk = cwd_arc.clone();
-        let _ = g.set("__host_fs_mkdir", Function::new(c.clone(), move |p: String| match fs::create_dir_all(resolve_path(&cmk, &p)) {
-            Ok(()) => ok_str(String::new()),
-            Err(e) => err_str(e),
-        }));
-        let crm = cwd_arc.clone();
-        let _ = g.set("__host_fs_rm", Function::new(c.clone(), move |p: String| {
-            let path = resolve_path(&crm, &p);
-            let r = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
-            match r { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) }
-        }));
-
-        let em1 = env_map.clone();
-        let _ = g.set("__host_env_get", Function::new(c.clone(), move |k: String| {
-            if let Some(v) = em1.get(&k) { return format!("1{}", v); }
-            let kl = k.to_ascii_lowercase();
-            for (ek, ev) in em1.iter() {
-                if ek.to_ascii_lowercase() == kl { return format!("1{}", ev); }
-            }
-            String::new()
-        }));
-        let em2 = env_map.clone();
-        let _ = g.set("__host_env_all", Function::new(c.clone(), move || serde_json::to_string(&*em2).unwrap_or_else(|_| "{}".to_string())));
-        let ccwd = cwd_arc.clone();
-        let _ = g.set("__host_env_cwd", Function::new(c.clone(), move || ccwd.to_string_lossy().into_owned()));
-        let _ = g.set("__host_env_temp", Function::new(c.clone(), || crate::sftp::default_transfer_dir().to_string_lossy().into_owned()));
-        let _ = g.set("__host_hash_sha256", Function::new(c.clone(), |s: String| {
-            let mut h = Sha256::new();
-            h.update(s.as_bytes());
-            hex::encode(h.finalize())
-        }));
-        let chs = cwd_arc.clone();
-        let _ = g.set("__host_hash_sha256_file", Function::new(c.clone(), move |p: String| match fs::read(resolve_path(&chs, &p)) {
-            Ok(bytes) => { let mut h = Sha256::new(); h.update(&bytes); ok_str(hex::encode(h.finalize())) }
-            Err(e) => err_str(e),
-        }));
-        let _ = g.set("__host_net_resolve", Function::new(c.clone(), |host: String| match crate::qjs_net::dns_resolve(&host) {
-            Ok(list) => ok_str(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())),
-            Err(e) => err_str(e),
-        }));
-        let _ = g.set("__host_net_tcp_ping", Function::new(c.clone(), |host: String, port: i32, timeout_ms: i32| {
-            if !(1..=65535).contains(&port) { return false; }
-            crate::qjs_net::tcp_ping(&host, port as u16, timeout_ms.max(50) as u64)
-        }));
-        let _ = g.set("__host_net_tcp_request", Function::new(c.clone(), |host: String, port: i32, payload_b64: String, timeout_ms: i32, max_bytes: i32, shutdown_write: bool| {
-            if !(1..=65535).contains(&port) { return err_str("invalid tcp port"); }
-            match crate::qjs_net::tcp_request(&host, port as u16, &payload_b64, timeout_ms.max(50) as u64, max_bytes.max(1) as usize, shutdown_write) {
-                Ok(b64) => ok_str(b64),
-                Err(e) => err_str(e),
-            }
-        }));
-        let _ = g.set("__host_net_udp_send", Function::new(c.clone(), |host: String, port: i32, payload_b64: String, timeout_ms: i32, wait_reply: bool| {
-            if !(1..=65535).contains(&port) { return err_str("invalid udp port"); }
-            match crate::qjs_net::udp_send(&host, port as u16, &payload_b64, timeout_ms.max(50) as u64, wait_reply) {
-                Ok(j) => ok_str(j),
-                Err(e) => err_str(e),
-            }
-        }));
-        let _ = g.set("__host_cua_json", Function::new(c.clone(), |req_s: String| match dispatch_cua_json_with_target(&req_s) {
-            Ok(j) => ok_str(j),
-            Err(e) => err_str(e),
-        }));
-        let _ = g.set("__host_http_request", Function::new(c.clone(), |req_s: String| match crate::qjs_net::http_request_json(&req_s) {
-            Ok(j) => ok_str(j),
-            Err(e) => err_str(e),
-        }));
-        let _ = g.set("__host_args_json", "[]".to_string());
-        let _ = g.set("STDIN", String::new());
-        c.eval::<(), _>(BOOTSTRAP_JS).catch(&c).map_err(|e| format!("{}", e))?;
-        c.eval::<(), _>("globalThis.ARGS = []; delete globalThis.__host_args_json; globalThis.__inCuaRepl = true;")
-            .catch(&c)
-            .map_err(|e| format!("{}", e))?;
+        register_host(&c, &state, &out_b, &err_b, &Arc::default(), None, None).catch(&c).map_err(|e| e.to_string())?;
+        bootstrap(&c, &[], b"", false, [false; 3])?;
+        c.globals().set("__inCuaRepl", true).map_err(|e| e.to_string())?;
         Ok(())
     })?;
     Ok((rt, ctx, out_b, err_b))
@@ -2343,18 +2154,9 @@ fn eval_on_repl_context(ctx: &Context, out_b: &Arc<Mutex<Vec<u8>>>, err_b: &Arc<
         };
         let _ = c.globals().set("__cuaActiveRunner", runner_fn);
         c.eval::<(), _>("(globalThis.__cuaActiveRunner)().then((v) => { globalThis.__cuaReplVal = v; globalThis.__cuaReplDone = true; }, (e) => { globalThis.__cuaReplErr = (e && e.stack) ? String(e.stack) : String(e); globalThis.__cuaReplDone = true; }); delete globalThis.__cuaActiveRunner;").catch(&c).map_err(|e| format!("{}", e))?;
-        loop {
-            let _ = c.drain_jobs();
-            let done: bool = c.globals().get("__cuaReplDone").unwrap_or(true);
-            if done { break; }
-            match c.eval::<i32, _>("__pumpTimers()").catch(&c) {
-                Ok(wait_ms) if wait_ms < 0 => break,
-                Ok(0) => continue,
-                Ok(wait_ms) => std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64)),
-                Err(e) => return Err(format!("{}", e)),
-            }
-        }
-        let _ = c.drain_jobs();
+        let done = || c.globals().get::<_, bool>("__cuaReplDone").expect("REPL completion flag");
+        pump_events(&c, done)?;
+        if !done() { return Err("unsettled REPL promise with no pending jobs or timers".to_string()); }
         let err_opt: Option<String> = c.globals().get("__cuaReplErr").ok().flatten();
         if let Some(err_msg) = err_opt { return Err(err_msg); }
         let summary: String = c.eval("JSON.stringify({ hasVal: globalThis.__cuaReplVal !== undefined, suppressEcho: !!globalThis.__cuaSuppressReturnEcho, value: (globalThis.__cuaReplVal === undefined ? null : __dropbear_fmt(globalThis.__cuaReplVal)), blocks: globalThis.__cuaEmittedBlocks || [], observations: globalThis.__cuaObservations || [] })").catch(&c).map_err(|e| format!("{}", e))?;
@@ -2493,6 +2295,94 @@ pub fn eval_cua_repl_persistent(code: &str, reset: bool) -> Result<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qjs_modules_and_host_state() {
+        let dir = env::temp_dir().join(format!("db-qjs-modules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/fixture")).unwrap();
+        for (file, source) in [
+            ("sub/a.cjs", "exports.a = 40; exports.b = require('./b').b;"),
+            ("sub/b.js", "exports.b = require('./a').a + require('./data').plus;"),
+            ("sub/data.json", r#"{"plus":2}"#),
+            ("sub/index.mjs", "export const answer = 42;"),
+            ("node_modules/fixture/package.json", r#"{"main":"entry"}"#),
+            ("node_modules/fixture/entry.js", "module.exports = require('../../sub/a').b;"),
+            ("include.js", "globalThis.markers = []; markers.push('a');"),
+            ("continue.js", "markers.push('b');"),
+            ("main.mjs", r#"
+                import path, {posix, win32} from 'node:path';
+                import {sleepAsync} from 'qjs:os';
+                import {sprintf} from 'std';
+                if (path !== require('path') || win32.normalize('C:/a/../b') !== 'C:\\b' ||
+                    posix.relative('/a/b', '/a/c') !== '../c' || require('fixture') !== 42) throw Error('module resolution');
+                const {answer} = await import('./sub');
+                if (!import.meta.url.endsWith('/main.mjs')) throw Error('module URL');
+                await sleepAsync(2);
+                print(markers.join('') + '|' + sprintf('%d', answer));
+                setTimeout(() => { print('done'); exit(7); }, 1);
+                setTimeout(() => print('late'), 1000);
+            "#),
+        ] {
+            fs::write(dir.join(file), source).unwrap();
+        }
+        let args = ["-C", dir.to_str().unwrap(), "-I", "include.js", "-I", "continue.js",
+                    "--std", "--memory-limit", "64M", "--stack-size", "2M", "main.mjs"].map(str::to_string);
+        let out = execute_qjs(&parse_qjs_args(&args).unwrap(), vec![], &HashMap::new());
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(out.exit_code, 7, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, b"ab|42\ndone\n");
+    }
+
+    #[test]
+    fn qjs_descriptor_offsets_and_web_primitives() {
+        let dir = env::temp_dir().join(format!("db-qjs-fds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        let args = ["-C", dir.to_str().unwrap(), "-e", r#"
+            const check = (yes, label) => { if (!yes) throw Error(label); };
+            env.chdir('nested');
+            env.set('DBQJS_INNER','on');
+            check(env.all().DBQJS_INNER === 'on', 'env state');
+            const std = require('qjs:std'), os = require('qjs:os');
+            const err = {};
+            check(std.open('not-found', 'r', err) === null && err.errno === std.Error.ENOENT, 'std errno');
+            const [current, osError] = os.getcwd();
+            check(current === env.cwd() && osError === 0, 'os getcwd');
+            const pipe = std.popen('echo pipe-data', 'r');
+            check(pipe.getline() === 'pipe-data' && pipe.close() === 0, 'popen');
+            const fd = fs.open('file.bin','w+');
+            const buf = new Uint8Array([255, 1, 2, 3, 0]);
+            check(fs.write(fd, buf, 1, 3) === 3, 'write view');
+            check(fs.read(fd, buf, 0, 2, 1) === 2 && String(buf) === '2,3,2,3,0', 'positional read');
+            check(fs.seek(fd, 0, 1) === 3, 'offset unchanged');
+            check(fs.fstat(fd).size === 3, 'fd stat');
+            fs.fsync(fd); fs.close(fd);
+            let bad = false;
+            try { fs.read(fd, 1); } catch (e) { bad = e.message.includes('descriptor'); }
+            check(bad && String(fs.readBytes('file.bin')) === '1,2,3', 'closed fd and bytes');
+            check(fs.glob('**/*.bin').length === 1 && fs.lstat('file.bin').is_file, 'pattern');
+            const url = new URL('../a?x=a+b&x=c', 'https://example.org:443/p/q/');
+            url.searchParams.set('y', '雪');
+            check(url.href === 'https://example.org/p/a?x=a+b&x=c&y=%E9%9B%AA', 'url');
+            check([...url.searchParams].length === 3 && url.searchParams.get('x') === 'a b', 'query');
+            const e = new TextEncoder(), d = new TextDecoder();
+            const u = e.encode('雪');
+            check(d.decode(u.subarray(0, 2), {stream:true}) === '' && d.decode(u.subarray(2)) === '雪', 'UTF-8 streaming');
+            check(e.encodeInto('雪', new Uint8Array(2)).read === 0, 'partial UTF-8');
+            check(crypto.getRandomValues(new Uint32Array(3)).length === 3 && crypto.randomUUID()[14] === '4', 'crypto');
+            const obj = {}; obj.self = obj;
+            const bjson = require('qjs:bjson');
+            const roundtrip = bjson.read(bjson.write(obj));
+            check(roundtrip.self === roundtrip, 'bjson references');
+            print('ok');
+        "#].map(str::to_string);
+        let out = execute_qjs(&parse_qjs_args(&args).unwrap(), vec![], &HashMap::new());
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, b"ok\n");
+    }
 
     #[test]
     fn test_qjs_eval_and_print() {

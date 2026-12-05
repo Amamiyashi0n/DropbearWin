@@ -88,3 +88,10 @@
 | `192.168.30.110` | `2026.94.8`，PID `21128` | `2026.97.0` g`18`，PID `23404` |
 
 两机 `synced_installed: true`，新 Worker 安装维护均记录 `ok: true`。同一 SSH ControlMaster 在切换前后仍由旧 Worker 服务，并返回 `2123`；新连接命中新 Worker。144 的固定旧备份先原样保留到唯一名称，再由原 Rust Supervisor 发布安装文件。两机 SCM `ImagePath` 仍为 `"C:\Program Files\DropbearWin\dropbear-win-x64.exe" "--service" "DropbearWin"`，未改动 22 端口运行服务配置。两机均未执行 GUI/CUA 动作，M2 待补的 110 鼠标拖拽未在本轮重验。未提交或推送。
+
+## 五、M4 内置 `qjs` 运行时全量缺口闭环与双机同步（2026-12-06）
+
+- **统一宿主状态与零新增外部依赖**：新增 `src/qjs_host.rs`、`src/qjs_modules.rs`、`src/qjs_path.js`、`src/qjs_runtime.js`、`src/qjs_web.js`，消除独立 `qjs` 与持久 `cua_repl` 双份绑定漂移；仅启用 `rquickjs = { version = "0.15", features = ["loader"] }` 纯内部特性，`Cargo.lock` 零变动；默认堆上限提升至 `256 MiB`，CLI、SSH 管道与 `QJS1` 对称支持 `-m|--module`、`--script`、`--std`、`-I|--include`、`-i|--interactive`、`--memory-limit`、`--stack-size`。
+- **模块系统与上游标准库兼容层**：实现完整 `path` 模块（`win32`/`posix`），修复 `require('path')` 断链并补齐 `child_process`/`os`/`crypto`/`url`/`util`/`events`、相对路径、`package.json`、`.json` 及循环引用缓存；接入 `rquickjs` ESM `Resolver`/`Loader`（支持 `.mjs`、顶层 `await`、`import.meta.url` 及顶层拒绝非零退出码）；基于原生 `JS_ParseJSON2(JS_PARSE_JSON_EXT)` 与 `JS_WriteObject`/`JS_ReadObject` 落地 `qjs:std`、`qjs:os`、`qjs:bjson`（含流式 `std.popen`）。
+- **事件循环、流式大文件 I/O、可变环境与 Web 原语**：打通独立 `qjs` 下 `__pumpTimers()` 与基于 `Condvar` 的真并发 `WinHTTP` `fetch` 协同等待队列及同步 `sleep(ms)`；二进制文件接口去 Base64 化并新增 `fs.open/read/write/seek/fstat/fsync/close` 流式描述符（兼容既有 `fs.read(path)`/`fs.write(path, data)`）、扩展 `stat/lstat/realpath/symlink/readlink/chmod/walk/glob`；补齐可变 `env.set/unset/chdir`（含向 `win_runas` 子进程传递覆盖与 `unset` 墓碑）、`proc.pid/kill`，以及 `TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`Headers`/`Response`/`fetch`、`crypto`。
+- **验证与双机部署**：WSL 宿主机单测 **63/63 通过**，x64 交叉构建零告警，`tests/e2e_native.py` **9/9 通过**，独立对抗探针验证 `--memory-limit 32M` 下流式读写 `48 MiB` 二进制成功、3 路 `120 ms` 并发 `fetch` 合计 `144 ms` 完成。最终产物 `dist/dropbear-win-x64.exe`（`7,971,328 B`），SHA-256 `C992A0D0C68EF64DE87C30D37B2F5644692420748F03BBE05A80109481E1709C`，与 `192.168.30.144`（Worker `g30` PID `38940`）和 `192.168.30.110`（Worker `g19` PID `22992`）的安装 EXE、Active Worker staged EXE 及硬链接 shims 六方一致。

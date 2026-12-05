@@ -4,6 +4,17 @@
 
 ---
 
+## 内置 qjs 运行时
+
+`qjs -e` / `-p`、脚本文件和 stdin 都在同一套宿主绑定上运行。没有脚本时，终端打开行式 REPL，管道按脚本读取到 EOF。传 `-i` 可在主入口之后进入 REPL，`-I FILE` 按指定次序预加载，`--std` 挂载 `std`、`os`、`bjson`。默认堆上限 256 MiB，`--memory-limit` / `--stack-size` 接受字节数或 K/M/G 后缀。
+
+- `.mjs` 默认按 ESM 执行，`-m` / `--script` 可显式选择模式。ESM 支持顶层 `await` 和动态 `import()`。`require()` 支持相对路径、JSON、`node_modules` 和循环 CommonJS 引用。
+- 内置 `path` 同时提供 `posix` / `win32`。可导入 `qjs:std`、`qjs:os`、`qjs:bjson`，以及 `fs`、`path`、`proc`、`child_process`、`net`、`http` / `https`、`crypto`、`url`、`util`、`events`。
+- 二进制文件直接以字节视图传递。大文件用 `fs.open/read/write/seek/close` 分块处理，另有 `fstat/fsync`、`stat/lstat`、`realpath`、`walk/glob`。`env.chdir/set/unset` 仅更改本运行时，后续 I/O 和子进程使用更新后的目录或环境。
+- 定时器和 Promise 在独立脚本中也会推进。全局提供 UTF-8 `TextEncoder/TextDecoder`、`URL/URLSearchParams`、基于 WinHTTP 的异步 `fetch`、`Headers/Response` 及 SHA-256、HMAC、随机数和 UUID。
+- SSH 子系统 `dropbear-qjs-v1` 的 `QJS1` JSON 头可传 `module`、`script`、`std`、`include`（数组）、`interactive`、`memory-limit` 和 `stack-size`。非 PTY 命令也可直接使用相同的 qjs 命令行参数。
+
+
 ## 核心特性
 
 - **单二进制 Rust 异步服务端（内置 `qjs` + 内置 MCP + 零拆包 Skill）**：

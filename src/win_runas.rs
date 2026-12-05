@@ -745,7 +745,7 @@ fn execute_with_args(args: &RunasArgs, cwd: Option<&Path>) -> RunasOutput {
         } else {
             std::env::vars().collect()
         };
-        let mut unicode_env = build_merged_unicode_env_block(base_env, &Default::default());
+        let mut unicode_env = build_merged_unicode_env_block(base_env, &Default::default(), &Default::default());
 
         let mut sa_inherit = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -1259,6 +1259,8 @@ pub struct NativeProcSpec {
     pub raw_tail: Option<String>,
     pub cwd: Option<std::path::PathBuf>,
     pub env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub env_unset: std::collections::HashSet<String>,
     pub stdin_bytes: Vec<u8>,
     pub user: Option<String>,
     pub session: Option<u32>,
@@ -1271,7 +1273,12 @@ pub struct NativeProcSpec {
     pub stderr_path: Option<std::path::PathBuf>,
 }
 
-fn resolve_executable_for_proc(file: &str, eff_cwd: &std::path::Path) -> String {
+fn proc_search_path(spec: &NativeProcSpec) -> Option<&str> {
+    spec.env.iter().find(|(k, _)| crate::qjs::env_key_eq(k, if cfg!(windows) { "Path" } else { "PATH" }))
+        .map(|(_, value)| value.as_str()).or_else(|| spec.env_unset.iter().any(|k| crate::qjs::env_key_eq(k, if cfg!(windows) { "Path" } else { "PATH" })).then_some(""))
+}
+
+fn resolve_executable_for_proc(file: &str, eff_cwd: &std::path::Path, path: Option<&str>) -> String {
     let trimmed = file;
     let p = std::path::Path::new(trimmed);
     if p.is_absolute() || trimmed.contains('\\') || trimmed.contains('/') {
@@ -1295,7 +1302,11 @@ fn resolve_executable_for_proc(file: &str, eff_cwd: &std::path::Path) -> String 
         return full.to_string_lossy().into_owned();
     }
 
-    let path_str = crate::sysinfo::live_path();
+    let live_path;
+    let path_str = match path {
+        Some(p) => p,
+        None => { live_path = crate::sysinfo::live_path(); &live_path }
+    };
     #[cfg(windows)]
     let sep = ';';
     #[cfg(not(windows))]
@@ -1351,7 +1362,7 @@ pub struct NativeProcOutput {
     pub stderr: Vec<u8>,
 }
 
-pub fn run_native_proc_json(req_json: &str, default_cwd: &Path) -> Result<String, String> {
+pub fn run_native_proc_json(req_json: &str, default_cwd: &Path, changes: &crate::qjs::ProcEnvironment) -> Result<String, String> {
     let req: ProcRequest = serde_json::from_str(req_json)
         .map_err(|e| format!("proc: invalid options: {}", e))?;
     if req.file.is_empty() || req.file.contains('\0') || req.args.iter().any(|a| a.contains('\0')) {
@@ -1379,11 +1390,19 @@ pub fn run_native_proc_json(req_json: &str, default_cwd: &Path) -> Result<String
     }
     let stdout_path = output_path("stdoutPath", req.stdout_path)?;
     let stderr_path = output_path("stderrPath", req.stderr_path)?;
+    let mut env = changes.set.clone();
+    let mut env_unset = changes.unset.clone();
+    for (k, v) in req.env {
+        env.retain(|key, _| !crate::qjs::env_key_eq(key, &k));
+        env_unset.retain(|key| !crate::qjs::env_key_eq(key, &k));
+        env.insert(k, v);
+    }
     let spec = NativeProcSpec {
         file: req.file,
         args: req.args,
         cwd: Some(cwd),
-        env: req.env,
+        env,
+        env_unset,
         stdin_bytes: crate::qjs::b64_decode(&req.stdin_b64)?,
         user: req.user,
         session: req.session,
@@ -1438,9 +1457,10 @@ pub fn run_native_proc(spec: &NativeProcSpec) -> Result<NativeProcOutput, String
         .cwd
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
-    let exe = resolve_executable_for_proc(&spec.file, &cwd);
+    let exe = resolve_executable_for_proc(&spec.file, &cwd, proc_search_path(spec));
     let mut cmd = Command::new(&exe);
     cmd.args(&spec.args).current_dir(&cwd);
+    for k in &spec.env_unset { cmd.env_remove(k); }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -1572,6 +1592,7 @@ unsafe fn parse_env_block_wide(ptr: *const core::ffi::c_void) -> Vec<(String, St
 fn build_merged_unicode_env_block(
     base_entries: Vec<(String, String)>,
     extra: &std::collections::HashMap<String, String>,
+    unset: &std::collections::HashSet<String>,
 ) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let mut merged: Vec<(String, String)> = base_entries;
@@ -1600,6 +1621,7 @@ fn build_merged_unicode_env_block(
             upsert(&mut merged, "Path", live_p);
         }
     }
+    merged.retain(|(k, _)| !unset.iter().any(|key| key.eq_ignore_ascii_case(k)));
     for (k, v) in extra {
         upsert(&mut merged, k, v.clone());
     }
@@ -1638,7 +1660,7 @@ pub fn run_native_proc(spec: &NativeProcSpec) -> Result<NativeProcOutput, String
         .cwd
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(r"C:\")));
-    let exe_resolved = resolve_executable_for_proc(&spec.file, &cwd);
+    let exe_resolved = resolve_executable_for_proc(&spec.file, &cwd, proc_search_path(spec));
     let mut cmdline = quote_cmd_arg(&exe_resolved);
     for a in &spec.args {
         cmdline.push(' ');
@@ -1682,7 +1704,7 @@ pub fn run_native_proc(spec: &NativeProcSpec) -> Result<NativeProcOutput, String
         } else {
             std::env::vars().collect()
         };
-        let mut unicode_env = build_merged_unicode_env_block(base_env_entries, &spec.env);
+        let mut unicode_env = build_merged_unicode_env_block(base_env_entries, &spec.env, &spec.env_unset);
 
         let mut sa_inherit = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,

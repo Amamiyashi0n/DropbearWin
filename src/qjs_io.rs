@@ -146,6 +146,29 @@ pub fn parse_subsystem_payload(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let option = |key: &str| -> Result<Option<bool>, String> {
+            val.get(key).map(|v| v.as_bool().ok_or_else(|| format!("qjs subsystem: {key} must be a boolean"))).transpose()
+        };
+        let limit = |key: &str| -> Result<Option<usize>, String> {
+            val.get(key).map(|v| {
+                if let Some(s) = v.as_str() { qjs::parse_limit(s) }
+                else if let Some(n) = v.as_u64() { qjs::parse_limit(&n.to_string()) }
+                else { Err(format!("qjs subsystem: {key} must be an integer or size string")) }
+            }).transpose()
+        };
+        let includes = val.get("include").map(|v| {
+            serde_json::from_value::<Vec<String>>(v.clone())
+                .map_err(|e| format!("qjs subsystem: include must be a list of filenames: {e}"))
+        }).transpose()?.unwrap_or_default();
+        let options = qjs::QjsOptions {
+            module: if option("script")? == Some(true) { Some(false) } else { option("module")? },
+            std: option("std")?.unwrap_or(false),
+            interactive: option("interactive")?.unwrap_or(false),
+            includes,
+            memory_limit: limit("memory-limit")?,
+            stack_size: limit("stack-size")?,
+        };
+
         let mut env_map = base_env.clone();
         if let Some(obj) = val.get("env").and_then(|v| v.as_object()) {
             for (k, v) in obj {
@@ -165,6 +188,8 @@ pub fn parse_subsystem_payload(
                 merge_stderr,
                 show_help: false,
                 show_version: false,
+                options,
+                implicit_stdin: false,
             },
             trailing,
             env_map,
@@ -179,6 +204,8 @@ pub fn parse_subsystem_payload(
                 merge_stderr: false,
                 show_help: false,
                 show_version: false,
+                options: qjs::QjsOptions::default(),
+                implicit_stdin: false,
             },
             raw,
             base_env.clone(),
@@ -905,6 +932,7 @@ fn parse_qjs_stage(stage: &str) -> Option<Result<DirectQjsStage, String>> {
         if io.merge_stderr_to_stdout {
             parsed.merge_stderr = true;
         }
+        parsed.read_stdin |= parsed.options.interactive;
         DirectQjsStage {
             parsed,
             io,
@@ -1421,6 +1449,19 @@ mod tests {
         let out = qjs::execute_qjs(&p2, in2, &env2);
         assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "A1|V1|HELLO_SUB");
+    }
+
+    #[test]
+    fn qjs_framing_and_shell_use_same_runtime_options() {
+        let input = br#"QJS1
+{"module":true,"std":true,"memory-limit":"32M","stack-size":1048576,"code":"import {sleepAsync} from 'qjs:os'; await sleepAsync(1); print(typeof bjson);"}
+"#;
+        let (framed, bytes, vars) = parse_subsystem_payload(input.to_vec(), &HashMap::new()).unwrap();
+        let shell = parse_qjs_stage(r#"qjs -m --std --memory-limit 32M --stack-size 1M -"#).unwrap().unwrap();
+        assert_eq!(shell.parsed.options, framed.options);
+        let out = qjs::execute_qjs(&framed, bytes, &vars);
+        assert_eq!((out.exit_code, &out.stdout[..], &out.stderr[..]), (0, &b"object\n"[..], &b""[..]));
+        assert!(parse_subsystem_payload(b"QJS1\n{\"memory-limit\":\"2T\"}\n".to_vec(), &vars).is_err());
     }
 
     #[test]

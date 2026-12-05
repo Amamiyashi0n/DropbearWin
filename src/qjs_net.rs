@@ -284,6 +284,9 @@ pub fn http_request_json(req_json: &str) -> Result<String, String> {
 
     Ok(json!({
         "status": resp.status,
+        "statusText": resp.status_text,
+        "url": resp.url,
+        "headerPairs": resp.header_pairs,
         "ok": (200..300).contains(&resp.status),
         "headers": resp.headers,
         "bodyB64": b64_encode(&resp.body),
@@ -291,8 +294,26 @@ pub fn http_request_json(req_json: &str) -> Result<String, String> {
     .to_string())
 }
 
+type ResponseHeaders = (u16, String, Vec<(String, String)>);
+
+fn parse_response_headers(raw: &str) -> Result<ResponseHeaders, String> {
+    let mut lines = raw.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut fields = status_line.splitn(3, ' ');
+    fields.next();
+    let status = fields.next().and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("http: invalid status line '{status_line}'"))?;
+    let status_text = fields.next().unwrap_or("").to_owned();
+    let headers = lines.filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned())).collect();
+    Ok((status, status_text, headers))
+}
+
 struct HttpResp {
     status: u16,
+    status_text: String,
+    url: String,
+    header_pairs: Vec<(String, String)>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -319,15 +340,14 @@ fn http_request_impl(
 ) -> Result<HttpResp, String> {
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData,
         WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         SECURITY_FLAG_IGNORE_CERT_CN_INVALID, SECURITY_FLAG_IGNORE_CERT_DATE_INVALID,
         SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE, SECURITY_FLAG_IGNORE_UNKNOWN_CA,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
         WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-        WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_OPTION_URL, WINHTTP_QUERY_RAW_HEADERS_CRLF,
     };
 
     let parsed = parse_http_url(url)?;
@@ -458,51 +478,27 @@ fn http_request_impl(
                 ));
             }
 
-            let mut status_code: u32 = 0;
-            let mut status_len = std::mem::size_of::<u32>() as u32;
-            let _ = WinHttpQueryHeaders(
-                h_request,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                std::ptr::null(),
-                &mut status_code as *mut u32 as *mut core::ffi::c_void,
-                &mut status_len,
-                std::ptr::null_mut(),
-            );
-
-            // Query raw response headers
-            let mut resp_headers = HashMap::new();
-            let mut raw_len: u32 = 0;
-            let _ = WinHttpQueryHeaders(
-                h_request,
-                WINHTTP_QUERY_RAW_HEADERS_CRLF,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                &mut raw_len,
-                std::ptr::null_mut(),
-            );
-            if raw_len > 0 {
-                let mut wbuf = vec![0u16; (raw_len as usize + 1) / 2];
-                if WinHttpQueryHeaders(
-                    h_request,
-                    WINHTTP_QUERY_RAW_HEADERS_CRLF,
-                    std::ptr::null(),
-                    wbuf.as_mut_ptr() as *mut core::ffi::c_void,
-                    &mut raw_len,
-                    std::ptr::null_mut(),
-                ) != 0
-                {
-                    let raw_str = String::from_utf16_lossy(&wbuf);
-                    for line in raw_str.split("\r\n").skip(1) {
-                        if let Some((k, v)) = line.split_once(':') {
-                            let kl = k.trim().to_ascii_lowercase();
-                            let vt = v.trim().to_string();
-                            if !kl.is_empty() {
-                                resp_headers.insert(kl, vt);
-                            }
-                        }
-                    }
-                }
+            // WinHTTP first reports the required UTF-16 buffer sizes.
+            let mut raw_len = 0;
+            WinHttpQueryHeaders(h_request, WINHTTP_QUERY_RAW_HEADERS_CRLF, std::ptr::null(),
+                std::ptr::null_mut(), &mut raw_len, std::ptr::null_mut());
+            let mut wbuf = vec![0u16; (raw_len as usize).div_ceil(2)];
+            if WinHttpQueryHeaders(h_request, WINHTTP_QUERY_RAW_HEADERS_CRLF, std::ptr::null(),
+                wbuf.as_mut_ptr().cast(), &mut raw_len, std::ptr::null_mut()) == 0
+            {
+                return Err(format!("WinHttpQueryHeaders: {}", std::io::Error::last_os_error()));
             }
+            let raw = String::from_utf16_lossy(&wbuf);
+            let (status, status_text, header_pairs) = parse_response_headers(raw.trim_end_matches('\0'))?;
+            let resp_headers = header_pairs.iter().cloned().collect();
+
+            let mut url_len = 0;
+            WinHttpQueryOption(h_request, WINHTTP_OPTION_URL, std::ptr::null_mut(), &mut url_len);
+            let mut address = vec![0u16; (url_len as usize).div_ceil(2)];
+            if WinHttpQueryOption(h_request, WINHTTP_OPTION_URL, address.as_mut_ptr().cast(), &mut url_len) == 0 {
+                return Err(format!("WinHttpQueryOption(URL): {}", std::io::Error::last_os_error()));
+            }
+            let final_url = String::from_utf16_lossy(&address).trim_end_matches('\0').to_owned();
 
             // Read response body
             let mut resp_body = Vec::new();
@@ -542,7 +538,10 @@ fn http_request_impl(
             }
 
             Ok(HttpResp {
-                status: status_code as u16,
+                status,
+                status_text,
+                url: final_url,
+                header_pairs,
                 headers: resp_headers,
                 body: resp_body,
             })
@@ -639,20 +638,8 @@ fn http_request_impl(
             .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| "http: malformed response (no header separator)".to_string())?;
         let hdr_str = String::from_utf8_lossy(&raw[..sep]);
-        let mut lines = hdr_str.split("\r\n");
-        let status_line = lines.next().unwrap_or("");
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| format!("http: invalid status line '{}'", status_line))?;
-
-        let mut resp_headers = HashMap::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
+        let (status, status_text, header_pairs) = parse_response_headers(&hdr_str)?;
+        let resp_headers: HashMap<_, _> = header_pairs.iter().cloned().collect();
 
         let mut resp_body = raw[sep + 4..].to_vec();
         if resp_headers
@@ -685,6 +672,9 @@ fn http_request_impl(
 
         return Ok(HttpResp {
             status,
+            status_text,
+            url: current_url,
+            header_pairs,
             headers: resp_headers,
             body: resp_body,
         });
