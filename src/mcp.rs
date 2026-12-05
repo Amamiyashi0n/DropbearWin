@@ -817,7 +817,7 @@ pub fn run_mcp_cli() -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    let mut writer = io::stdout();
     match serve_stdio(&mut reader, &mut writer, "local", 22) {
         Ok(()) => 0,
         Err(e) => {
@@ -858,7 +858,7 @@ pub fn run_cua_mcp_cli(extra_args: &[String]) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    let mut writer = io::stdout();
     match serve_cua_stdio(&mut reader, &mut writer) {
         Ok(()) => 0,
         Err(e) => {

@@ -414,7 +414,7 @@ const BOOTSTRAP_JS: &str = r#"
       }
       for (let j = 0; j < candidates.length; j++) {
         const fp = candidates[j];
-        if (globalThis.fs.exists(fp)) {
+        if (globalThis.fs.exists(fp) && globalThis.fs.stat(fp).is_file) {
           if (globalThis.__cuaModuleCache[fp]) return globalThis.__cuaModuleCache[fp].exports;
           const mod = { exports: {} };
           globalThis.__cuaModuleCache[fp] = mod;

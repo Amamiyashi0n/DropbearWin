@@ -1809,7 +1809,7 @@ mod imp {
             }
             launch_args.push(prog.clone());
             launch_args.extend(extra_args);
-            let code = crate::win_runas::run_desktop_launch(&launch_args);
+            let code = crate::win_runas::run_desktop_launch_quiet(&launch_args);
             if code != 0 {
                 return Err(format!("launch '{}' (resolved '{}') failed (exit={})", raw_app, prog, code));
             }

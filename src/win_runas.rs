@@ -282,7 +282,9 @@ pub fn run_bg_command(line: &str) -> RunasOutput {
     execute_with_args(&args)
 }
 
-pub fn run_desktop_launch(cli_args: &[String]) -> i32 {
+pub fn run_desktop_launch_quiet(cli_args: &[String]) -> i32 { run_desktop_launch_inner(cli_args, false) }
+pub fn run_desktop_launch(cli_args: &[String]) -> i32 { run_desktop_launch_inner(cli_args, true) }
+fn run_desktop_launch_inner(cli_args: &[String], emit_json: bool) -> i32 {
     let mut session_id: Option<u32> = None;
     let mut expect_user: Option<String> = None;
     let mut i = 0;
@@ -332,7 +334,7 @@ pub fn run_desktop_launch(cli_args: &[String]) -> i32 {
     #[cfg(windows)]
     {
         match desktop_launch_win(session_id, expect_user.as_deref(), program, prog_args) {
-            Ok((pid, sid, user)) => {
+            Ok((pid, sid, user)) => { if !emit_json { return 0; }
                 println!(
                     "{}",
                     json!({
