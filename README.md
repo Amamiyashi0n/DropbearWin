@@ -9,18 +9,18 @@
 - **单二进制 Rust 异步服务端（内置 `qjs` + 内置 MCP + 零拆包 Skill）**：
   - 基于 `russh` + `tokio` 实现 SSH2 服务端、密码认证、公钥认证、`exec`/`shell`、`direct-tcpip` 端口转发及原生 **SFTP v3**。
   - 内置 **QuickJS-NG（`qjs`）**（`"qjs": true`，支持 `-e`/`-p`/`<file>`/`-` stdin 零落盘及 `fs`/`env`/`hash` 宿主 API）与原生 **stdio MCP 服务端**（`--mcp` / `__dropbear_win_mcp_serve__`），所有 Skill 与 MCP 均内嵌于单 exe 中，不在磁盘拆包释放冗余文件。
-- **向下兼容既有账号与密钥**：
-  - 直接兼容既有 `account.conf`（也兼容旧 `account`）两行格式：用户名 + `pbkdf2-sha256$<iterations>$<salt_hex>$<digest_hex>`（默认 100,000 次迭代，带并发 `Semaphore` 限流）。
+- **SSH 账号与密钥**：
+  - 使用 `account.conf` 两行格式：用户名 + `pbkdf2-sha256$<iterations>$<salt_hex>$<digest_hex>`（默认 100,000 次迭代，带并发 `Semaphore` 限流）。
   - 支持 `authorized_keys`（OpenSSH 公钥格式）认证，自动加载或生成 `hostkey_ed25519_openssh`。
 - **Windows 原生运维能力**：
   - **Windows SCM 服务**：内置 `--service [name]`、`--install-autostart`、`--uninstall`、`--service-name`。
   - **实时注册表 `PATH` 刷新**：每次命令执行动态合并 `HKLM` 与 `HKCU` 环境变量 `Path`。
   - **长命令自动暂存**：超过 7.5 KB 的 `cmd`/`powershell` 命令自动落盘至临时脚本执行，绕过 Windows `cmd.exe` 8 KB 命令行上限。
   - **静默用户切换与脱离启动**：内置 `runas-user`（`--list`、`--active`、`--session <id>`、`--admin`/`--elevated`、`--in-session`、`-p <pwd>`）、`bg`（`CREATE_BREAKAWAY_FROM_JOB`，断连不退出并返回 JSON `pid`）及本地 `--desktop-launch`。
-  - **结构化执行子系统**：内置 `dropbear-exec-v1`（兼容 DBX1 与 Base64 编码的 DBX2，支持原始二进制 `stdin` 透传），与 `tools/dropbear_mcp.py` / `tools/windows_exec.py` 无缝配合。
+  - **结构化执行子系统**：内置 `dropbear-exec-v1`（支持 DBX1 与 Base64 编码的 DBX2，传递精确 argv、工作目录、环境和原始二进制 `stdin`）。
 - **内嵌 Agent 自发现与 Skill**：
-  - 编译期直接通过 `include_str!` 内嵌 `SKILL.md`、`wsl-bridge` `SKILL.md` 与 `agent-mcp.json`，启动时自动原子释放到同目录（`publish_bundle()`）并生成 `bundle-manifest.json`。
-  - SSH 登录横幅自动展示 `[DropbearWin Agent discovery]`，并提供 `__dropbear_win_probe__`、`__dropbear_win_guide__`、`__dropbear_win_skill__`、`__dropbear_win_manifest__`、`__dropbear_win_mcp__` 及只读查询命令 `uname`/`sysinfo`/`cpuinfo`/`meminfo`/`diskinfo`/`toolsinfo`。
+  - 编译期内嵌 Skill 与 MCP 描述。发现端点直接返回内容及 SHA-256，不释放到磁盘。MCP 客户端连接方式见 [原生 MCP](docs/agent-mcp.md)。
+  - SSH 登录横幅列出运行版本、可用工具和发现命令，并提供 `__dropbear_win_probe__`、`__dropbear_win_guide__`、`__dropbear_win_skill__`、`__dropbear_win_manifest__`、`__dropbear_win_mcp__` 及只读查询命令 `uname`/`sysinfo`/`cpuinfo`/`meminfo`/`diskinfo`/`toolsinfo`。
 - **配套 Rust-mux `wsl-bridge.exe`（WSL1 & WSL2）**：
   - `vendor/wsl-bridge` 随构建脚本一同编译产出 `dist/wsl-bridge.exe`（内嵌静态 `x86_64-unknown-linux-musl` Linux Broker，WSL 内零 Python/Perl 依赖）。
   - 检测到 `wsl-bridge.exe` 后，SSH 侧自动开放 `wsl-bridge <status|exec|bash|path|skill|mcp>` 与 `wsl-bash -c "<script>"` 绕过 `cmd.exe` 直通。
@@ -122,6 +122,16 @@ Windows 侧也可通过 `scripts/build-via-wsl.ps1` 委托 WSL 执行构建；�
 
 ---
 
+## 原生回环回归
+
+Windows 端准备 Python 和 `paramiko` 后运行：
+
+```powershell
+C:\Python314\python.exe tests\e2e_native.py dist\dropbear-win-x64.exe
+```
+
+测试只启动临时数据目录下的回环实例，不使用在用的 22 端口，也不执行桌面操作。
+
 ## 仓库结构与许可
 
 | 路径 | 说明 |
@@ -141,7 +151,7 @@ Windows 侧也可通过 `scripts/build-via-wsl.ps1` 委托 WSL 执行构建；�
 | `src/wsl.rs` / `build.rs` | 编译期内嵌 `wsl-bridge.exe` 与 `WslSupervisor` 自动探测/监管器（WTS-Session0 / MSV1_0 S4U） |
 | `vendor/wsl-bridge/` | 配套零依赖 Rust-mux WSL1/WSL2 桥接器与静态 musl Linux Broker |
 | `scripts/` | `build-cross.sh` 与 `build-via-wsl.ps1` |
-| `tools/`、`skills/` | `dropbear_mcp.py`、`windows_exec.py`、桌面会话脚本与 Agent Skill |
+| `skills/` | Agent Skill 与原生 MCP 参考 |
 | `tests/`、`docs/` | 回归测试与说明文档 |
 
 许可与版权见 [LICENSE](LICENSE)；目标仓库初始化时的 [MPL 2.0 许可文本](LICENSES/MPL-2.0.txt) 单独保留。

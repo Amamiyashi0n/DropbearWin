@@ -1,6 +1,6 @@
 # DropbearWin 阶段交接与进度台账（更新：2026-12-06）
 
-> 当前状态：**v2026.97.0 已在 144、110 上热升级生效**。构建、五项 SSH 验收与 110 Session 2 的 GUI 实测状态见第三节，尚未提交或推送。
+> 当前状态：**M3 已完成清理、原生回归及双机热升级**。现网版本与 SHA-256 见第四节，M2 的拖拽待补情况见第三节。尚未提交或推送。
 
 ## 一、已完成并在线上生效的内容（Completed & Live）
 
@@ -45,7 +45,7 @@
 5. **【改进项 5 — P2 可选桌面用户默认令牌策略与 `--system`】**（`src/exec.rs`、`src/win_runas.rs`、`src/main.rs`）：
    - 新增 `default_token_policy()`（默认 `"system"` 保持向后兼容；支持 `--default-user-session <mode>`、环境变量 `DROPBEAR_DEFAULT_USER_SESSION` 或 `ProgramData\DropbearWin\exec_policy.conf` 设为 `match-ssh-user` / `auto` / `active` / `<username>`），并支持前导 `--system <cmd>`（或 `runas-system <cmd>`）显式强制使用 `LocalSystem`。
 
-## 三、M2 双机热升级与 SSH 验收（2026-12-06）
+## 三、M2 双机热升级与 SSH 验收（2026-12-06，M2 快照）
 
 最终构建为 `DropbearWin-2026.97.0`，WSL 宿主机单测 **60/60**，Windows x64 交叉构建 **零告警**。本地产物、两台机器的安装 EXE 和 Active Worker staged EXE 的 SHA-256 均为 `440E49E230DD8F9EE602F9897B09F8F4701BF35F0DA6893714D906332507CC67`（`7,739,392 B`）。产物记录见 `dist/build-manifest.json`。
 
@@ -73,3 +73,18 @@
 已针对 PID `7356`／HWND `27657604` 正常关闭本轮临时 Paint，再调用目标为 Session 2 的 `turn_ended`，返回 `ok`。随后由 Session 2 的 Win32 `EnumWindows` 按窗口类名前缀独立枚举，并查询进程，结果 `mspaint.exe = 0`、`CodexComputerUse* = 0`。
 
 本轮仅在 110 Session 2 验收 GUI，144 未执行 GUI/CUA。未提交或推送 Git。
+
+## 四、M3 清理旧入口与原生回环回归（2026-12-06）
+
+从工作树移除了 8 个外置桥接文件、17 个历史测试脚本及 5 份过时文档。README、服务说明和 MCP 参考现以单 EXE 的内置 stdio 入口及内嵌 Skill 为准。移除旧 keepalive 开关、旧账号文件名回退和旧安装数据目录回退。已实测拒绝旧 keepalive、地址与端口混写及旧本地结构化执行入口。安装迁移仍处理原生 `account.conf`、OpenSSH 主机密钥及授权密钥，历史数据名只留在显式 `--uninstall --purge-data` 的删除名单中。Rust Supervisor 握手、SFTP v3 / SCP 及 SSH DBX1/DBX2 保留。未改动 Cargo 依赖或锁文件。
+
+- **构建**：`bash scripts/build-cross.sh --architecture x64 --jobs 6 --test --no-wsl-bridge` 成功，宿主机单测 **60/60**，交叉编译零告警。
+- **Windows 原生 E2E**：`C:\Python314\python.exe tests\e2e_native.py dist\dropbear-win-x64.exe` **9/9 通过**（Python 3.14.7，Paramiko 5.1.0）。最终使用临时 `--data-dir` 和 `127.0.0.1:62219`，结束时已回收进程和目录。覆盖 SSH2 正确/错误密码及短命令、qjs 文件/进程/写入错误、前导目录和两种重定向顺序、`match-ssh-user` 无匹配时的错误及 `--system`、SFTP v3、DBX1、DBX2、通用和专用 MCP。专用 MCP 只执行协议与纯 JS，不发送桌面或叠加层动作。
+- **最终产物**：`dist/dropbear-win-x64.exe`（`7,736,320 B`），SHA-256 `F3260B11BE24E9184C537158C13298AAC01D94A475606C8309805880409DA6C3`，与构建清单、双机安装 EXE、双机 Active Worker staged EXE 均一致。
+
+| 主机 | 保持运行的 Supervisor | M3 Active Worker |
+| --- | --- | --- |
+| `192.168.30.144` | `2026.94.4`，PID `26924` | `2026.97.0` g`29`，PID `36416` |
+| `192.168.30.110` | `2026.94.8`，PID `21128` | `2026.97.0` g`18`，PID `23404` |
+
+两机 `synced_installed: true`，新 Worker 安装维护均记录 `ok: true`。同一 SSH ControlMaster 在切换前后仍由旧 Worker 服务，并返回 `2123`；新连接命中新 Worker。144 的固定旧备份先原样保留到唯一名称，再由原 Rust Supervisor 发布安装文件。两机 SCM `ImagePath` 仍为 `"C:\Program Files\DropbearWin\dropbear-win-x64.exe" "--service" "DropbearWin"`，未改动 22 端口运行服务配置。两机均未执行 GUI/CUA 动作，M2 待补的 110 鼠标拖拽未在本轮重验。未提交或推送。

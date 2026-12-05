@@ -40,15 +40,7 @@ impl AccountStore {
     }
 
     pub fn account_path(&self) -> PathBuf {
-        let conf = self.data_dir.join("account.conf");
-        if conf.is_file() {
-            return conf;
-        }
-        let legacy = self.data_dir.join("account");
-        if legacy.is_file() {
-            return legacy;
-        }
-        conf
+        self.data_dir.join("account.conf")
     }
 
     pub fn authorized_keys_path(&self) -> PathBuf {
@@ -167,7 +159,7 @@ impl AccountStore {
         self.load_account().is_ok()
     }
 
-    /// Interactive first-run account & password setup (compatible with legacy C DropbearWin).
+    /// Interactive first-run SSH account and password setup.
     /// Reads username and password with normal console echo (no echo suppression).
     pub fn prompt_first_run_setup(&self) -> Result<String, String> {
         let stdin = std::io::stdin();
@@ -290,11 +282,6 @@ pub fn installed_data_path() -> Option<PathBuf> {
     if let Ok(pd) = env::var("ProgramData") {
         if !pd.is_empty() {
             return Some(Path::new(&pd).join("DropbearWin"));
-        }
-    }
-    if let Ok(au) = env::var("ALLUSERSPROFILE") {
-        if !au.is_empty() {
-            return Some(Path::new(&au).join("Application Data").join("DropbearWin"));
         }
     }
     None

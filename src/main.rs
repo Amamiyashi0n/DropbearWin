@@ -32,7 +32,7 @@ Usage: dropbear-win [options]\n\n\
 Options:\n\
   -p, --port <port>              Listen port (default: 22)\n\
   -b, --bind <addr>              Bind address (default: 0.0.0.0)\n\
-  --data-dir <dir>               Override data directory (account, authorized_keys, hostkey)\n\
+  --data-dir <dir>               Override data directory (account.conf, authorized_keys, host key)\n\
   --setup                        Interactive first-run SSH account & password setup\n\
   --set-account <user> <pass>    Create/update PBKDF2-SHA256 account file and exit\n\
   --service [name]               Run as Windows SCM service (default name: DropbearWin)\n\
@@ -44,7 +44,6 @@ Options:\n\
   --hot-status                   Query supervisor, active worker, and draining workers (JSON)\n\
   --supervisor                   Run foreground server in Supervisor+Worker hot-upgrade mode\n\
   --service-name <name>          Override Windows SCM service name\n\
-  -K <secs>                      Legacy keepalive interval flag (accepted for compatibility)\n\
   --mcp                          Run embedded stdio MCP server\n\
   --cua-mcp [--session <id>]     Run dedicated cua_repl stdio MCP server (js / js_reset / js_add_node_module_dir / turn_ended)
   --cua-overlay-daemon           Run per-session pixel-exact CUA visual overlay daemon\n\
@@ -351,12 +350,6 @@ fn main() {
             "--setup" => {
                 do_setup = true;
             }
-            "-K" => {
-                // Legacy Dropbear keepalive flag — accepted for SCM command-line compatibility
-                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
-                    i += 1;
-                }
-            }
             "-p" | "--port" => {
                 i += 1;
                 if i >= args.len() {
@@ -493,7 +486,7 @@ fn main() {
     }
 
     // Explicit --install-autostart must read portable data beside this EXE rather than
-    // inheriting DROPBEAR_WIN_DATA_DIR from a parent SSH service session (matching legacy C).
+    // inheriting DROPBEAR_WIN_DATA_DIR from a parent SSH service session.
     if do_install && data_dir.is_none() {
         env::remove_var("DROPBEAR_WIN_DATA_DIR");
     }

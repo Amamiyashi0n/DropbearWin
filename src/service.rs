@@ -14,13 +14,10 @@ pub const UNINSTALL_SCRIPT_FILE: &str = "uninstall-dropbear-service.cmd";
 
 pub const KNOWN_DATA_FILES: &[&str] = &[
     "account.conf",
-    "account",
     "account.tmp",
     "hostkey_ed25519_openssh",
-    "hostkey_ed25519",
     "authorized_keys",
     "service.log",
-    "dropbear.pid",
 ];
 
 #[derive(Clone, Debug)]
@@ -367,8 +364,7 @@ pub fn same_file_bytes(left: &Path, right: &Path) -> bool {
     a == b
 }
 
-/// Strictly migrate known DropbearWin state files (account, hostkey, authorized_keys)
-/// from `src_dir` into `dst_dir` matching legacy C `install_data_file`:
+/// Strictly migrate the native account, host key, and authorized keys from `src_dir` into `dst_dir`:
 /// - Never overwrites an existing, different file; aborts with a clear conflict error.
 /// - Returns the list of newly created destination files so callers can roll back on failure.
 pub fn migrate_data_files_strict(src_dir: &Path, dst_dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -384,13 +380,7 @@ pub fn migrate_data_files_strict(src_dir: &Path, dst_dir: &Path) -> Result<Vec<P
     })?;
 
     let mut created: Vec<PathBuf> = Vec::new();
-    for name in [
-        "account.conf",
-        "account",
-        "hostkey_ed25519_openssh",
-        "hostkey_ed25519",
-        "authorized_keys",
-    ] {
+    for name in ["account.conf", "hostkey_ed25519_openssh", "authorized_keys"] {
         let src = src_dir.join(name);
         let dst = dst_dir.join(name);
         if !src.exists() {
@@ -444,7 +434,10 @@ pub fn purge_known_data_files(dir: &Path) -> Result<usize, String> {
         return Ok(0);
     }
     let mut removed = 0usize;
-    for name in KNOWN_DATA_FILES {
+    // Historical artifacts may still exist on installed hosts. Only an explicit
+    // uninstall with --purge-data removes them; they are never read or migrated.
+    let purge_only = ["account", "hostkey_ed25519", "dropbear.pid"];
+    for name in KNOWN_DATA_FILES.iter().copied().chain(purge_only) {
         let p = dir.join(name);
         if p.is_file() {
             fs::remove_file(&p)
@@ -679,8 +672,7 @@ mod win_scm {
         }
     }
 
-    /// Apply SYSTEM + Administrators-only DACL matching legacy C `secure_installed_data_directory`
-    /// and `secure_installed_data_file`.
+    /// Apply the supplied DACL to installed state.
     fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), String> {
         let sddl_w = to_wide(sddl);
         let path_w = to_wide(&path.to_string_lossy());
@@ -1399,7 +1391,7 @@ mod win_scm {
         // 1. Harden %ProgramData%\DropbearWin ACL (SYSTEM + Administrators only) & strictly migrate data
         secure_installed_data_dir(&target_data_dir)?;
         let created_data_files = migrate_data_files_strict(migration_source, &target_data_dir)?;
-        for name in ["account.conf", "account", "hostkey_ed25519_openssh", "hostkey_ed25519"] {
+        for name in ["account.conf", "hostkey_ed25519_openssh"] {
             let f = target_data_dir.join(name);
             if let Err(e) = secure_installed_data_file(&f) {
                 rollback_files(&created_data_files);
@@ -1616,7 +1608,7 @@ mod win_scm {
             install_dir.join(UNINSTALL_SCRIPT_FILE).display()
         );
 
-        // 6. Post-install portable cleanup matching legacy C `launch_portable_cleanup`
+        // 6. Clean up the portable copy after the installer exits
         if !paths_equivalent(&current_exe, &installed_exe) {
             if !launch_portable_cleanup(&installed_exe, &current_exe, source_data_dir) {
                 clean_portable_data(&current_exe, source_data_dir, &target_data_dir);
@@ -1855,6 +1847,7 @@ mod tests {
         fs::write(src.join("account.conf"), b"u\nh1\n").unwrap();
         fs::write(src.join("authorized_keys"), b"ssh-ed25519 AAAA\n").unwrap();
         fs::write(src.join("unrelated.txt"), b"keep").unwrap();
+        fs::write(src.join("hostkey_ed25519"), b"historical file").unwrap();
 
         // 1. Fresh migration succeeds and copies only known files
         let created = migrate_data_files_strict(&src, &dst).unwrap();
@@ -1862,6 +1855,7 @@ mod tests {
         assert!(dst.join("account.conf").is_file());
         assert!(dst.join("authorized_keys").is_file());
         assert!(!dst.join("unrelated.txt").is_file());
+        assert!(!dst.join("hostkey_ed25519").exists());
 
         // 2. Identical bytes on second run succeeds with 0 new files
         assert_eq!(migrate_data_files_strict(&src, &dst).unwrap().len(), 0);
@@ -1873,8 +1867,9 @@ mod tests {
         assert_eq!(fs::read(dst.join("account.conf")).unwrap(), b"u\nh1\n");
 
         // 4. Purge removes known files cleanly
+        fs::write(dst.join("hostkey_ed25519"), b"historical file").unwrap();
         let purged = purge_known_data_files(&dst).unwrap();
-        assert_eq!(purged, 2);
+        assert_eq!(purged, 3);
         assert!(!dst.exists());
         let _ = fs::remove_dir_all(&base);
     }
