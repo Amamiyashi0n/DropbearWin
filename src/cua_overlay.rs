@@ -741,8 +741,21 @@ pub mod client {
         }
 
         if let Ok(exe) = std::env::current_exe() {
+            unsafe {
+                use windows_sys::Win32::Foundation::SetHandleInformation;
+                use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+                for h_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                    let h = GetStdHandle(h_id);
+                    if !h.is_null() {
+                        let _ = SetHandleInformation(h, 1, 0);
+                    }
+                }
+            }
             let _ = Command::new(exe)
                 .arg("--cua-overlay-daemon")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW_FLAG | DETACHED_PROCESS_FLAG)
                 .spawn();
             for _ in 0..14 {
@@ -826,9 +839,10 @@ mod win {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GetDC,
-        GetDeviceCaps, GetTextExtentPoint32W, GetTextFaceW, ReleaseDC, SelectObject, SetBkColor,
-        SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, OPAQUE, TRANSPARENT,
+        GetDeviceCaps, GetMonitorInfoW, GetTextExtentPoint32W, GetTextFaceW, MonitorFromPoint,
+        ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA,
+        AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+        MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OPAQUE, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -856,6 +870,24 @@ mod win {
             let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut sid);
         }
         sid
+    }
+
+    fn query_monitor_bounds(pt: POINT) -> (i32, i32, i32, i32) {
+        unsafe {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+            if !hmon.is_null() {
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
+                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480);
+                    return (mi.rcMonitor.left, mi.rcMonitor.top, mw, mh);
+                }
+            }
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(1024);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(720);
+            (0, 0, sw, sh)
+        }
     }
 
     fn query_screen_dpi() -> u32 {
@@ -1456,22 +1488,17 @@ mod win {
             register_overlay_class("CodexComputerUseCursorOverlay");
         }
 
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1024);
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(720);
+        let mut pt_init = POINT { x: 960, y: 540 };
+        unsafe {
+            let _ = GetCursorPos(&mut pt_init);
+        }
+        let (mut mon_x, mut mon_y, screen_w, screen_h) = query_monitor_bounds(pt_init);
         let edge_len = (96.0 * dpi_scale)
             .round()
             .min(screen_w as f32 * 0.5)
             .min(screen_h as f32 * 0.5)
             .max(16.0) as i32;
         let side_h = (screen_h - edge_len * 2).max(1);
-
-        let mut pt_init = POINT {
-            x: screen_w / 2,
-            y: screen_h / 2,
-        };
-        unsafe {
-            let _ = GetCursorPos(&mut pt_init);
-        }
 
         let top_strip = build_static_edge_strip_bgra(
             screen_w as usize,
@@ -1506,8 +1533,8 @@ mod win {
             create_layered_overlay(
                 "CodexComputerUseDisplayOverlay",
                 "Codex Computer Use Display Overlay",
-                0,
-                0,
+                mon_x,
+                mon_y,
                 screen_w,
                 edge_len,
             )
@@ -1516,8 +1543,8 @@ mod win {
             create_layered_overlay(
                 "CodexComputerUseDisplayOverlay",
                 "Codex Computer Use Display Overlay",
-                0,
-                screen_h - edge_len,
+                mon_x,
+                mon_y + screen_h - edge_len,
                 screen_w,
                 edge_len,
             )
@@ -1526,8 +1553,8 @@ mod win {
             create_layered_overlay(
                 "CodexComputerUseDisplayOverlay",
                 "Codex Computer Use Display Overlay",
-                0,
-                edge_len,
+                mon_x,
+                mon_y + edge_len,
                 edge_len,
                 side_h,
             )
@@ -1536,8 +1563,8 @@ mod win {
             create_layered_overlay(
                 "CodexComputerUseDisplayOverlay",
                 "Codex Computer Use Display Overlay",
-                screen_w - edge_len,
-                edge_len,
+                mon_x + screen_w - edge_len,
+                mon_y + edge_len,
                 edge_len,
                 side_h,
             )
@@ -1553,9 +1580,10 @@ mod win {
             .unwrap_or_else(|| "Esc to cancel".to_string());
 
         let status_card = build_prebaked_status_card(&using_str, &cancel_str, dpi_scale, &palette);
-        let pill_win_x =
-            ((screen_w - status_card.pill_w as i32) / 2) - status_card.shadow_pad as i32;
-        let pill_win_y = (56.0 * dpi_scale).round() as i32 - status_card.shadow_pad as i32;
+        let mut pill_win_x =
+            mon_x + ((screen_w - status_card.pill_w as i32) / 2) - status_card.shadow_pad as i32;
+        let mut pill_win_y =
+            mon_y + (56.0 * dpi_scale).round() as i32 - status_card.shadow_pad as i32;
 
         let pill_hwnd = unsafe {
             create_layered_overlay(
@@ -1848,6 +1876,20 @@ mod win {
                 let sc_eased = 1.0 - (1.0 - sc_t).powi(3);
                 cur_press_scale = scale_anim_from + (scale_anim_to - scale_anim_from) * sc_eased;
 
+                let (nmx, nmy, nmw, nmh) = query_monitor_bounds(POINT {
+                    x: cur_pos.0.round() as i32,
+                    y: cur_pos.1.round() as i32,
+                });
+                if (nmx != mon_x || nmy != mon_y) && nmw == screen_w && nmh == screen_h {
+                    mon_x = nmx;
+                    mon_y = nmy;
+                    pill_win_x = mon_x + ((screen_w - status_card.pill_w as i32) / 2)
+                        - status_card.shadow_pad as i32;
+                    pill_win_y = mon_y + (56.0 * dpi_scale).round() as i32
+                        - status_card.shadow_pad as i32;
+                    last_edge_alpha = 0;
+                }
+
                 let breath_mult = eval_edge_breath_multiplier(elapsed_s);
                 let edge_alpha =
                     (breath_mult * master_op * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -1856,8 +1898,8 @@ mod win {
                     unsafe {
                         update_layered_bgra(
                             edge_top,
-                            0,
-                            0,
+                            mon_x,
+                            mon_y,
                             screen_w,
                             edge_len,
                             &top_strip,
@@ -1865,8 +1907,8 @@ mod win {
                         );
                         update_layered_bgra(
                             edge_bot,
-                            0,
-                            screen_h - edge_len,
+                            mon_x,
+                            mon_y + screen_h - edge_len,
                             screen_w,
                             edge_len,
                             &bot_strip,
@@ -1874,8 +1916,8 @@ mod win {
                         );
                         update_layered_bgra(
                             edge_left,
-                            0,
-                            edge_len,
+                            mon_x,
+                            mon_y + edge_len,
                             edge_len,
                             side_h,
                             &left_strip,
@@ -1883,8 +1925,8 @@ mod win {
                         );
                         update_layered_bgra(
                             edge_right,
-                            screen_w - edge_len,
-                            edge_len,
+                            mon_x + screen_w - edge_len,
+                            mon_y + edge_len,
                             edge_len,
                             side_h,
                             &right_strip,

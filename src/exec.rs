@@ -145,8 +145,17 @@ pub async fn run_exec(
             send_static_response(channel_id, &handle, agent::EMBEDDED_MCP_JSON.as_bytes(), 0).await;
             return;
         }
-        "__dropbear_win_mcp_serve__" | "__dropbear_win_cua_mcp_serve__" => {
-            let is_cua_only = trimmed == "__dropbear_win_cua_mcp_serve__";
+        _ if trimmed == "__dropbear_win_mcp_serve__"
+            || trimmed == "__dropbear_win_cua_mcp_serve__"
+            || trimmed.starts_with("__dropbear_win_cua_mcp_serve__ ") =>
+        {
+            let is_cua_only = trimmed.starts_with("__dropbear_win_cua_mcp_serve__");
+            if is_cua_only {
+                let parts = split_args(trimmed);
+                if parts.len() > 1 {
+                    mcp::apply_cua_mcp_cli_flags(&parts[1..]);
+                }
+            }
             let mut rx = stdin_rx;
             // Bridge async SSH channel <-> blocking stdio MCP loop using duplex pipe
             let (tx_in, rx_in) = std::sync::mpsc::channel::<Vec<u8>>();

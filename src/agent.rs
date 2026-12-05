@@ -57,6 +57,8 @@ pub fn manifest_value() -> Value {
         "cua_mcp_serve_command": "__dropbear_win_cua_mcp_serve__",
         "mcp_cli": "--mcp",
         "cua_mcp_cli": "--cua-mcp",
+        "cua_overlay_cli": "--cua-overlay-daemon",
+        "cua_repl_tools": ["js", "js_reset", "js_add_node_module_dir", "turn_ended"],
         "wsl_bridge_skill_command": "wsl-bridge skill",
         "refresh": "Reload when sha256 changes"
     })
@@ -127,6 +129,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         m.insert("hot_upgrade".to_string(), Value::Bool(true));
         m.insert("session_screenshot".to_string(), Value::Bool(true));
         m.insert("cua".to_string(), Value::Bool(true));
+        m.insert("cua_overlay".to_string(), Value::Bool(true));
         m.insert("cua_repl_mcp".to_string(), Value::Bool(true));
         m.insert("cua_actions".to_string(), json!(["state", "apps", "windows", "ax", "ax-shot", "focus", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs"]));
         m.insert("screenshot_command".to_string(), Value::String("screenshot [--active|--session <id>|--user <u>] [--out <file.png>] [--primary|--region x,y,w,h] [--max-width <px>] [--base64]".to_string()));

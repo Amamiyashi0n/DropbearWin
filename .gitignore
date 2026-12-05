@@ -2,8 +2,12 @@
 /build/
 /dist/
 /target/
+/release-notes.md/
 /release-notes.md
 /dropbear-win-data/
+
+# Local untracked study / reference materials
+/vendor/cua/
 
 # Python / editor / local state
 __pycache__/

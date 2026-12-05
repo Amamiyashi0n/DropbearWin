@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static LAST_MUTATION_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 pub const POST_ACTION_SETTLE_MS: u64 = 120;
+pub const MAX_UIA_TREE_DEPTH: usize = 18;
+pub const MAX_UIA_TREE_ELEMENTS: usize = 1200;
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -26,6 +28,7 @@ pub fn now_epoch_ms() -> u64 {
 pub struct AxElement {
     pub index: u32,
     pub role: String,
+    pub localized_role: String,
     pub name: String,
     pub value: Option<String>,
     pub automation_id: Option<String>,
@@ -71,6 +74,7 @@ impl AxElement {
         serde_json::json!({
             "index": self.index,
             "role": self.role,
+            "localized_role": self.localized_role,
             "name": self.name,
             "value": self.value,
             "automation_id": self.automation_id,
@@ -87,9 +91,18 @@ impl AxElement {
     }
 
     pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let raw_role = v.get("role")?.as_str()?;
+        let norm_role = canonical_role_en(raw_role).to_string();
+        let loc_role = v
+            .get("localized_role")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| default_zh_for_role(&norm_role).to_string());
         Some(Self {
             index: v.get("index")?.as_u64()? as u32,
-            role: v.get("role")?.as_str()?.to_string(),
+            role: norm_role,
+            localized_role: loc_role,
             name: v.get("name")?.as_str()?.to_string(),
             value: v.get("value").and_then(|x| x.as_str()).map(|s| s.to_string()),
             automation_id: v
@@ -315,39 +328,66 @@ pub fn resolve_region_coord(
     }
 }
 
-/// Format AX elements into an indented human/LLM-friendly indexed tree string.
-pub fn format_ax_tree(window_title: &str, hwnd: isize, elements: &[AxElement]) -> String {
-    let mut out = format!("Window hwnd={} {:?}\n", hwnd, window_title);
+/// Format AX elements into the official CUA indexed accessibility tree string (`src\accessibility.rs`).
+pub fn format_ax_tree_with_app(
+    window_title: &str,
+    app_name: &str,
+    hwnd: isize,
+    elements: &[AxElement],
+) -> String {
+    let app_disp = if app_name.trim().is_empty() { "unknown" } else { app_name.trim() };
+    let mut out = format!("Window: {:?}, App: {} (hwnd={}).\n", window_title, app_disp, hwnd);
+    if let Some(focused_el) = elements.iter().find(|e| e.focused) {
+        out.push_str(&format!("The focused UI element is {}.\n", focused_el.index));
+    }
     for el in elements {
-        let indent = "  ".repeat(el.depth.min(12));
-        let mut line = format!("{}[{}] {}", indent, el.index, el.role);
-        if !el.name.is_empty() {
-            line.push_str(&format!(" {:?}", el.name));
-        }
-        if let Some(ref val) = el.value {
-            if !val.is_empty() && val != &el.name {
-                let clipped: String = val.chars().take(120).collect();
-                line.push_str(&format!(" value={:?}", clipped));
-            }
-        }
-        if let Some(ref aid) = el.automation_id {
-            if !aid.is_empty() {
-                line.push_str(&format!(" id={:?}", aid));
-            }
-        }
-        if !el.exposed_actions.is_empty() {
-            line.push_str(&format!(" actions={:?}", el.exposed_actions));
+        let indent = "  ".repeat(el.depth.min(20));
+        let role_en = canonical_role_en(&el.role);
+        let loc = if el.localized_role.trim().is_empty() || el.localized_role.eq_ignore_ascii_case(role_en) {
+            if role_en == "document" { "文档" } else { default_zh_for_role(role_en) }
+        } else {
+            el.localized_role.trim()
+        };
+        let clean_name = el.name.replace(['\r', '\n', '\t'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut line = format!("{}{} {} ({})", indent, el.index, role_en, loc);
+        if !clean_name.is_empty() {
+            line.push(' ');
+            line.push_str(&clean_name);
         }
         if !el.enabled {
             line.push_str(" [disabled]");
         }
-        if el.focused {
-            line.push_str(" [focused]");
-        }
-        line.push_str(&format!(" ({},{},{}x{})\n", el.x, el.y, el.width, el.height));
+        line.push('\n');
         out.push_str(&line);
+
+        let meta_indent = format!("{}  ", indent);
+        if let Some(ref val) = el.value {
+            let trimmed_val = val.trim_matches('\0').trim_end_matches(['\r', '\n']);
+            if !trimmed_val.is_empty() && trimmed_val != clean_name {
+                let clipped: String = trimmed_val.chars().take(500).collect();
+                if role_en == "document" || clipped.contains('\n') {
+                    out.push_str(&format!("{}Document text: ```\n{}\n```\n", meta_indent, clipped));
+                } else {
+                    out.push_str(&format!("{}Value: {}\n", meta_indent, clipped));
+                }
+            }
+        }
+        if !el.exposed_actions.is_empty() {
+            out.push_str(&format!("{}Secondary Actions: {}\n", meta_indent, el.exposed_actions.join(", ")));
+        }
+        if let Some(ref aid) = el.automation_id {
+            let clean_aid = aid.trim();
+            if !clean_aid.is_empty() {
+                out.push_str(&format!("{}ID: {}\n", meta_indent, clean_aid));
+            }
+        }
     }
     out
+}
+
+#[allow(dead_code)]
+pub fn format_ax_tree(window_title: &str, hwnd: isize, elements: &[AxElement]) -> String {
+    format_ax_tree_with_app(window_title, "app.exe", hwnd, elements)
 }
 
 /// Compute compact line diff between previous and current AX state strings.
@@ -385,48 +425,149 @@ pub fn diff_ax_state(prev: &str, curr: &str) -> String {
     out
 }
 
-pub fn control_type_name(ctrl_id: i32) -> &'static str {
+pub fn control_type_info(ctrl_id: i32) -> (&'static str, &'static str) {
     match ctrl_id {
-        50000 => "Button",
-        50001 => "Calendar",
-        50002 => "CheckBox",
-        50003 => "ComboBox",
-        50004 => "Edit",
-        50005 => "Hyperlink",
-        50006 => "Image",
-        50007 => "ListItem",
-        50008 => "List",
-        50009 => "Menu",
-        50010 => "MenuBar",
-        50011 => "MenuItem",
-        50012 => "ProgressBar",
-        50013 => "RadioButton",
-        50014 => "ScrollBar",
-        50015 => "Slider",
-        50016 => "Spinner",
-        50017 => "StatusBar",
-        50018 => "Tab",
-        50019 => "TabItem",
-        50020 => "Text",
-        50021 => "ToolBar",
-        50022 => "ToolTip",
-        50023 => "Tree",
-        50024 => "TreeItem",
-        50025 => "Custom",
-        50026 => "Group",
-        50027 => "Thumb",
-        50028 => "DataGrid",
-        50029 => "DataItem",
-        50030 => "Document",
-        50031 => "SplitButton",
-        50032 => "Window",
-        50033 => "Pane",
-        50034 => "Header",
-        50035 => "HeaderItem",
-        50036 => "Table",
-        50037 => "TitleBar",
-        50038 => "Separator",
-        _ => "Control",
+        50000 => ("button", "按钮"),
+        50001 => ("calendar", "日历"),
+        50002 => ("checkbox", "复选框"),
+        50003 => ("combo box", "组合框"),
+        50004 => ("text field", "编辑"),
+        50005 => ("hyperlink", "超链接"),
+        50006 => ("image", "图像"),
+        50007 => ("list item", "列表项目"),
+        50008 => ("list", "列表"),
+        50009 => ("menu", "菜单"),
+        50010 => ("menu bar", "菜单栏"),
+        50011 => ("menu item", "菜单项"),
+        50012 => ("progress bar", "进度栏"),
+        50013 => ("radio button", "单选按钮"),
+        50014 => ("scroll bar", "滚动条"),
+        50015 => ("slider", "滑块"),
+        50016 => ("spinner", "微调框"),
+        50017 => ("status bar", "状态栏"),
+        50018 => ("tab", "选项卡"),
+        50019 => ("tab item", "选项卡项目"),
+        50020 => ("text", "文本"),
+        50021 => ("toolbar", "工具栏"),
+        50022 => ("tooltip", "工具提示"),
+        50023 => ("tree", "树"),
+        50024 => ("tree item", "树项目"),
+        50025 => ("custom", "自定义"),
+        50026 => ("group", "组"),
+        50027 => ("thumb", "滑块柄"),
+        50028 => ("data grid", "数据网格"),
+        50029 => ("data item", "数据项"),
+        50030 => ("document", "文档"),
+        50031 => ("split button", "拆分按钮"),
+        50032 => ("window", "窗口"),
+        50033 => ("pane", "窗格"),
+        50034 => ("header", "标题"),
+        50035 => ("header item", "标题项"),
+        50036 => ("table", "表格"),
+        50037 => ("title bar", "标题栏"),
+        50038 => ("separator", "分隔符"),
+        50039 => ("semantic zoom", "语义缩放"),
+        50040 => ("app bar", "应用栏"),
+        _ => ("element", "元素"),
+    }
+}
+
+#[allow(dead_code)]
+pub fn control_type_name(ctrl_id: i32) -> &'static str {
+    control_type_info(ctrl_id).0
+}
+
+pub fn canonical_role_en(role: &str) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "button" => "button",
+        "calendar" => "calendar",
+        "checkbox" | "check box" => "checkbox",
+        "combobox" | "combo box" => "combo box",
+        "edit" | "text field" | "textfield" => "text field",
+        "hyperlink" | "link" => "hyperlink",
+        "image" => "image",
+        "listitem" | "list item" => "list item",
+        "list" => "list",
+        "menu" => "menu",
+        "menubar" | "menu bar" => "menu bar",
+        "menuitem" | "menu item" => "menu item",
+        "progressbar" | "progress bar" => "progress bar",
+        "radiobutton" | "radio button" => "radio button",
+        "scrollbar" | "scroll bar" => "scroll bar",
+        "slider" => "slider",
+        "spinner" => "spinner",
+        "statusbar" | "status bar" => "status bar",
+        "tab" => "tab",
+        "tabitem" | "tab item" => "tab item",
+        "text" => "text",
+        "toolbar" | "tool bar" => "toolbar",
+        "tooltip" | "tool tip" => "tooltip",
+        "tree" => "tree",
+        "treeitem" | "tree item" => "tree item",
+        "custom" => "custom",
+        "group" => "group",
+        "thumb" => "thumb",
+        "datagrid" | "data grid" => "data grid",
+        "dataitem" | "data item" => "data item",
+        "document" => "document",
+        "splitbutton" | "split button" => "split button",
+        "window" => "window",
+        "pane" => "pane",
+        "header" => "header",
+        "headeritem" | "header item" => "header item",
+        "table" => "table",
+        "titlebar" | "title bar" => "title bar",
+        "separator" => "separator",
+        "semanticzoom" | "semantic zoom" => "semantic zoom",
+        "appbar" | "app bar" => "app bar",
+        _ => "element",
+    }
+}
+
+pub fn default_zh_for_role(role_en: &str) -> &'static str {
+    match canonical_role_en(role_en) {
+        "button" => "按钮",
+        "calendar" => "日历",
+        "checkbox" => "复选框",
+        "combo box" => "组合框",
+        "text field" => "编辑",
+        "hyperlink" => "超链接",
+        "image" => "图像",
+        "list item" => "列表项目",
+        "list" => "列表",
+        "menu" => "菜单",
+        "menu bar" => "菜单栏",
+        "menu item" => "菜单项",
+        "progress bar" => "进度栏",
+        "radio button" => "单选按钮",
+        "scroll bar" => "滚动条",
+        "slider" => "滑块",
+        "spinner" => "微调框",
+        "status bar" => "状态栏",
+        "tab" => "选项卡",
+        "tab item" => "选项卡项目",
+        "text" => "文本",
+        "toolbar" => "工具栏",
+        "tooltip" => "工具提示",
+        "tree" => "树",
+        "tree item" => "树项目",
+        "custom" => "自定义",
+        "group" => "组",
+        "thumb" => "滑块柄",
+        "data grid" => "数据网格",
+        "data item" => "数据项",
+        "document" => "document",
+        "split button" => "拆分按钮",
+        "window" => "窗口",
+        "pane" => "窗格",
+        "header" => "标题",
+        "header item" => "标题项",
+        "table" => "表格",
+        "title bar" => "标题栏",
+        "separator" => "分隔符",
+        "semantic zoom" => "语义缩放",
+        "app bar" => "应用栏",
+        _ => "元素",
     }
 }
 
@@ -479,7 +620,7 @@ pub mod win {
         ScrollItemPattern_ScrollIntoView, SelectionItemPattern_AddToSelection,
         SelectionItemPattern_RemoveFromSelection, SelectionItemPattern_Select,
         TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-        TextPattern_get_DocumentRange, TextRange_FindText, TextRange_MoveEndpointByRange,
+        TextPattern_get_DocumentRange, TextRange_FindText, TextRange_GetText, TextRange_MoveEndpointByRange,
         TextRange_Select, TogglePattern_Toggle, TreeScope_Element, UiaCacheRequest, UiaCondition,
         UiaGetPatternProvider, UiaGetPropertyValue, UiaHUiaNodeFromVariant, UiaNavigate,
         UiaNodeFromHandle, UiaNodeRelease, UiaPatternRelease, UiaSetFocus, UiaTextRangeRelease,
@@ -492,6 +633,7 @@ pub mod win {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
+    const UIA_LOCALIZED_CONTROL_TYPE_PROP: i32 = 30004;
     const UIA_AUTOMATION_ID_PROP: i32 = 30011;
     const UIA_HAS_KEYBOARD_FOCUS_PROP: i32 = 30008;
     const UIA_IS_ENABLED_PROP: i32 = 30010;
@@ -675,6 +817,46 @@ pub mod win {
         res
     }
 
+    unsafe fn read_text_pattern_or_hwnd_text(node: HUIANODE) -> Option<String> {
+        let mut hpat: HUIAPATTERNOBJECT = ptr::null_mut();
+        if UiaGetPatternProvider(node, UIA_TextPatternId, &mut hpat) >= 0 && !hpat.is_null() {
+            let pat = PatternGuard(hpat);
+            let mut doc_range: HUIATEXTRANGE = ptr::null_mut();
+            if TextPattern_get_DocumentRange(pat.0, &mut doc_range) >= 0 && !doc_range.is_null() {
+                let doc = TextRangeGuard(doc_range);
+                let mut bstr: windows_sys::core::BSTR = ptr::null();
+                if TextRange_GetText(doc.0, 1024, &mut bstr) >= 0 && !bstr.is_null() {
+                    let s = bstr_to_string(bstr);
+                    SysFreeString(bstr);
+                    let clean = s.trim_matches('\0').trim_end_matches(['\r', '\n']).to_string();
+                    if !clean.is_empty() {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+        if let Some(child_hwnd_i32) = prop_i32(node, UIA_NATIVE_WINDOW_HANDLE_PROP) {
+            if child_hwnd_i32 != 0 {
+                let chwnd = child_hwnd_i32 as isize as HWND;
+                let len = SendMessageW(chwnd, WM_GETTEXTLENGTH, 0, 0);
+                if len > 0 && len < 65536 {
+                    let mut buf = vec![0u16; (len as usize) + 2];
+                    let got = SendMessageW(chwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize);
+                    if got > 0 {
+                        let s = String::from_utf16_lossy(&buf[..got as usize])
+                            .trim_matches('\0')
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
+                        if !s.is_empty() {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     unsafe fn navigate_node(hnode: HUIANODE, dir: NavigateDirection) -> Option<NodeGuard> {
         let mut cond = UiaCondition {
             ConditionType: ConditionType_True,
@@ -749,9 +931,17 @@ pub mod win {
                 if let Some((x, y, w, h)) = prop_rect(node) {
                     if !offscreen && w > 0 && h > 0 {
                         let ctrl_id = prop_i32(node, UIA_ControlTypePropertyId).unwrap_or(0);
-                        let role = control_type_name(ctrl_id).to_string();
+                        let (role_en, zh_default) = control_type_info(ctrl_id);
+                        let localized_role = prop_string(node, UIA_LOCALIZED_CONTROL_TYPE_PROP)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(role_en))
+                            .unwrap_or_else(|| zh_default.to_string());
+                        let role = role_en.to_string();
                         let name = prop_string(node, UIA_NamePropertyId).unwrap_or_default();
-                        let value = prop_string(node, UIA_ValueValuePropertyId);
+                        let mut value = prop_string(node, UIA_ValueValuePropertyId);
+                        if value.is_none() && matches!(ctrl_id, 50004 | 50030) {
+                            value = read_text_pattern_or_hwnd_text(node);
+                        }
                         let automation_id = prop_string(node, UIA_AUTOMATION_ID_PROP);
                         let enabled = prop_bool(node, UIA_IS_ENABLED_PROP, true);
                         let focused = prop_bool(node, UIA_HAS_KEYBOARD_FOCUS_PROP, false);
@@ -768,6 +958,7 @@ pub mod win {
                             out.push(AxElement {
                                 index: idx,
                                 role,
+                                localized_role,
                                 name,
                                 value,
                                 automation_id,
@@ -821,7 +1012,7 @@ pub mod win {
         }
         let root_guard = NodeGuard(root);
         let mut elements = Vec::new();
-        walk_uia_subtree(root_guard.0, 0, &[], 9, 400, &mut elements);
+        walk_uia_subtree(root_guard.0, 0, &[], MAX_UIA_TREE_DEPTH, MAX_UIA_TREE_ELEMENTS, &mut elements);
         Ok(elements)
     }
 
@@ -1022,7 +1213,7 @@ pub mod win {
                     }
                     Err("element does not support InvokePattern".to_string())
                 }
-                "default" | "dodefaultaction" => {
+                "defaultaction" | "default" | "dodefaultaction" => {
                     let mut hpat: HUIAPATTERNOBJECT = ptr::null_mut();
                     if UiaGetPatternProvider(node.0, UIA_LegacyIAccessiblePatternId, &mut hpat) >= 0
                         && !hpat.is_null()
@@ -1164,9 +1355,27 @@ mod tests {
 
     #[test]
     fn test_exposed_secondary_action_validation_and_tree_format() {
+        let paint_btn = AxElement {
+            index: 37,
+            role: "button".to_string(),
+            localized_role: "按钮".to_string(),
+            name: "文本".to_string(),
+            value: None,
+            automation_id: Some("TextTool".to_string()),
+            x: 330,
+            y: 90,
+            width: 28,
+            height: 28,
+            enabled: true,
+            focused: false,
+            depth: 8,
+            nav_path: vec![0, 1, 0, 0, 2],
+            exposed_actions: vec!["Invoke".to_string()],
+        };
         let el = AxElement {
-            index: 3,
-            role: "ComboBox".to_string(),
+            index: 38,
+            role: "combo box".to_string(),
+            localized_role: "组合框".to_string(),
             name: "Font".to_string(),
             value: Some("Consolas".to_string()),
             automation_id: Some("FontCombo".to_string()),
@@ -1175,13 +1384,15 @@ mod tests {
             width: 120,
             height: 28,
             enabled: true,
-            focused: false,
+            focused: true,
             depth: 1,
             nav_path: vec![0, 2],
             exposed_actions: vec!["Expand".to_string(), "Collapse".to_string()],
         };
-        let tree = format_ax_tree("Settings", 42, std::slice::from_ref(&el));
-        assert!(tree.contains("actions=[\"Expand\", \"Collapse\"]"), "tree={}", tree);
+        let tree = format_ax_tree_with_app("无标题 - 画图", "mspaint.exe", 42, &[paint_btn, el.clone()]);
+        assert!(tree.lines().any(|l| l.trim_start() == "37 button (按钮) 文本"), "tree={}", tree);
+        assert!(tree.contains("Secondary Actions: Expand, Collapse"), "tree={}", tree);
+        assert!(tree.contains("Value: Consolas"), "tree={}", tree);
         assert_eq!(validate_exposed_secondary_action(&el, "Expand").unwrap(), "Expand");
         assert_eq!(validate_exposed_secondary_action(&el, "collapse").unwrap(), "Collapse");
         assert!(validate_exposed_secondary_action(&el, "Toggle").is_err());

@@ -13,6 +13,99 @@ use serde_json::{json, Value};
 #[cfg(windows)]
 use std::path::PathBuf;
 
+const KNOWN_FOLDER_GUIDS: &[(&str, &str, &str)] = &[
+    ("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}", "SystemRoot", r"C:\Windows\System32"),
+    ("{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}", "SystemRoot", r"C:\Windows\SysWOW64"),
+    ("{F38BF404-1D43-42F2-9305-67DE0B28FC23}", "SystemRoot", r"C:\Windows"),
+    ("{6D809377-6AF0-444B-8957-A3773F02200E}", "ProgramFiles", r"C:\Program Files"),
+    ("{905E63B6-C1BF-494E-B29C-65B732D3D21A}", "ProgramFiles", r"C:\Program Files"),
+    ("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}", "ProgramFiles(x86)", r"C:\Program Files (x86)"),
+    ("{FD228CB7-AE11-4AE3-864C-16F3910AB8FE}", "SystemRoot", r"C:\Windows\Fonts"),
+];
+
+fn resolve_known_folder_root(guid: &str) -> Option<String> {
+    for &(g, env_key, fallback) in KNOWN_FOLDER_GUIDS {
+        if guid.eq_ignore_ascii_case(g) {
+            if env_key == "SystemRoot" {
+                if let Ok(sr) = std::env::var("SystemRoot") {
+                    let sr = sr.trim_end_matches(['\\', '/']);
+                    if !sr.is_empty() {
+                        if fallback.ends_with("System32") {
+                            return Some(format!(r"{}\System32", sr));
+                        } else if fallback.ends_with("SysWOW64") {
+                            return Some(format!(r"{}\SysWOW64", sr));
+                        } else if fallback.ends_with("Fonts") {
+                            return Some(format!(r"{}\Fonts", sr));
+                        } else {
+                            return Some(sr.to_string());
+                        }
+                    }
+                }
+            } else if let Ok(pf) = std::env::var(env_key) {
+                let pf = pf.trim_end_matches(['\\', '/']);
+                if !pf.is_empty() {
+                    return Some(pf.to_string());
+                }
+            }
+            return Some(fallback.to_string());
+        }
+    }
+    None
+}
+
+pub fn path_to_known_folder_aumid(path: &str) -> String {
+    let norm = path.trim().replace('/', "\\");
+    let low = norm.to_ascii_lowercase();
+    let mappings = [
+        (r"c:\windows\system32\", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\"),
+        (r"c:\windows\syswow64\", "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}\\"),
+        (r"c:\program files (x86)\", "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\"),
+        (r"c:\program files\", "{6D809377-6AF0-444B-8957-A3773F02200E}\\"),
+        (r"c:\windows\", "{F38BF404-1D43-42F2-9305-67DE0B28FC23}\\"),
+    ];
+    for (prefix, guid_prefix) in mappings {
+        if low.starts_with(prefix) {
+            return format!("{}{}", guid_prefix, &norm[prefix.len()..]);
+        }
+    }
+    norm
+}
+
+pub fn resolve_windows_app_launch(app: &str) -> Result<(String, Vec<String>, String), String> {
+    let trimmed = app.trim();
+    if trimmed.is_empty() {
+        return Err("launch_app target must be non-empty".to_string());
+    }
+    if trimmed.starts_with('{') {
+        if let Some(close_idx) = trimmed.find('}') {
+            let guid = &trimmed[..=close_idx];
+            let rest = trimmed[close_idx + 1..].trim_start_matches(['\\', '/']);
+            if let Some(root) = resolve_known_folder_root(guid) {
+                if rest.is_empty() {
+                    return Err(format!("KnownFolder AUMID '{}' is missing relative executable", trimmed));
+                }
+                let full = format!(r"{}\{}", root, rest.replace('/', "\\"));
+                let hint = full.rsplit(['\\', '/']).next().unwrap_or(rest).to_string();
+                return Ok((full, Vec::new(), hint));
+            }
+        }
+    }
+    if trimmed.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
+        let explorer = resolve_known_folder_root("{F38BF404-1D43-42F2-9305-67DE0B28FC23}")
+            .map(|w| format!(r"{}\explorer.exe", w))
+            .unwrap_or_else(|| r"C:\Windows\explorer.exe".to_string());
+        return Ok((explorer, vec![trimmed.to_string()], String::new()));
+    }
+    if trimmed.contains('!') && !trimmed.contains('\\') && !trimmed.contains('/') {
+        let explorer = resolve_known_folder_root("{F38BF404-1D43-42F2-9305-67DE0B28FC23}")
+            .map(|w| format!(r"{}\explorer.exe", w))
+            .unwrap_or_else(|| r"C:\Windows\explorer.exe".to_string());
+        return Ok((explorer, vec![format!(r"shell:AppsFolder\{}", trimmed)], String::new()));
+    }
+    let hint = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).to_string();
+    Ok((trimmed.to_string(), Vec::new(), hint))
+}
+
 /// Build a valid Windows `HTML Format` (`CF_HTML` v0.9) UTF-8 byte payload with exact byte offsets.
 pub fn build_cf_html_payload(fragment: &str) -> Vec<u8> {
     const PREFIX: &str = "<html>\r\n<body>\r\n<!--StartFragment-->";
@@ -216,9 +309,13 @@ pub fn match_unique_app_window(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
+            let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let app_stem = std::path::Path::new(app).file_stem().and_then(|s| s.to_str()).unwrap_or(app);
             app.eq_ignore_ascii_case(q)
+                || app_stem.eq_ignore_ascii_case(q)
                 || path.eq_ignore_ascii_case(q)
                 || base.eq_ignore_ascii_case(q)
+                || stem.eq_ignore_ascii_case(q)
                 || title.eq_ignore_ascii_case(q)
         })
         .map(|(h, _, _, _)| *h)
@@ -583,7 +680,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
@@ -660,9 +757,9 @@ mod imp {
             }
             let full = String::from_utf16_lossy(&buf[..sz as usize]);
             let name = std::path::Path::new(&full)
-                .file_stem()
+                .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("app")
+                .unwrap_or("app.exe")
                 .to_string();
             (name, full)
         }
@@ -688,7 +785,10 @@ mod imp {
         } else {
             String::new()
         };
-        if crate::cua_overlay::is_cua_overlay_class(&class_name) {
+        if crate::cua_overlay::is_cua_overlay_class(&class_name)
+            || class_name == "IME"
+            || class_name == "MSCTFIME UI"
+        {
             return 1;
         }
         let mut tbuf = [0u16; 512];
@@ -698,6 +798,9 @@ mod imp {
         } else {
             String::new()
         };
+        if matches!(title.as_str(), "Default IME" | "MSCTFIME UI" | "Backstop Window" | "Input Occlusion Window") {
+            return 1;
+        }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let is_popup_menu = class_name == "#32768"
             || class_name == "ComboLBox"
@@ -1113,7 +1216,7 @@ mod imp {
     ) -> Result<String, String> {
         // Windows native apps ALWAYS return full accessibility state
         let elements = cua_ax::win::collect_window_ax_elements(win.hwnd)?;
-        let full_text = cua_ax::format_ax_tree(&win.title, win.hwnd, &elements);
+        let full_text = cua_ax::format_ax_tree_with_app(&win.title, &win.app, win.hwnd, &elements);
         let mut cache = cua_ax::load_session_cache(sid);
         let entry = cache.windows.entry(win.hwnd).or_default();
         entry.last_ax_text = Some(full_text.clone());
@@ -1194,11 +1297,16 @@ mod imp {
             let app_id = if w.app_path.is_empty() {
                 w.app.clone()
             } else {
-                w.app_path.clone()
+                path_to_known_folder_aumid(&w.app_path)
             };
+            let disp = std::path::Path::new(&w.app)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&w.app)
+                .to_string();
             let entry = grouped
                 .entry(app_id)
-                .or_insert_with(|| (w.app.clone(), Vec::new()));
+                .or_insert_with(|| (disp, Vec::new()));
             entry.1.push(json!({
                 "id": w.hwnd,
                 "app": w.app,
@@ -1673,7 +1781,23 @@ mod imp {
     pub fn dispatch_cua_win(req: &Value) -> Result<Value, String> {
         let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
         if action.eq_ignore_ascii_case("launch") || action.eq_ignore_ascii_case("launch_app") {
-            let app = req.get("app").and_then(|v| v.as_str()).ok_or("missing app to launch")?;
+            let raw_app = req.get("app").and_then(|v| v.as_str()).ok_or("missing app to launch")?;
+            let (prog, extra_args, exe_hint) = resolve_windows_app_launch(raw_app)?;
+            let count_matching = |hint: &str| -> usize {
+                if hint.is_empty() { return 0; }
+                let mut q = serde_json::Map::new();
+                q.insert("action".into(), json!("listWindows"));
+                if let Some(sid) = req.get("sessionId") { q.insert("sessionId".into(), sid.clone()); }
+                if let Some(u) = req.get("user") { q.insert("user".into(), u.clone()); }
+                let stem = std::path::Path::new(hint).file_stem().and_then(|s| s.to_str()).unwrap_or(hint).to_ascii_lowercase();
+                dispatch_cua_win(&Value::Object(q))
+                    .ok()
+                    .and_then(|r| r.get("windows").and_then(|w| w.as_array()).map(|arr| {
+                        arr.iter().filter(|it| it.get("app").and_then(|a| a.as_str()).map(|a| a.to_ascii_lowercase().contains(&stem)).unwrap_or(false)).count()
+                    }))
+                    .unwrap_or(0)
+            };
+            let before_count = count_matching(&exe_hint);
             let mut launch_args = Vec::new();
             if let Some(sid) = req.get("sessionId").and_then(|v| v.as_u64()) {
                 launch_args.push("--session".to_string());
@@ -1683,13 +1807,24 @@ mod imp {
                 launch_args.push("--expect-user".to_string());
                 launch_args.push(u.to_string());
             }
-            launch_args.push(app.to_string());
+            launch_args.push(prog.clone());
+            launch_args.extend(extra_args);
             let code = crate::win_runas::run_desktop_launch(&launch_args);
-            return if code == 0 {
-                Ok(json!({ "ok": true, "action": "launch", "app": app }))
+            if code != 0 {
+                return Err(format!("launch '{}' (resolved '{}') failed (exit={})", raw_app, prog, code));
+            }
+            if !exe_hint.is_empty() {
+                let deadline = Instant::now() + Duration::from_millis(3200);
+                while Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(160));
+                    if count_matching(&exe_hint) > before_count {
+                        break;
+                    }
+                }
             } else {
-                Err(format!("launch '{}' failed (exit={})", app, code))
-            };
+                thread::sleep(Duration::from_millis(450));
+            }
+            return Ok(json!({ "ok": true, "action": "launch", "app": raw_app, "resolved": prog }));
         }
 
         // Browser CDP commands operate over 127.0.0.1 TCP and can run directly if already in user session,
@@ -1753,6 +1888,18 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_known_folder_aumid_resolution_and_roundtrip() {
+        let (prog, args, hint) = resolve_windows_app_launch(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\mspaint.exe").unwrap();
+        assert!(prog.to_ascii_lowercase().ends_with(r"\system32\mspaint.exe"));
+        assert!(args.is_empty());
+        assert_eq!(hint.to_ascii_lowercase(), "mspaint.exe");
+        assert_eq!(path_to_known_folder_aumid(r"C:\Windows\System32\mspaint.exe"), r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\mspaint.exe");
+        let (uwp_prog, uwp_args, _) = resolve_windows_app_launch("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App").unwrap();
+        assert!(uwp_prog.to_ascii_lowercase().ends_with("explorer.exe"));
+        assert_eq!(uwp_args, vec!["shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"]);
+    }
 
     #[test]
     fn test_cli_tokens_to_request_full_actions() {
@@ -1820,9 +1967,9 @@ mod tests {
         assert!(validate_windows_native_select_text().is_err());
 
         let wins = vec![
-            (101isize, "CalculatorApp".to_string(), r"C:\Windows\System32\calc.exe".to_string(), "Calculator".to_string()),
-            (202isize, "Code".to_string(), r"C:\Program Files\VSCode\Code.exe".to_string(), "main.rs - DropbearWin".to_string()),
-            (203isize, "Code".to_string(), r"C:\Program Files\VSCode\Code.exe".to_string(), "qjs.rs - DropbearWin".to_string()),
+            (101isize, "calc.exe".to_string(), r"C:\Windows\System32\calc.exe".to_string(), "Calculator".to_string()),
+            (202isize, "Code.exe".to_string(), r"C:\Program Files\VSCode\Code.exe".to_string(), "main.rs - DropbearWin".to_string()),
+            (203isize, "Code.exe".to_string(), r"C:\Program Files\VSCode\Code.exe".to_string(), "qjs.rs - DropbearWin".to_string()),
         ];
         assert_eq!(match_unique_app_window("Calculator", &wins).unwrap(), 101);
         assert!(match_unique_app_window("Code", &wins).is_err());

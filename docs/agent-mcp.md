@@ -258,3 +258,10 @@ build/mcp-venv/bin/python tests/test_session_display.py 3 agent --change
 
 本项目使用官方 [MCP Python SDK v1](https://py.sdk.modelcontextprotocol.io/v1/)
 的 FastMCP stdio API，并约束 `mcp<2` 以固定 API 主版本。
+
+## 原生内置 CUA 与 cua_repl MCP 服务（纯 Rust 零外部依赖）
+
+当前 Rust 版 `dropbear-win-x64.exe` 直接内嵌两套原生 stdio / SSH MCP 服务，无需外部 Python 或 Node.js：
+
+1. **通用运维与脚本 MCP（`--mcp` / `ssh user@host __dropbear_win_mcp_serve__`）**：内建 `dropbear_qjs`（QuickJS-NG）、`dropbear_cua_repl`、`dropbear_cua`、`dropbear_session_screenshot`、`dropbear_runas_user`、`dropbear_wsl` 等。
+2. **独立 1:1 `cua_repl` 桌面控制 MCP（`--cua-mcp [--session <id>]` / `ssh user@host "__dropbear_win_cua_mcp_serve__ [--session <id>]"`）**：暴露 `js`、`js_reset`、`js_add_node_module_dir`、`turn_ended` 四个标准工具，内置 18 层双语 UIAutomation 无障碍树、KnownFolder/UWP 应用启动、多区域弹窗截图以及像素级复刻视觉覆盖层（`--cua-overlay-daemon`）。

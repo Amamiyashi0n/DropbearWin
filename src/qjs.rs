@@ -11,6 +11,39 @@ use std::sync::{Arc, Mutex};
 const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STACK_BYTES: usize = 2 * 1024 * 1024;
 
+static CUA_REPL_TARGET: std::sync::OnceLock<Mutex<(Option<u32>, Option<String>)>> = std::sync::OnceLock::new();
+fn cua_target_cell() -> &'static Mutex<(Option<u32>, Option<String>)> {
+    CUA_REPL_TARGET.get_or_init(|| {
+        let env_sid = env::var("CUA_SESSION").ok().and_then(|s| s.trim().parse::<u32>().ok());
+        let env_user = env::var("CUA_USER").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        Mutex::new((env_sid, env_user))
+    })
+}
+pub fn set_cua_repl_target(session_id: Option<u32>, user: Option<String>) {
+    if let Ok(mut guard) = cua_target_cell().lock() {
+        if session_id.is_some() { guard.0 = session_id; }
+        if let Some(u) = user.filter(|s| !s.trim().is_empty()) { guard.1 = Some(u); }
+    }
+}
+pub fn get_cua_repl_target() -> (Option<u32>, Option<String>) {
+    cua_target_cell().lock().map(|g| g.clone()).unwrap_or((None, None))
+}
+fn dispatch_cua_json_with_target(req_json: &str) -> Result<String, String> {
+    let mut val: serde_json::Value = serde_json::from_str(req_json).map_err(|e| format!("invalid cua request JSON: {}", e))?;
+    if let Some(obj) = val.as_object_mut() {
+        if !obj.contains_key("sessionId") && !obj.contains_key("user") {
+            let (def_sid, def_user) = get_cua_repl_target();
+            if let Some(sid) = def_sid { obj.insert("sessionId".to_string(), json!(sid)); }
+            else if let Some(u) = def_user { obj.insert("user".to_string(), json!(u)); }
+        }
+    }
+    let out = crate::cua::dispatch_cua_value(&val)?;
+    serde_json::to_string(&out).map_err(|e| format!("json serialize error: {}", e))
+}
+fn now_ms_f64() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+}
+
 pub struct QjsOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -314,6 +347,43 @@ const BOOTSTRAP_JS: &str = r#"
     return res;
   }
 
+  let _nextTimerId = 1;
+  const _timers = new Map();
+  globalThis.setTimeout = function (cb, delay) {
+    if (typeof cb !== 'function') throw new TypeError('setTimeout callback must be a function');
+    const id = _nextTimerId++;
+    const ms = Math.max(0, Number(delay) || 0);
+    const args = [];
+    for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
+    _timers.set(id, { id, due: __host_now_ms() + ms, cb, args, interval: null });
+    return id;
+  };
+  globalThis.clearTimeout = function (id) { _timers.delete(Number(id)); };
+  globalThis.setInterval = function (cb, delay) {
+    if (typeof cb !== 'function') throw new TypeError('setInterval callback must be a function');
+    const id = _nextTimerId++;
+    const ms = Math.max(1, Number(delay) || 1);
+    const args = [];
+    for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
+    _timers.set(id, { id, due: __host_now_ms() + ms, cb, args, interval: ms });
+    return id;
+  };
+  globalThis.clearInterval = globalThis.clearTimeout;
+  globalThis.queueMicrotask = function (cb) { Promise.resolve().then(cb); };
+  globalThis.__pumpTimers = function () {
+    if (_timers.size === 0) return -1;
+    const now = __host_now_ms();
+    let earliest = null;
+    for (const t of _timers.values()) { if (!earliest || t.due < earliest.due) earliest = t; }
+    if (!earliest) return -1;
+    if (earliest.due <= now) {
+      if (earliest.interval !== null) earliest.due = now + earliest.interval;
+      else _timers.delete(earliest.id);
+      earliest.cb.apply(globalThis, earliest.args);
+      return 0;
+    }
+    return Math.min(50, Math.ceil(earliest.due - now));
+  };
   globalThis.__inCuaRepl = false;
   globalThis.__cuaEmittedBlocks = [];
   globalThis.__cuaObservations = [];
@@ -321,6 +391,44 @@ const BOOTSTRAP_JS: &str = r#"
   globalThis.__cuaBootstrapped = false;
   globalThis.__cuaShownDocs = [];
   globalThis.__cuaShownBrowserIds = {};
+  globalThis.__cuaNodeModuleDirs = [];
+  globalThis.__cuaModuleCache = {};
+  globalThis.require = function (spec) {
+    const id = String(spec || '');
+    const clean = id.startsWith('node:') ? id.slice(5) : id;
+    if (clean === 'fs') return globalThis.fs;
+    if (clean === 'path') return globalThis.path;
+    if (clean === 'http' || clean === 'https') return globalThis.http;
+    const bs = String.fromCharCode(92);
+    const dirs = Array.isArray(globalThis.__cuaNodeModuleDirs) ? globalThis.__cuaNodeModuleDirs : [];
+    for (let i = 0; i < dirs.length; i++) {
+      let base = String(dirs[i]).split(bs).join('/');
+      while (base.endsWith('/')) base = base.slice(0, -1);
+      const candidates = [base + '/' + id, base + '/' + id + '.js', base + '/' + id + '/index.js'];
+      const pkgJson = base + '/' + id + '/package.json';
+      if (globalThis.fs.exists(pkgJson)) {
+        try {
+          const pj = globalThis.fs.readJson(pkgJson);
+          if (pj && typeof pj.main === 'string') candidates.unshift(base + '/' + id + '/' + pj.main);
+        } catch (_) {}
+      }
+      for (let j = 0; j < candidates.length; j++) {
+        const fp = candidates[j];
+        if (globalThis.fs.exists(fp)) {
+          if (globalThis.__cuaModuleCache[fp]) return globalThis.__cuaModuleCache[fp].exports;
+          const mod = { exports: {} };
+          globalThis.__cuaModuleCache[fp] = mod;
+          const code = globalThis.fs.read(fp);
+          const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', code);
+          const norm = fp.split(bs).join('/');
+          const slash = norm.lastIndexOf('/');
+          fn(mod.exports, globalThis.require, mod, fp, slash >= 0 ? norm.slice(0, slash) : base);
+          return mod.exports;
+        }
+      }
+    }
+    throw new Error("Cannot find module '" + id + "'");
+  };
 
   function _pushTextBlock(text, isAutoObs) {
     if (Array.isArray(globalThis.__cuaEmittedBlocks)) {
@@ -1262,6 +1370,7 @@ pub fn execute_qjs_streaming(
 
     let exit_code: u32 = ctx.with(|ctx| {
         let globals = ctx.globals();
+        let _ = globals.set("__host_now_ms", Function::new(ctx.clone(), now_ms_f64));
 
         let out_hook = hooks.as_ref().and_then(|h| h.on_stdout.clone());
         let err_hook = if parsed.merge_stderr {
@@ -1588,7 +1697,7 @@ pub fn execute_qjs_streaming(
         let _ = globals.set(
             "__host_cua_json",
             Function::new(ctx.clone(), |req_json: String| {
-                match crate::cua::dispatch_cua_json(&req_json) {
+                match dispatch_cua_json_with_target(&req_json) {
                     Ok(resp_json) => ok_str(resp_json),
                     Err(e) => err_str(e),
                 }
@@ -1720,86 +1829,119 @@ pub fn run_qjs_cli(cli_args: &[String]) -> i32 {
 
 /// Rewrite top-level `let`/`const`/`var` bindings (at depth 0) to `globalThis.<name> =`
 /// and wrap in an async IIFE so `cua_repl` supports top-level `await` AND persistent variables across calls.
-pub fn wrap_persistent_repl_async(code: &str) -> String {
-    // Split into top-level statements on `;` or `\n` when depth == 0 and outside quotes
-    let mut stmts: Vec<String> = Vec::new();
-    let mut cur = String::new();
+fn is_ident_start(b: u8) -> bool { b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80 }
+fn is_ident_cont(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80 }
+#[allow(dead_code)]
+pub fn wrap_persistent_repl_async(code: &str) -> String { rewrite_repl_code_candidates(code).0 }
+pub fn rewrite_repl_code_candidates(code: &str) -> (String, Option<String>) {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut edits: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut stmt_starts: Vec<usize> = Vec::new();
+    let mut i = 0usize;
     let mut depth: i32 = 0;
-    let mut quote: Option<char> = None;
-    let mut chars = code.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == '\\' {
-                if let Some(nx) = chars.next() {
-                    cur.push(nx);
+    let mut at_stmt_start = true;
+    let mut prev_can_start_regex = true;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' && depth == 0 {
+                let mut k = i + 1;
+                while k < len && matches!(bytes[k], b' ' | b'\t' | b'\r') { k += 1; }
+                if k < len {
+                    let nb = bytes[k];
+                    let rest = &code[k..];
+                    let is_cont = matches!(nb, b'.' | b'?' | b':' | b'|' | b'&' | b'+' | b'-' | b'*' | b'=' | b',' | b')' | b']' | b'}')
+                        || rest.starts_with("else ") || rest.starts_with("else{") || rest.starts_with("else\n") || rest.starts_with("else\r")
+                        || rest.starts_with("catch ") || rest.starts_with("catch(") || rest.starts_with("finally ") || rest.starts_with("finally{");
+                    if is_cont { at_stmt_start = false; } else { at_stmt_start = true; prev_can_start_regex = true; }
                 }
-            } else if ch == q {
-                quote = None;
             }
-            continue;
+            i += 1; continue;
         }
-        match ch {
-            '"' | '\'' | '`' => {
-                quote = Some(ch);
-                cur.push(ch);
-            }
-            '{' | '(' | '[' => {
-                depth += 1;
-                cur.push(ch);
-            }
-            '}' | ')' | ']' => {
-                depth = (depth - 1).max(0);
-                cur.push(ch);
-            }
-            ';' | '\n' if depth == 0 => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    stmts.push(t.to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.trim().is_empty() {
-        stmts.push(cur.trim().to_string());
-    }
-
-    for stmt in &mut stmts {
-        for kw in ["let ", "const ", "var "] {
-            if let Some(rest) = stmt.strip_prefix(kw) {
-                let ident_len = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
-                    .count();
-                if ident_len > 0 {
-                    let after_ident = rest[ident_len..].trim_start();
-                    if after_ident.starts_with('=') && !after_ident.starts_with("==") {
-                        *stmt = format!("globalThis.{}{}", &rest[..ident_len], &rest[ident_len..]);
-                        break;
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' { i += 2; while i < len && bytes[i] != b'\n' { i += 1; } continue; }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' { i += 2; while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; } i = (i + 2).min(len); continue; }
+        if depth == 0 && at_stmt_start {
+            let rest_kw = &code[i..];
+            let is_else_or_catch = rest_kw.starts_with("else ") || rest_kw.starts_with("else{") || rest_kw.starts_with("else\n") || rest_kw.starts_with("else\r")
+                || rest_kw.starts_with("catch ") || rest_kw.starts_with("catch(") || rest_kw.starts_with("finally ") || rest_kw.starts_with("finally{");
+            if !is_else_or_catch { stmt_starts.push(i); }
+            at_stmt_start = false;
+            for kw in ["const", "let", "var"] {
+                if code[i..].starts_with(kw) {
+                    let after_kw = i + kw.len();
+                    if after_kw < len && bytes[after_kw].is_ascii_whitespace() {
+                        let mut p = after_kw;
+                        while p < len && bytes[p].is_ascii_whitespace() { p += 1; }
+                        if p < len && is_ident_start(bytes[p]) {
+                            let id_start = p;
+                            while p < len && is_ident_cont(bytes[p]) { p += 1; }
+                            let id_end = p;
+                            while p < len && bytes[p].is_ascii_whitespace() { p += 1; }
+                            if id_end > id_start && p < len && bytes[p] == b'=' && (p + 1 >= len || bytes[p + 1] != b'=') {
+                                edits.push((i, id_start, "globalThis."));
+                            }
+                        }
                     }
+                    break;
                 }
             }
         }
-    }
-
-    if let Some(last_idx) = stmts.iter().rposition(|s| !s.trim().is_empty() && !s.trim_start().starts_with("//")) {
-        let t = stmts[last_idx].trim_start();
-        let is_stmt = ["return ", "throw ", "if ", "if(", "for ", "for(", "while ", "while(", "switch ", "try ", "try{", "function ", "async function ", "class ", "}"]
-            .iter()
-            .any(|p| t.starts_with(p));
-        if !is_stmt {
-            stmts[last_idx] = format!("return ({});", t.trim_end_matches(';'));
+        if b == 0x27 || b == 0x22 || b == 0x60 {
+            let quote = b; i += 1;
+            while i < len { if bytes[i] == b'\\' { i = (i + 2).min(len); continue; } if bytes[i] == quote { i += 1; break; } i += 1; }
+            prev_can_start_regex = false; continue;
+        }
+        if b == b'/' && prev_can_start_regex {
+            i += 1; let mut in_char_class = false;
+            while i < len {
+                if bytes[i] == b'\\' { i = (i + 2).min(len); continue; }
+                if bytes[i] == b'[' { in_char_class = true; } else if bytes[i] == b']' { in_char_class = false; }
+                else if bytes[i] == b'/' && !in_char_class { i += 1; while i < len && bytes[i].is_ascii_alphabetic() { i += 1; } break; }
+                else if bytes[i] == b'\n' { break; }
+                i += 1;
+            }
+            prev_can_start_regex = false; continue;
+        }
+        match b {
+            b'{' | b'(' | b'[' => { depth += 1; prev_can_start_regex = true; i += 1; }
+            b'}' => { depth = (depth - 1).max(0); prev_can_start_regex = false; if depth == 0 { at_stmt_start = true; } i += 1; }
+            b')' | b']' => { depth = (depth - 1).max(0); prev_can_start_regex = false; i += 1; }
+            b';' => { prev_can_start_regex = true; if depth == 0 { at_stmt_start = true; } i += 1; }
+            _ if is_ident_start(b) => {
+                let start = i; i += 1; while i < len && is_ident_cont(bytes[i]) { i += 1; }
+                let word = &code[start..i];
+                prev_can_start_regex = matches!(word, "return" | "throw" | "case" | "delete" | "void" | "typeof" | "instanceof" | "in" | "of" | "new" | "await" | "yield" | "else" | "do");
+            }
+            _ if b.is_ascii_digit() => { i += 1; while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') { i += 1; } prev_can_start_regex = false; }
+            _ => { prev_can_start_regex = matches!(b, b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'%' | b'&' | b'|' | b'^' | b'~' | b'?' | b':' | b','); i += 1; }
         }
     }
-
-    format!(
-        "globalThis.__inCuaRepl = true; globalThis.__cuaEmittedBlocks = []; globalThis.__cuaObservations = []; globalThis.__cuaSuppressReturnEcho = false; globalThis.__cuaReplDone = false; globalThis.__cuaReplErr = null; globalThis.__cuaReplVal = undefined;\n__ensureCuaReplBootstrap();\n(async () => {{\n{}\n}})().then((v) => {{ globalThis.__cuaReplVal = v; globalThis.__cuaReplDone = true; }}, (e) => {{ globalThis.__cuaReplErr = (e && e.stack) ? String(e.stack) : String(e); globalThis.__cuaReplDone = true; }});",
-        stmts.join(";\n")
-    )
+    let orig_last_start = stmt_starts.last().copied();
+    let mut rewritten = String::with_capacity(code.len() + edits.len() * 8);
+    let mut cursor = 0usize;
+    let mut mapped_last_start: Option<usize> = None;
+    for &(s, e, rep) in &edits {
+        if let Some(ls) = orig_last_start { if mapped_last_start.is_none() && ls <= s { mapped_last_start = Some(rewritten.len() + (ls - cursor)); } }
+        rewritten.push_str(&code[cursor..s]);
+        if orig_last_start == Some(s) { mapped_last_start = Some(rewritten.len()); }
+        rewritten.push_str(rep);
+        cursor = e;
+    }
+    if let Some(ls) = orig_last_start { if mapped_last_start.is_none() && ls >= cursor { mapped_last_start = Some(rewritten.len() + (ls - cursor)); } }
+    rewritten.push_str(&code[cursor..]);
+    let return_candidate = mapped_last_start.and_then(|ls| {
+        let tail = rewritten[ls..].trim();
+        if tail.is_empty() { return None; }
+        let non_expr = ["return ", "return;", "throw ", "if ", "if(", "else ", "else{", "for ", "for(", "while ", "while(", "do ", "do{", "switch ", "switch(", "try ", "try{", "function ", "async function ", "class ", "const ", "let ", "var ", "{", "}"].iter().any(|p| tail.starts_with(p));
+        if non_expr { return None; }
+        let expr_body = tail.trim_end_matches(';').trim();
+        if expr_body.is_empty() { return None; }
+        let prefix = &rewritten[..ls];
+        Some(format!("{}return (\n{}\n);", prefix, expr_body))
+    });
+    (rewritten, return_candidate)
 }
-
 fn coalesce_repl_blocks(raw_blocks: Vec<ReplContentBlock>) -> Vec<ReplContentBlock> {
     let mut out: Vec<ReplContentBlock> = Vec::new();
     for blk in raw_blocks {
@@ -1829,6 +1971,7 @@ fn coalesce_repl_blocks(raw_blocks: Vec<ReplContentBlock>) -> Vec<ReplContentBlo
 enum ReplMsg {
     Eval(String, std::sync::mpsc::Sender<Result<CuaReplOutcome, String>>),
     Reset(std::sync::mpsc::Sender<()>),
+    AddModuleDir(String, std::sync::mpsc::Sender<()>),
 }
 
 static CUA_REPL_TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<ReplMsg>>> = std::sync::OnceLock::new();
@@ -1847,6 +1990,7 @@ fn init_persistent_repl_runtime() -> Result<(Runtime, Context, Arc<Mutex<Vec<u8>
     let err_c = err_b.clone();
     ctx.with(|c| -> Result<(), String> {
         let g = c.globals();
+        let _ = g.set("__host_now_ms", Function::new(c.clone(), now_ms_f64));
         let o1 = out_c.clone();
         let _ = g.set("__host_stdout", Function::new(c.clone(), move |s: String| {
             if let Ok(mut b) = o1.lock() { b.extend_from_slice(s.as_bytes()); }
@@ -1970,7 +2114,7 @@ fn init_persistent_repl_runtime() -> Result<(Runtime, Context, Arc<Mutex<Vec<u8>
                 Err(e) => err_str(e),
             }
         }));
-        let _ = g.set("__host_cua_json", Function::new(c.clone(), |req_s: String| match crate::cua::dispatch_cua_json(&req_s) {
+        let _ = g.set("__host_cua_json", Function::new(c.clone(), |req_s: String| match dispatch_cua_json_with_target(&req_s) {
             Ok(j) => ok_str(j),
             Err(e) => err_str(e),
         }));
@@ -1989,38 +2133,48 @@ fn init_persistent_repl_runtime() -> Result<(Runtime, Context, Arc<Mutex<Vec<u8>
     Ok((rt, ctx, out_b, err_b))
 }
 
-fn eval_on_repl_context(
-    ctx: &Context,
-    out_b: &Arc<Mutex<Vec<u8>>>,
-    err_b: &Arc<Mutex<Vec<u8>>>,
-    code: &str,
-) -> Result<CuaReplOutcome, String> {
+fn build_async_runner_script(body: &str) -> String { format!("(async () => {{\n{}\n}})", body) }
+fn eval_on_repl_context(ctx: &Context, out_b: &Arc<Mutex<Vec<u8>>>, err_b: &Arc<Mutex<Vec<u8>>>, code: &str) -> Result<CuaReplOutcome, String> {
     if let Ok(mut b) = out_b.lock() { b.clear(); }
     if let Ok(mut b) = err_b.lock() { b.clear(); }
-    let wrapped = wrap_persistent_repl_async(code);
+    let (rewritten, return_cand) = rewrite_repl_code_candidates(code);
     let raw_res = ctx.with(|c| -> Result<String, String> {
-        c.eval::<(), _>(wrapped.as_bytes()).catch(&c).map_err(|e| format!("{}", e))?;
+        c.eval::<(), _>("globalThis.__inCuaRepl = true; globalThis.__cuaEmittedBlocks = []; globalThis.__cuaObservations = []; globalThis.__cuaSuppressReturnEcho = false; globalThis.__cuaReplDone = false; globalThis.__cuaReplErr = null; globalThis.__cuaReplVal = undefined; __ensureCuaReplBootstrap();").catch(&c).map_err(|e| format!("{}", e))?;
+        let runner_fn: Function = if let Some(ref with_ret) = return_cand {
+            match c.eval::<Function, _>(build_async_runner_script(with_ret).as_bytes()).catch(&c) {
+                Ok(f) => f,
+                Err(_) => c.eval::<Function, _>(build_async_runner_script(&rewritten).as_bytes()).catch(&c).map_err(|e| format!("{}", e))?,
+            }
+        } else {
+            c.eval::<Function, _>(build_async_runner_script(&rewritten).as_bytes()).catch(&c).map_err(|e| format!("{}", e))?
+        };
+        let _ = c.globals().set("__cuaActiveRunner", runner_fn);
+        c.eval::<(), _>("(globalThis.__cuaActiveRunner)().then((v) => { globalThis.__cuaReplVal = v; globalThis.__cuaReplDone = true; }, (e) => { globalThis.__cuaReplErr = (e && e.stack) ? String(e.stack) : String(e); globalThis.__cuaReplDone = true; }); delete globalThis.__cuaActiveRunner;").catch(&c).map_err(|e| format!("{}", e))?;
+        loop {
+            let _ = c.drain_jobs();
+            let done: bool = c.globals().get("__cuaReplDone").unwrap_or(true);
+            if done { break; }
+            match c.eval::<i32, _>("__pumpTimers()").catch(&c) {
+                Ok(wait_ms) if wait_ms < 0 => break,
+                Ok(0) => continue,
+                Ok(wait_ms) => std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64)),
+                Err(e) => return Err(format!("{}", e)),
+            }
+        }
         let _ = c.drain_jobs();
         let err_opt: Option<String> = c.globals().get("__cuaReplErr").ok().flatten();
-        if let Some(err_msg) = err_opt {
-            return Err(err_msg);
-        }
-        let summary: String = c.eval(
-            "JSON.stringify({ hasVal: globalThis.__cuaReplVal !== undefined, suppressEcho: !!globalThis.__cuaSuppressReturnEcho, value: (globalThis.__cuaReplVal === undefined ? null : __dropbear_fmt(globalThis.__cuaReplVal)), blocks: globalThis.__cuaEmittedBlocks || [], observations: globalThis.__cuaObservations || [] })"
-        ).catch(&c).map_err(|e| format!("{}", e))?;
+        if let Some(err_msg) = err_opt { return Err(err_msg); }
+        let summary: String = c.eval("JSON.stringify({ hasVal: globalThis.__cuaReplVal !== undefined, suppressEcho: !!globalThis.__cuaSuppressReturnEcho, value: (globalThis.__cuaReplVal === undefined ? null : __dropbear_fmt(globalThis.__cuaReplVal)), blocks: globalThis.__cuaEmittedBlocks || [], observations: globalThis.__cuaObservations || [] })").catch(&c).map_err(|e| format!("{}", e))?;
         Ok(summary)
     });
-
     let stdout_str = out_b.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let stderr_str = err_b.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-
     match raw_res {
         Ok(sum_str) => {
             let parsed: serde_json::Value = serde_json::from_str(&sum_str).unwrap_or_else(|_| json!({}));
             let has_val = parsed.get("hasVal").and_then(|b| b.as_bool()).unwrap_or(false);
             let suppress_echo = parsed.get("suppressEcho").and_then(|b| b.as_bool()).unwrap_or(false);
             let val_opt = parsed.get("value").and_then(|v| v.as_str()).map(|s| s.to_string());
-
             let mut blocks: Vec<ReplContentBlock> = Vec::new();
             if let Some(arr) = parsed.get("blocks").and_then(|a| a.as_array()) {
                 for item in arr {
@@ -2028,47 +2182,43 @@ fn eval_on_repl_context(
                         Some("image") => {
                             let d = item.get("data").and_then(|s| s.as_str()).unwrap_or("");
                             let m = item.get("mimeType").and_then(|s| s.as_str()).unwrap_or("image/png");
-                            if !d.is_empty() {
-                                blocks.push(ReplContentBlock::Image { data_b64: d.to_string(), mime_type: m.to_string() });
-                            }
+                            if !d.is_empty() { blocks.push(ReplContentBlock::Image { data_b64: d.to_string(), mime_type: m.to_string() }); }
                         }
-                        Some("text") => {
-                            if let Some(t) = item.get("text").and_then(|s| s.as_str()) {
-                                blocks.push(ReplContentBlock::Text(t.to_string()));
-                            }
-                        }
+                        Some("text") => { if let Some(t) = item.get("text").and_then(|s| s.as_str()) { blocks.push(ReplContentBlock::Text(t.to_string())); } }
                         _ => {}
                     }
                 }
             }
-            if has_val && !suppress_echo {
-                if let Some(ref v_str) = val_opt {
-                    blocks.push(ReplContentBlock::Text(v_str.clone()));
-                }
-            }
-            Ok(CuaReplOutcome {
-                content: coalesce_repl_blocks(blocks),
-                stdout: stdout_str,
-                stderr: stderr_str,
-                value: val_opt,
-                observations: parsed.get("observations").cloned().unwrap_or_else(|| json!([])),
-            })
+            if has_val && !suppress_echo { if let Some(ref v_str) = val_opt { blocks.push(ReplContentBlock::Text(v_str.clone())); } }
+            Ok(CuaReplOutcome { content: coalesce_repl_blocks(blocks), stdout: stdout_str, stderr: stderr_str, value: val_opt, observations: parsed.get("observations").cloned().unwrap_or_else(|| json!([])) })
         }
         Err(e) => Err(format!("{}{}", e, if stderr_str.is_empty() { String::new() } else { format!("\n{}", stderr_str) })),
     }
 }
-
 fn get_cua_repl_sender() -> std::sync::mpsc::Sender<ReplMsg> {
     let mtx = CUA_REPL_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<ReplMsg>();
         std::thread::spawn(move || {
             let mut state = init_persistent_repl_runtime().ok();
+            let mut module_dirs: Vec<String> = Vec::new();
             while let Ok(msg) = rx.recv() {
                 match msg {
                     ReplMsg::Reset(ack) => {
                         crate::cua_cdp::reset_tab_obs_cache();
                         let _ = crate::cua::dispatch_cua_value(&json!({ "action": "resetTabCache" }));
                         state = init_persistent_repl_runtime().ok();
+                        if let Some((_, ref ctx, _, _)) = state {
+                            let dirs_json = serde_json::to_string(&module_dirs).unwrap_or_else(|_| "[]".to_string());
+                            ctx.with(|c| { let _ = c.globals().set("__tmpDirs", dirs_json); let _ = c.eval::<(), _>("globalThis.__cuaNodeModuleDirs = JSON.parse(__tmpDirs); delete globalThis.__tmpDirs;").catch(&c); });
+                        }
+                        let _ = ack.send(());
+                    }
+                    ReplMsg::AddModuleDir(dir, ack) => {
+                        if !dir.trim().is_empty() && !module_dirs.contains(&dir) { module_dirs.push(dir); }
+                        if let Some((_, ref ctx, _, _)) = state {
+                            let dirs_json = serde_json::to_string(&module_dirs).unwrap_or_else(|_| "[]".to_string());
+                            ctx.with(|c| { let _ = c.globals().set("__tmpDirs", dirs_json); let _ = c.eval::<(), _>("globalThis.__cuaNodeModuleDirs = JSON.parse(__tmpDirs); delete globalThis.__tmpDirs;").catch(&c); });
+                        }
                         let _ = ack.send(());
                     }
                     ReplMsg::Eval(code, reply) => {
@@ -2089,6 +2239,12 @@ fn get_cua_repl_sender() -> std::sync::mpsc::Sender<ReplMsg> {
     mtx.lock().unwrap().clone()
 }
 
+pub fn add_cua_node_module_dir(dir: &str) {
+    let tx = get_cua_repl_sender();
+    let (atx, arx) = std::sync::mpsc::channel();
+    let _ = tx.send(ReplMsg::AddModuleDir(dir.to_string(), atx));
+    let _ = arx.recv();
+}
 pub fn reset_cua_repl_persistent() {
     let tx = get_cua_repl_sender();
     let (atx, arx) = std::sync::mpsc::channel();
@@ -2446,6 +2602,8 @@ mod tests {
             await nodeRepl.emitImage(new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0]));
         "#;
         let t3 = eval_on_repl_context(&ctx, &out_b, &err_b, setup_mock).unwrap();
+        let t_ifelse = eval_on_repl_context(&ctx, &out_b, &err_b, "const wins = [1];\nconst w = wins.find(x => /1/.test(String(x)));\nif (!w) nodeRepl.write('NO');\nelse {\n  await new Promise(r => setTimeout(r, 10));\n  nodeRepl.write('YES_IF_ELSE');\n}").unwrap();
+        assert!(t_ifelse.content.iter().any(|b| matches!(b, ReplContentBlock::Text(s) if s.contains("YES_IF_ELSE"))));
         let all_text: String = t3
             .content
             .iter()

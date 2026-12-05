@@ -46,7 +46,8 @@ Options:\n\
   --service-name <name>          Override Windows SCM service name\n\
   -K <secs>                      Legacy keepalive interval flag (accepted for compatibility)\n\
   --mcp                          Run embedded stdio MCP server\n\
-  --cua-mcp                      Run dedicated cua_repl stdio MCP server (js / reset / turn_ended)\n\
+  --cua-mcp [--session <id>]     Run dedicated cua_repl stdio MCP server (js / js_reset / js_add_node_module_dir / turn_ended)
+  --cua-overlay-daemon           Run per-session pixel-exact CUA visual overlay daemon\n\
   --cua-repl <code>              Evaluate JS once in persistent CUA REPL\n\
   --cua <action> [opts]          Native cross-session desktop automation (windows/focus/click/drag/scroll/type/key/launch)\n\
   --session-screenshot [opts]    Capture lossless PNG screenshot of target WTS session\n\
@@ -97,7 +98,7 @@ fn main() {
                 return;
             }
             "--cua-mcp" | "cua-mcp" | "cua_repl" => {
-                let code = mcp::run_cua_mcp_cli();
+                let code = mcp::run_cua_mcp_cli(&args[i + 1..]);
                 process::exit(code);
             }
             "--cua-repl" => {

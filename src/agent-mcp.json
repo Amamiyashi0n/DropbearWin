@@ -6,18 +6,29 @@
   "transport": "stdio",
   "entrypoint": "dropbear-win-x64.exe",
   "args": ["--mcp"],
+  "cua_repl_args": ["--cua-mcp"],
   "ssh_stdio_command": "__dropbear_win_mcp_serve__",
+  "cua_ssh_stdio_command": "__dropbear_win_cua_mcp_serve__",
   "tools": [
     "dropbear_context",
     "dropbear_guide",
     "dropbear_manifest",
     "dropbear_skill",
     "dropbear_sysinfo",
-    "dropbear_exec",
     "dropbear_qjs",
+    "dropbear_exec",
+    "dropbear_cua_repl",
+    "dropbear_cua",
+    "dropbear_session_screenshot",
     "dropbear_runas_user",
     "dropbear_bg_start",
     "dropbear_wsl"
+  ],
+  "cua_repl_tools": [
+    "js",
+    "js_reset",
+    "js_add_node_module_dir",
+    "turn_ended"
   ],
   "resources": [
     "dropbear://context",

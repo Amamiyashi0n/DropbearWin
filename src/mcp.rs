@@ -428,6 +428,12 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
             }
         }
         "dropbear_cua_repl" => {
+            if let Some(sid) = args.get("session_id").and_then(|v| v.as_u64()) {
+                qjs::set_cua_repl_target(Some(sid as u32), None);
+            }
+            if let Some(u) = args.get("user").and_then(|v| v.as_str()) {
+                qjs::set_cua_repl_target(None, Some(u.to_string()));
+            }
             let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
             let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
             if !reset && code.trim().is_empty() {
@@ -439,7 +445,15 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
             }
         }
         "dropbear_cua" => {
-            match crate::cua::dispatch_cua_value(args) {
+            let mut normalized = args.clone();
+            if let Some(obj) = normalized.as_object_mut() {
+                if !obj.contains_key("sessionId") {
+                    if let Some(sid) = obj.get("session_id").cloned() {
+                        obj.insert("sessionId".to_string(), sid);
+                    }
+                }
+            }
+            match crate::cua::dispatch_cua_value(&normalized) {
                 Ok(val) => tool_text(val.to_string(), false),
                 Err(e) => tool_text(e, true),
             }
@@ -683,7 +697,7 @@ fn cua_repl_tools_schema() -> Value {
     json!([
         {
             "name": "js",
-            "description": "Execute JavaScript in the persistent Windows CUA REPL. Top-level await and let/const bindings persist across calls; global cua controls Windows desktop apps (UIAutomation + multi-region screenshots) and CDP browsers, and global nodeRepl provides { env, write, emitImage }.",
+            "description": "Execute JavaScript in the persistent Windows CUA REPL. Top-level await, setTimeout, and bindings persist across calls; global cua controls Windows desktop apps (UIAutomation + multi-region screenshots) and CDP browsers, and global nodeRepl provides { env, write, emitImage }.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -692,18 +706,38 @@ fn cua_repl_tools_schema() -> Value {
                     "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds." }
                 },
                 "required": ["code"],
-                "additionalProperties": false
+                "additionalProperties": true
             }
         },
         {
-            "name": "reset",
+            "name": "js_reset",
             "description": "Reset persistent JavaScript REPL bindings and session documentation cache without closing running Windows apps or open browser tabs.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": true }
+        },
+        {
+            "name": "js_add_node_module_dir",
+            "description": "Register an additional module search directory for the persistent REPL session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": true
+            }
         },
         {
             "name": "turn_ended",
-            "description": "Signal that the current assistant turn has ended.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "description": "Signal that the current assistant turn has ended and fade out the CUA visual overlay.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hook_event_name": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "turn_id": { "type": "string" }
+                },
+                "additionalProperties": true
+            }
         }
     ])
 }
@@ -719,9 +753,14 @@ fn call_cua_repl_tool(name: &str, args: &Value) -> Value {
                 Err(e) => tool_text(e, true),
             }
         }
-        "reset" => {
+        "js_reset" | "reset" => {
             qjs::reset_cua_repl_persistent();
             tool_text("REPL state reset (running apps and browser tabs left intact).".to_string(), false)
+        }
+        "js_add_node_module_dir" => {
+            let dir = args.get("dir").or_else(|| args.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+            qjs::add_cua_node_module_dir(dir);
+            tool_text("ok".to_string(), false)
         }
         "turn_ended" => {
             crate::cua_overlay::notify_all_sessions_stop();
@@ -788,7 +827,34 @@ pub fn run_mcp_cli() -> i32 {
     }
 }
 
-pub fn run_cua_mcp_cli() -> i32 {
+pub fn apply_cua_mcp_cli_flags(extra_args: &[String]) {
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        match extra_args[i].as_str() {
+            "--session" => {
+                if let Some(v) = extra_args.get(i + 1) {
+                    if let Ok(sid) = v.parse::<u32>() {
+                        qjs::set_cua_repl_target(Some(sid), None);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--user" => {
+                if let Some(u) = extra_args.get(i + 1) {
+                    qjs::set_cua_repl_target(None, Some(u.clone()));
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+pub fn run_cua_mcp_cli(extra_args: &[String]) -> i32 {
+    apply_cua_mcp_cli_flags(extra_args);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
@@ -855,10 +921,11 @@ mod tests {
         let input = concat!(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"reset\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"js_reset\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"js_add_node_module_dir\",\"arguments\":{\"dir\":\"C:\\\\mods\"}}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"js\",\"arguments\":{\"title\":\"Emit text and PNG\",\"code\":\"let saved = 99; nodeRepl.write('step=' + saved); await nodeRepl.emitImage(new Uint8Array([0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A]));\"}}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"js\",\"arguments\":{\"code\":\"saved + 1\"}}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"turn_ended\",\"arguments\":{}}}\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"turn_ended\",\"arguments\":{\"hook_event_name\":\"Stop\",\"session_id\":\"suite\",\"turn_id\":\"t1\"}}}\n"
         );
         let mut reader = Cursor::new(input.as_bytes());
         let mut out = Vec::new();
@@ -868,7 +935,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "cua_repl");
         let tool_names: Vec<&str> = lines[1]["result"]["tools"]
             .as_array()
@@ -876,12 +943,13 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(tool_names, vec!["js", "reset", "turn_ended"]);
+        assert_eq!(tool_names, vec!["js", "js_reset", "js_add_node_module_dir", "turn_ended"]);
+        assert_eq!(lines[3]["result"]["content"][0]["text"], "ok");
 
-        let content4 = lines[3]["result"]["content"].as_array().unwrap();
+        let content4 = lines[4]["result"]["content"].as_array().unwrap();
         assert!(content4.iter().any(|c| c["type"] == "text" && c["text"].as_str().unwrap().contains("step=99")));
         assert!(content4.iter().any(|c| c["type"] == "image" && c["mimeType"] == "image/png"));
-        assert_eq!(lines[4]["result"]["content"][0]["text"], "100");
-        assert_eq!(lines[5]["result"]["content"][0]["text"], "ok");
+        assert_eq!(lines[5]["result"]["content"][0]["text"], "100");
+        assert_eq!(lines[6]["result"]["content"][0]["text"], "ok");
     }
 }
