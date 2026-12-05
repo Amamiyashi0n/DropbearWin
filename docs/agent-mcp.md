@@ -73,7 +73,7 @@ stdio 无法交互询问密码。不要把真实密码提交到仓库。
 | Tool | `dropbear_exec` | 通过 DBX2 执行 EXE、参数数组、cwd、环境及二进制 stdin |
 | Tool | `dropbear_run_script` | 上传长脚本、通过 DBX2 运行解释器并清理临时文件，stdin 独立传递 |
 | Tool | `dropbear_desktop_launch` | 在指定的已登录控制台/RDP 会话启动独立程序，可核验用户名 |
-| Tool | `dropbear_session_screenshot` | 返回指定 Session 的 PNG 图片及真实用户、Session、尺寸 |
+| Tool | `dropbear_session_screenshot` | 返回指定 Session 的 PNG/JPEG 截图（支持 `format`、`quality`、`include_overlay` 与原生 MCP `image` 块） |
 | Tool | `dropbear_session_display` | 查询指定会话的显示设备、当前分辨率和驱动公布的模式 |
 | Tool | `dropbear_session_set_resolution` | 预检查并修改指定会话分辨率，重新读取实际值验证 |
 | Tool | `dropbear_session_list` | 结构化 WTS 会话、真实用户名、SID、状态和可选标志 |
@@ -263,5 +263,8 @@ build/mcp-venv/bin/python tests/test_session_display.py 3 agent --change
 
 当前 Rust 版 `dropbear-win-x64.exe` 直接内嵌两套原生 stdio / SSH MCP 服务，无需外部 Python 或 Node.js：
 
-1. **通用运维与脚本 MCP（`--mcp` / `ssh user@host __dropbear_win_mcp_serve__`）**：内建 `dropbear_qjs`（QuickJS-NG）、`dropbear_cua_repl`、`dropbear_cua`、`dropbear_session_screenshot`、`dropbear_runas_user`、`dropbear_wsl` 等。
-2. **独立 1:1 `cua_repl` 桌面控制 MCP（`--cua-mcp [--session <id>]` / `ssh user@host "__dropbear_win_cua_mcp_serve__ [--session <id>]"`）**：暴露 `js`、`js_reset`、`js_add_node_module_dir`、`turn_ended` 四个标准工具，内置 18 层双语 UIAutomation 无障碍树、KnownFolder/UWP 应用启动、多区域弹窗截图以及像素级复刻视觉覆盖层（`--cua-overlay-daemon`）。
+1. **三级执行栈优先级（Tier 1 `qjs` > Tier 2 `wsl-bridge` > Tier 3 Windows Shell）**：
+   - **`[TIER 1 — PRIMARY] dropbear_qjs`（内置 QuickJS-NG）**：默认首选一等公民，提供完整标准文件别名（`fs.readFile`/`writeFile`/`writeAtomic`/`appendFile`/`readdir`/`stat`/`mkdir`/`remove`）与直连 `WTSQueryUserToken`+`CreateProcessAsUserW` 的原生进程编排（`proc.exec`/`proc.spawn`/`proc.sessions`），彻底绕过 `cmd.exe`。
+   - **`[TIER 2 — SECONDARY] dropbear_wsl`（内置 `wsl-bridge`）**：次选 Linux/POSIX 工具链通道（`git`、交叉编译、POSIX 管道）。
+   - **`[TIER 3 — FALLBACK ONLY] dropbear_exec`（Windows Shell）**：末位兜底，仅用于 Tier 1/2 无法覆盖的 Windows 专有管理接口；非 PTY `exec` 原生兼容前导 `cd [--] '<path>' &&` 与内建命令尾缀 `2>&1`/`2>nul`/`2>/dev/null`，安装目录自动生成零体积开销硬链接 `runas-user.exe`/`bg.exe`/`qjs.exe`，并在热升级/自检时幂等剥离 `.codex/config.toml` 的历史 `cua-amiya-helper` `notify` 套娃膨胀。
+2. **独立 1:1 `cua_repl` 桌面控制 MCP（`--cua-mcp [--session <id>]` / `ssh user@host "__dropbear_win_cua_mcp_serve__ [--session <id>]"`）**：暴露 `js`、`js_reset`、`js_add_node_module_dir`、`turn_ended` 四个标准工具，内置 18 层双语 UIAutomation 无障碍树、KnownFolder/UWP 应用启动、多区域弹窗截图、纯 Rust Baseline JPEG 压缩与 `--include-overlay` 像素级复刻视觉覆盖层合成（`--cua-overlay-daemon`）。

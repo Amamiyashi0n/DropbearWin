@@ -627,10 +627,15 @@ pub fn dispatch_cua_json(req_json: &str) -> Result<String, String> {
     serde_json::to_string(&val).map_err(|e| format!("json serialize error: {}", e))
 }
 
-pub fn run_cua_command_line(line: &str) -> crate::win_runas::RunasOutput {
+pub fn run_cua_command_line(line: &str, cwd: Option<&std::path::Path>) -> crate::win_runas::RunasOutput {
     let res = split_tokens(line)
         .and_then(|t| cli_tokens_to_request(&t))
-        .and_then(|req| dispatch_cua_value(&req));
+        .and_then(|mut req| {
+            if let (Some(cwd), Some(path)) = (cwd, req["out"].as_str()) {
+                req["out"] = json!(cwd.join(path));
+            }
+            dispatch_cua_value(&req)
+        });
     match res {
         Ok(val) => crate::win_runas::RunasOutput {
             stdout: format!("{}\n", val).into_bytes(),
@@ -1171,6 +1176,13 @@ mod imp {
         }
 
         for (reg_id, z_idx, w) in targets {
+            let env_jpeg = std::env::var("CUA_SCREENSHOT_FORMAT")
+                .map(|s| s.eq_ignore_ascii_case("jpeg") || s.eq_ignore_ascii_case("jpg"))
+                .unwrap_or(false);
+            let env_q = std::env::var("CUA_JPEG_QUALITY")
+                .ok()
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(75);
             let ss_args = crate::screenshot::ScreenshotArgs {
                 active: true,
                 session_id: Some(sid),
@@ -1187,6 +1199,13 @@ mod imp {
                 max_width,
                 include_base64: include_b64,
                 capture_here: true,
+                format: if env_jpeg {
+                    crate::screenshot::ImageFormat::Jpeg
+                } else {
+                    crate::screenshot::ImageFormat::Png
+                },
+                quality: env_q,
+                include_overlay: false,
             };
             let raw = crate::screenshot::execute_screenshot(&ss_args)?;
             let mut v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
@@ -1468,6 +1487,22 @@ mod imp {
                         "screenshots": regions_json,
                     }))
                 } else {
+                    let fmt = match req.get("format").and_then(|v| v.as_str()) {
+                        Some(s) if s.eq_ignore_ascii_case("jpeg") || s.eq_ignore_ascii_case("jpg") => {
+                            crate::screenshot::ImageFormat::Jpeg
+                        }
+                        _ => crate::screenshot::ImageFormat::Png,
+                    };
+                    let qual = req
+                        .get("quality")
+                        .and_then(|v| v.as_u64())
+                        .map(|q| q.clamp(1, 100) as u8)
+                        .unwrap_or(75);
+                    let inc_ov = req
+                        .get("include_overlay")
+                        .or_else(|| req.get("includeOverlay"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let ss = crate::screenshot::ScreenshotArgs {
                         active: true,
                         session_id: Some(sid),
@@ -1479,6 +1514,9 @@ mod imp {
                         max_width: max_w,
                         include_base64: inc_b64,
                         capture_here: true,
+                        format: fmt,
+                        quality: qual,
+                        include_overlay: inc_ov,
                     };
                     let raw = crate::screenshot::execute_screenshot(&ss)?;
                     serde_json::from_str(&raw).map_err(|e| e.to_string())

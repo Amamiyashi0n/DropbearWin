@@ -28,26 +28,6 @@ pub enum StdinEvent {
     Eof,
 }
 
-async fn send_static_response(
-    channel_id: ChannelId,
-    handle: &Handle,
-    stdout_bytes: &[u8],
-    exit_code: u32,
-) {
-    for chunk in stdout_bytes.chunks(32768) {
-        if handle
-            .data(channel_id, CryptoVec::from_slice(chunk))
-            .await
-            .is_err()
-        {
-            break;
-        }
-    }
-    let _ = handle.exit_status_request(channel_id, exit_code).await;
-    let _ = handle.eof(channel_id).await;
-    let _ = handle.close(channel_id).await;
-}
-
 /// Minimal POSIX-like argv splitter for direct `wsl-bridge` / `wsl-bash` dispatch.
 fn split_args(line: &str) -> Vec<String> {
     let mut args = Vec::new();
@@ -108,6 +88,314 @@ fn split_args(line: &str) -> Vec<String> {
     args
 }
 
+
+pub fn default_token_policy() -> Result<String, String> {
+    match env::var("DROPBEAR_DEFAULT_USER_SESSION") {
+        Ok(value) if !value.trim().is_empty() => return Ok(value.trim().to_string()),
+        Ok(_) | Err(env::VarError::NotPresent) => {}
+        Err(e) => return Err(format!("DROPBEAR_DEFAULT_USER_SESSION: {}", e)),
+    }
+    if let Some(data_dir) = crate::account::installed_data_path() {
+        let cfg = data_dir.join("exec_policy.conf");
+        match std::fs::read_to_string(&cfg) {
+            Ok(content) => {
+                if let Some(policy) = content.lines().map(str::trim)
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
+                {
+                    return Ok(policy.to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not read '{}': {}", cfg.display(), e)),
+        }
+    }
+    Ok("system".to_string())
+}
+
+/// Pure string normalizer for Windows/WSL/verbatim cwd paths (testable on all hosts).
+pub fn normalize_win_cwd_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
+        if stripped.len() >= 2 && stripped.as_bytes()[0].is_ascii_alphabetic() && stripped.as_bytes()[1] == b':' {
+            return stripped.replace('/', "\\");
+        }
+    }
+    if let Some(after_mnt) = trimmed.strip_prefix("/mnt/") {
+        let bytes = after_mnt.as_bytes();
+        if !bytes.is_empty() && bytes[0].is_ascii_alphabetic() && (bytes.len() == 1 || bytes[1] == b'/') {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            let rest = if bytes.len() > 1 {
+                after_mnt[1..].replace('/', "\\")
+            } else {
+                "\\".to_string()
+            };
+            return format!("{}:{}", drive, rest);
+        }
+    }
+    if trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+        return trimmed.replace('/', "\\");
+    }
+    trimmed.to_string()
+}
+
+pub fn normalize_exec_cwd_path(raw: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(normalize_win_cwd_string(raw))
+    }
+    #[cfg(not(windows))]
+    {
+        let trimmed = raw.trim();
+        if trimmed.starts_with(r"\\?\")
+            || (trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':')
+        {
+            PathBuf::from(normalize_win_cwd_string(trimmed))
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+}
+
+pub fn resolve_exec_cwd(dir: &std::path::Path) -> Result<PathBuf, String> {
+    let dir = std::path::absolute(dir).map_err(|e| format!("cd: {}: {}", dir.display(), e))?;
+    match std::fs::metadata(&dir) {
+        Ok(meta) if meta.is_dir() => Ok(dir),
+        Ok(_) => Err(format!("cd: '{}' is not a directory", dir.display())),
+        Err(e) => Err(format!("cd: {}: {}", dir.display(), e)),
+    }
+}
+
+fn split_first_chain_segment(line: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    for (idx, ch) in line.char_indices() {
+        match quote {
+            Some(q) if q == ch => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            None if line[idx..].starts_with("&&") => {
+                return Some((line[..idx].trim(), line[idx + 2..].trim()));
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+fn parse_single_cd_prefix(seg: &str) -> Option<PathBuf> {
+    let (verb, raw) = seg.split_once(char::is_whitespace)?;
+    if !verb.eq_ignore_ascii_case("cd") && !verb.eq_ignore_ascii_case("chdir") {
+        return None;
+    }
+    let mut raw = raw.trim();
+    if let Some((opt, path)) = raw.split_once(char::is_whitespace) {
+        if opt == "--" || opt.eq_ignore_ascii_case("/d") {
+            raw = path.trim();
+        }
+    }
+    let dir = match raw.as_bytes().first()? {
+        b'\'' => raw.strip_prefix('\'')?.strip_suffix('\'')?,
+        b'"' => raw.strip_prefix('"')?.strip_suffix('"')?,
+        _ if !raw.contains(char::is_whitespace) => raw,
+        _ => return None,
+    };
+    (!dir.is_empty() && !dir.contains('"')).then(|| normalize_exec_cwd_path(dir))
+}
+
+/// Peel leading cd [--|/d] <dir> && <rest> prefixes and a service-token override.
+pub fn extract_leading_cd_and_system(command: &str) -> (Option<PathBuf>, bool, String) {
+    let mut rest = command.trim();
+    let mut cwd: Option<PathBuf> = None;
+    let mut force_system = false;
+    loop {
+        if !force_system {
+            if let Some((flag, tail)) = rest.split_once(char::is_whitespace) {
+                if matches!(flag, "--system" | "runas-system") {
+                    rest = tail.trim_start();
+                    force_system = true;
+                    continue;
+                }
+            }
+        }
+        let Some((segment, tail)) = split_first_chain_segment(rest) else { break };
+        let Some(next) = parse_single_cd_prefix(segment).filter(|_| !tail.is_empty()) else { break };
+        cwd = Some(match cwd {
+            Some(base) => base.join(next),
+            None => next,
+        });
+        rest = tail;
+    }
+    (cwd, force_system, rest.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputSink {
+    Stdout,
+    Stderr,
+    Null,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinRedirSpec {
+    stdout: OutputSink,
+    stderr: OutputSink,
+}
+
+impl Default for BuiltinRedirSpec {
+    fn default() -> Self {
+        Self { stdout: OutputSink::Stdout, stderr: OutputSink::Stderr }
+    }
+}
+
+fn is_null_sink_token(s: &str) -> bool {
+    let t = s.trim().trim_matches('"').trim_matches('\'');
+    t.eq_ignore_ascii_case("nul")
+        || t.eq_ignore_ascii_case("nul:")
+        || t.eq_ignore_ascii_case(r"\\.\nul")
+        || t == "/dev/null"
+}
+
+fn has_unquoted_chain_or_pipe(line: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' { in_single = false; }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+                i += 1;
+            } else if c == '\\' && i + 1 < n {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '\'' => { in_single = true; i += 1; }
+            '"' => { in_double = true; i += 1; }
+            '|' | ';' | '\n' => return true,
+            '&' => {
+                if i + 1 < n && chars[i + 1] == '&' {
+                    return true;
+                }
+                if i > 0 && chars[i - 1] == '>' {
+                    i += 1;
+                    continue;
+                }
+                if i + 1 < n && chars[i + 1] == '>' {
+                    i += 1;
+                    continue;
+                }
+                return true;
+            }
+            _ => { i += 1; }
+        }
+    }
+    false
+}
+
+/// Peel only supported trailing redirects from a standalone virtual built-in.
+pub fn strip_trailing_builtin_redirs(line: &str) -> (String, BuiltinRedirSpec) {
+    let mut cur = line.trim();
+    let mut redirects = Vec::new();
+    let spans;
+    if !has_unquoted_chain_or_pipe(cur) {
+        spans = tokenize_with_spans(cur);
+        let mut end = spans.len();
+        while end > 0 {
+            let (last, start, _) = &spans[end - 1];
+            let raw = &cur[*start..];
+            let naked = !raw.starts_with(['"', '\'']);
+            let mut count = 1;
+            let op = if naked && matches!(last.as_str(), "2>&1" | "1>&2") {
+                last.as_str()
+            } else if end >= 2 && is_null_sink_token(last)
+                && matches!(cur[spans[end - 2].1..spans[end - 2].2].as_ref(), ">" | "1>" | "2>" | "&>")
+            {
+                count = 2;
+                spans[end - 2].0.as_str()
+            } else if naked {
+                match last.split_once('>') {
+                    Some(("", sink)) if is_null_sink_token(sink) => ">",
+                    Some(("1", sink)) if is_null_sink_token(sink) => "1>",
+                    Some(("2", sink)) if is_null_sink_token(sink) => "2>",
+                    Some(("&", sink)) if is_null_sink_token(sink) => "&>",
+                    _ => break,
+                }
+            } else {
+                break;
+            };
+            end -= count;
+            redirects.push(op);
+            cur = cur[..spans[end].1].trim_end();
+        }
+    }
+    let mut spec = BuiltinRedirSpec::default();
+    for op in redirects.into_iter().rev() {
+        match op {
+            "2>&1" => spec.stderr = spec.stdout,
+            "1>&2" => spec.stdout = spec.stderr,
+            ">" | "1>" => spec.stdout = OutputSink::Null,
+            "2>" => spec.stderr = OutputSink::Null,
+            "&>" => spec = BuiltinRedirSpec { stdout: OutputSink::Null, stderr: OutputSink::Null },
+            _ => unreachable!(),
+        }
+    }
+    (cur.to_string(), spec)
+}
+
+pub fn apply_builtin_redirs(
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    spec: BuiltinRedirSpec,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut output = (Vec::new(), Vec::new());
+    for (sink, bytes) in [(spec.stdout, stdout), (spec.stderr, stderr)] {
+        match sink {
+            OutputSink::Stdout => output.0.extend(bytes),
+            OutputSink::Stderr => output.1.extend(bytes),
+            OutputSink::Null => {}
+        }
+    }
+    output
+}
+
+async fn send_builtin_output(
+    channel_id: ChannelId,
+    handle: &Handle,
+    stdout_raw: Vec<u8>,
+    stderr_raw: Vec<u8>,
+    exit_code: u32,
+    redir: BuiltinRedirSpec,
+) {
+    let (stdout_b, stderr_b) = apply_builtin_redirs(stdout_raw, stderr_raw, redir);
+    for chunk in stdout_b.chunks(32768) {
+        if handle.data(channel_id, CryptoVec::from_slice(chunk)).await.is_err() {
+            break;
+        }
+    }
+    for chunk in stderr_b.chunks(32768) {
+        if handle
+            .extended_data(channel_id, 1, CryptoVec::from_slice(chunk))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let _ = handle.exit_status_request(channel_id, exit_code).await;
+    let _ = handle.eof(channel_id).await;
+    let _ = handle.close(channel_id).await;
+}
+
 fn is_runas_user_command(trimmed: &str) -> bool {
     trimmed == "runas-user" || trimmed.starts_with("runas-user ")
 }
@@ -118,31 +406,41 @@ pub async fn run_exec(
     handle: Handle,
     ssh_user: String,
     port: u16,
-    command: String,
+    raw_command: String,
     extra_env: HashMap<String, String>,
     stdin_rx: mpsc::Receiver<StdinEvent>,
 ) {
+    let (lead_cwd, force_system, command) = extract_leading_cd_and_system(&raw_command);
+    let lead_cwd = match lead_cwd.as_deref().map(resolve_exec_cwd).transpose() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            send_builtin_output(channel_id, &handle, Vec::new(), format!("{}\n", e).into_bytes(), 1, BuiltinRedirSpec::default()).await;
+            return;
+        }
+    };
     let trimmed = command.trim();
+    let (builtin_cand, builtin_redir) = strip_trailing_builtin_redirs(trimmed);
+    let cand_str = builtin_cand.as_str();
     let backend = shell_backend();
 
     // 1. Built-in agent & read-only system commands
-    match trimmed {
+    match cand_str {
         "__dropbear_win_probe__" => {
             let out = agent::probe_json(&ssh_user, &backend, port);
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "__dropbear_win_guide__" => {
             let out = agent::guide_markdown(&ssh_user, &backend, port);
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "__dropbear_win_skill__" => {
-            send_static_response(channel_id, &handle, agent::EMBEDDED_SKILL_MD.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, agent::EMBEDDED_SKILL_MD.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "__dropbear_win_mcp__" => {
-            send_static_response(channel_id, &handle, agent::EMBEDDED_MCP_JSON.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, agent::EMBEDDED_MCP_JSON.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         _ if trimmed == "__dropbear_win_mcp_serve__"
@@ -256,38 +554,41 @@ pub async fn run_exec(
         }
         "__dropbear_win_manifest__" => {
             let out = agent::manifest_json();
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "uname" | "uname -a" | "uname -s" => {
             let out = sysinfo::uname_output();
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "sysinfo" => {
             let out = sysinfo::sysinfo_output();
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "cpuinfo" => {
             let out = sysinfo::cpuinfo_output();
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "meminfo" => {
             let out = sysinfo::meminfo_output();
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "diskinfo" => {
-            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+            let cwd = lead_cwd
+                .clone()
+                .or_else(|| env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from(r"C:\"));
             let out = sysinfo::diskinfo_output(&cwd);
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.into_bytes(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         "toolsinfo" => {
             let out = sysinfo::toolsinfo_json();
-            send_static_response(channel_id, &handle, out.as_bytes(), 0).await;
+            send_builtin_output(channel_id, &handle, out.as_bytes().to_vec(), Vec::new(), 0, builtin_redir).await;
             return;
         }
         _ => {}
@@ -295,107 +596,182 @@ pub async fn run_exec(
 
     // 1a. Built-in legacy SCP (`scp -t` / `scp -f`)
     if scp::is_scp_command(trimmed) {
-        scp::run_scp(channel_id, handle, trimmed.to_string(), stdin_rx).await;
+        scp::run_scp(channel_id, handle, trimmed.to_string(), lead_cwd.as_deref(), stdin_rx).await;
         return;
     }
 
-    // 1a-0. Built-in `cua` command (native cross-session desktop automation)
-    if crate::cua::is_cua_command(&command) {
-        let cmd_owned = command.clone();
-        let res = tokio::task::spawn_blocking(move || crate::cua::run_cua_command_line(&cmd_owned))
+    // 1a-0. Built-in cua command (native cross-session desktop automation)
+    if crate::cua::is_cua_command(cand_str) {
+        let cmd_owned = builtin_cand.clone();
+        let res = tokio::task::spawn_blocking(move || crate::cua::run_cua_command_line(&cmd_owned, lead_cwd.as_deref()))
             .await
             .unwrap_or_else(|_| crate::win_runas::RunasOutput {
                 stdout: Vec::new(),
                 stderr: b"cua: worker panicked\n".to_vec(),
                 exit_code: 1,
             });
-        if !res.stdout.is_empty() {
-            let _ = handle.data(channel_id, CryptoVec::from_slice(&res.stdout)).await;
-        }
-        if !res.stderr.is_empty() {
-            let _ = handle.extended_data(channel_id, 1, CryptoVec::from_slice(&res.stderr)).await;
-        }
-        let _ = handle.exit_status_request(channel_id, res.exit_code).await;
-        let _ = handle.eof(channel_id).await;
-        let _ = handle.close(channel_id).await;
+        send_builtin_output(channel_id, &handle, res.stdout, res.stderr, res.exit_code, builtin_redir).await;
         return;
     }
 
-    // 1a. Built-in `screenshot` / `session-screenshot` command (cross-session PNG capture)
-    if crate::screenshot::is_screenshot_command(&command) {
-        let cmd_owned = command.clone();
-        let res = tokio::task::spawn_blocking(move || crate::screenshot::run_screenshot_command_line(&cmd_owned))
+    // 1a. Built-in screenshot / session-screenshot command (cross-session PNG/JPEG capture)
+    if crate::screenshot::is_screenshot_command(cand_str) {
+        let cmd_owned = builtin_cand.clone();
+        let res = tokio::task::spawn_blocking(move || crate::screenshot::run_screenshot_command_line(&cmd_owned, lead_cwd.as_deref()))
             .await
             .unwrap_or_else(|_| crate::win_runas::RunasOutput {
                 stdout: Vec::new(),
                 stderr: b"screenshot: worker panicked\n".to_vec(),
                 exit_code: 1,
             });
-        if !res.stdout.is_empty() {
-            let _ = handle.data(channel_id, CryptoVec::from_slice(&res.stdout)).await;
-        }
-        if !res.stderr.is_empty() {
-            let _ = handle.extended_data(channel_id, 1, CryptoVec::from_slice(&res.stderr)).await;
-        }
-        let _ = handle.exit_status_request(channel_id, res.exit_code).await;
-        let _ = handle.eof(channel_id).await;
-        let _ = handle.close(channel_id).await;
+        send_builtin_output(channel_id, &handle, res.stdout, res.stderr, res.exit_code, builtin_redir).await;
         return;
     }
 
-    // 1b. Built-in `runas-user` and `bg` commands
-    if is_runas_user_command(trimmed) {
-        let cmd_owned = trimmed.to_string();
-        let res = tokio::task::spawn_blocking(move || win_runas::run_runas_command(&cmd_owned))
+    // 1b. Built-in runas-user and bg commands
+    if is_runas_user_command(cand_str) {
+        let cmd_owned = builtin_cand.clone();
+        let res = tokio::task::spawn_blocking(move || win_runas::run_runas_command_in(&cmd_owned, lead_cwd.as_deref()))
             .await
             .unwrap_or_else(|_| win_runas::RunasOutput {
                 stdout: Vec::new(),
                 stderr: b"runas-user: worker panicked\n".to_vec(),
                 exit_code: 1,
             });
-        for chunk in res.stdout.chunks(32768) {
-            if handle.data(channel_id, CryptoVec::from_slice(chunk)).await.is_err() {
-                break;
-            }
-        }
-        for chunk in res.stderr.chunks(32768) {
-            if handle.extended_data(channel_id, 1, CryptoVec::from_slice(chunk)).await.is_err() {
-                break;
-            }
-        }
-        let _ = handle.exit_status_request(channel_id, res.exit_code).await;
-        let _ = handle.eof(channel_id).await;
-        let _ = handle.close(channel_id).await;
+        send_builtin_output(channel_id, &handle, res.stdout, res.stderr, res.exit_code, builtin_redir).await;
         return;
     }
-    if trimmed == "bg" || trimmed.starts_with("bg ") {
-        let cmd_owned = trimmed.to_string();
-        let res = tokio::task::spawn_blocking(move || win_runas::run_bg_command(&cmd_owned))
+    if cand_str == "bg" || cand_str.starts_with("bg ") {
+        let cmd_owned = builtin_cand.clone();
+        let res = tokio::task::spawn_blocking(move || win_runas::run_bg_command(&cmd_owned, lead_cwd.as_deref()))
             .await
             .unwrap_or_else(|_| win_runas::RunasOutput {
                 stdout: Vec::new(),
                 stderr: b"bg: worker panicked\n".to_vec(),
                 exit_code: 1,
             });
-        for chunk in res.stdout.chunks(32768) {
-            if handle.data(channel_id, CryptoVec::from_slice(chunk)).await.is_err() {
-                break;
-            }
-        }
-        for chunk in res.stderr.chunks(32768) {
-            if handle.extended_data(channel_id, 1, CryptoVec::from_slice(chunk)).await.is_err() {
-                break;
-            }
-        }
-        let _ = handle.exit_status_request(channel_id, res.exit_code).await;
-        let _ = handle.eof(channel_id).await;
-        let _ = handle.close(channel_id).await;
+        send_builtin_output(channel_id, &handle, res.stdout, res.stderr, res.exit_code, builtin_redir).await;
         return;
     }
 
     // 1c. Built-in embedded QuickJS-NG -> dedicated qjs_io (zero cmd.exe)
-    if qjs_io::command_contains_qjs(trimmed) {
-        qjs_io::run_qjs_exec(channel_id, handle, ssh_user, trimmed.to_string(), extra_env, stdin_rx).await;
+    let policy_sid = if force_system {
+        None
+    } else {
+        match default_token_policy().and_then(|policy| win_runas::resolve_policy_session_id(&policy, &ssh_user)) {
+            Ok(sid) => sid,
+            Err(e) => {
+                send_builtin_output(channel_id, &handle, Vec::new(), format!("exec: {}\n", e).into_bytes(), 1, BuiltinRedirSpec::default()).await;
+                return;
+            }
+        }
+    };
+
+    if qjs_io::command_contains_qjs(trimmed) && policy_sid.is_none() {
+        qjs_io::run_qjs_exec_with_cwd(
+            channel_id,
+            handle,
+            ssh_user,
+            trimmed.to_string(),
+            lead_cwd,
+            extra_env,
+            stdin_rx,
+        )
+        .await;
+        return;
+    }
+
+    // 1d. Optional default logged-on desktop user-session token binding (Item 5)
+    if let Some(target_sid) = policy_sid {
+        let mut stdin_bytes = Vec::new();
+        let mut rx = stdin_rx;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StdinEvent::Data(b) => {
+                    if stdin_bytes.len().saturating_add(b.len()) > 16 * 1024 * 1024 {
+                        send_builtin_output(channel_id, &handle, Vec::new(), b"exec: user-session stdin exceeds 16 MiB\n".to_vec(), 1, BuiltinRedirSpec::default()).await;
+                        return;
+                    }
+                    stdin_bytes.extend_from_slice(&b);
+                }
+                StdinEvent::Eof => break,
+            }
+        }
+        let eff_cwd = lead_cwd.clone();
+        let cmd_for_user = command.clone();
+        let mut env_for_user = extra_env;
+        env_for_user.insert("USER".to_string(), ssh_user.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            let spec = if qjs_io::command_contains_qjs(cmd_for_user.trim()) {
+                let exe = env::current_exe()
+                    .map_err(|e| format!("cannot locate qjs executable: {}", e))?
+                    .to_string_lossy().into_owned();
+                let b64 = crate::qjs::b64_encode(cmd_for_user.trim().as_bytes());
+                win_runas::NativeProcSpec {
+                    file: exe,
+                    args: vec!["--qjs-exec-b64".to_string(), b64],
+                    cwd: eff_cwd,
+                    env: env_for_user,
+                    stdin_bytes,
+                    session: Some(target_sid),
+                    ..Default::default()
+                }
+            } else if backend == "powershell" {
+                win_runas::NativeProcSpec {
+                    file: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+                    args: vec![
+                        "-NoProfile".to_string(),
+                        "-ExecutionPolicy".to_string(),
+                        "Bypass".to_string(),
+                        "-Command".to_string(),
+                        cmd_for_user,
+                    ],
+                    cwd: eff_cwd,
+                    env: env_for_user,
+                    stdin_bytes,
+                    session: Some(target_sid),
+                    ..Default::default()
+                }
+            } else {
+                win_runas::NativeProcSpec {
+                    file: r"C:\Windows\System32\cmd.exe".to_string(),
+                    #[cfg(windows)]
+                    args: vec!["/d".to_string(), "/c".to_string()],
+                    #[cfg(windows)]
+                    raw_tail: Some(cmd_for_user),
+                    #[cfg(not(windows))]
+                    args: vec!["/d".to_string(), "/c".to_string(), cmd_for_user],
+                    cwd: eff_cwd,
+                    env: env_for_user,
+                    stdin_bytes,
+                    session: Some(target_sid),
+                    ..Default::default()
+                }
+            };
+            win_runas::run_native_proc(&spec)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(out)) => {
+                send_builtin_output(channel_id, &handle, out.stdout, out.stderr, out.exit_code as u32, BuiltinRedirSpec::default()).await;
+            }
+            Ok(Err(e)) => {
+                let msg = format!("{}\n", e).into_bytes();
+                send_builtin_output(channel_id, &handle, Vec::new(), msg, 1, BuiltinRedirSpec::default()).await;
+            }
+            Err(_) => {
+                send_builtin_output(
+                    channel_id,
+                    &handle,
+                    Vec::new(),
+                    b"exec: user-session worker panicked\n".to_vec(),
+                    1,
+                    BuiltinRedirSpec::default(),
+                )
+                .await;
+            }
+        }
         return;
     }
 
@@ -553,6 +929,9 @@ pub async fn run_exec(
         c
     };
 
+    if let Some(ref dir) = lead_cwd {
+        cmd.current_dir(dir);
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1153,6 +1532,62 @@ mod tests {
             )),
             "/mnt/c/Users/Amamiya/AppData/Local/Temp/stage.sh"
         );
+    }
+
+    #[test]
+    fn test_leading_cd_prefix_and_builtin_redir_stripping() {
+        assert_eq!(
+            normalize_win_cwd_string(r"\\?\C:\Users\Amamiya\Dev-ws"),
+            r"C:\Users\Amamiya\Dev-ws"
+        );
+        assert_eq!(
+            normalize_win_cwd_string("/mnt/c/Users/Amamiya/Dev-ws"),
+            r"C:\Users\Amamiya\Dev-ws"
+        );
+
+        let (cwd1, sys1, rest1) =
+            extract_leading_cd_and_system("cd -- 'C:\\Users\\Amamiya' && cua windows 2>&1");
+        assert_eq!(cwd1.unwrap().to_string_lossy(), r"C:\Users\Amamiya");
+        assert!(!sys1);
+        assert_eq!(rest1, "cua windows 2>&1");
+
+        let (clean1, r1) = strip_trailing_builtin_redirs(&rest1);
+        assert_eq!(clean1, "cua windows");
+        assert_eq!(apply_builtin_redirs(vec![], b"err".to_vec(), r1), (b"err".to_vec(), vec![]));
+        assert!(crate::cua::is_cua_command(&clean1));
+
+        let (clean2, r2) = strip_trailing_builtin_redirs("screenshot --session 2 --format jpeg 2>/dev/null");
+        assert_eq!(clean2, "screenshot --session 2 --format jpeg");
+        assert_eq!(apply_builtin_redirs(vec![], b"err".to_vec(), r2), (vec![], vec![]));
+        assert!(crate::screenshot::is_screenshot_command(&clean2));
+
+        let (clean3, r3) = strip_trailing_builtin_redirs("runas-user --list 2>nul");
+        assert_eq!(clean3, "runas-user --list");
+        assert_eq!(apply_builtin_redirs(vec![], b"err".to_vec(), r3), (vec![], vec![]));
+
+        for (line, expected_stdout) in [
+            ("sysinfo >nul 2>&1", b"".as_slice()),
+            ("sysinfo 2>&1 > 'nul'", b"err".as_slice()),
+        ] {
+            let (command, redirects) = strip_trailing_builtin_redirs(line);
+            assert_eq!(command, "sysinfo");
+            assert_eq!(
+                apply_builtin_redirs(b"out".to_vec(), b"err".to_vec(), redirects),
+                (expected_stdout.to_vec(), vec![]),
+            );
+        }
+
+        let (cwd_sys, force_sys, rest_sys) =
+            extract_leading_cd_and_system(r#"cd /d "C:\Windows" && --system whoami"#);
+        assert_eq!(cwd_sys.unwrap().to_string_lossy(), r"C:\Windows");
+        assert!(force_sys);
+        assert_eq!(rest_sys, "whoami");
+
+        let (cwd_root, system, rest) =
+            extract_leading_cd_and_system(r#"--system cd /d "\\?\C:\" && bg whoami"#);
+        assert_eq!(cwd_root.unwrap().to_string_lossy(), r"C:\");
+        assert!(system);
+        assert_eq!(rest, "bg whoami");
     }
 
 }

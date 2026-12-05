@@ -661,6 +661,84 @@ pub fn sdf_rounded_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r:
     out_d + in_d - r
 }
 
+/// Software-blits a premultiplied BGRA sprite (`UpdateLayeredWindow` `AC_SRC_OVER`) onto `dst_bgra`.
+pub fn blit_premul_bgra_layer(
+    dst_bgra: &mut [u8],
+    cap_x: i32,
+    cap_y: i32,
+    cap_w: u32,
+    cap_h: u32,
+    src_x: i32,
+    src_y: i32,
+    src_w: u32,
+    src_h: u32,
+    src_bgra: &[u8],
+    source_alpha: u8,
+) {
+    if source_alpha == 0
+        || cap_w == 0
+        || cap_h == 0
+        || src_w == 0
+        || src_h == 0
+        || dst_bgra.len() < (cap_w as usize) * (cap_h as usize) * 4
+        || src_bgra.len() < (src_w as usize) * (src_h as usize) * 4
+    {
+        return;
+    }
+    let rel_x = src_x - cap_x;
+    let rel_y = src_y - cap_y;
+    let x0 = rel_x.max(0);
+    let y0 = rel_y.max(0);
+    let x1 = (rel_x + src_w as i32).min(cap_w as i32);
+    let y1 = (rel_y + src_h as i32).min(cap_h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let sa_scale = source_alpha as u32;
+    let cw = cap_w as usize;
+    let sw = src_w as usize;
+    for dy in y0..y1 {
+        let sy = (dy - rel_y) as usize;
+        let dst_row = (dy as usize) * cw * 4;
+        let src_row = sy * sw * 4;
+        for dx in x0..x1 {
+            let sx = (dx - rel_x) as usize;
+            let sidx = src_row + sx * 4;
+            let raw_a = src_bgra[sidx + 3] as u32;
+            if raw_a == 0 {
+                continue;
+            }
+            let eff_a = (raw_a * sa_scale + 127) / 255;
+            if eff_a == 0 {
+                continue;
+            }
+            let sb = (src_bgra[sidx] as u32 * sa_scale + 127) / 255;
+            let sg = (src_bgra[sidx + 1] as u32 * sa_scale + 127) / 255;
+            let sr = (src_bgra[sidx + 2] as u32 * sa_scale + 127) / 255;
+            let inv_a = 255 - eff_a;
+            let didx = dst_row + (dx as usize) * 4;
+            dst_bgra[didx] = (sb + (dst_bgra[didx] as u32 * inv_a + 127) / 255).min(255) as u8;
+            dst_bgra[didx + 1] =
+                (sg + (dst_bgra[didx + 1] as u32 * inv_a + 127) / 255).min(255) as u8;
+            dst_bgra[didx + 2] =
+                (sr + (dst_bgra[didx + 2] as u32 * inv_a + 127) / 255).min(255) as u8;
+            dst_bgra[didx + 3] = 255;
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn composite_live_overlay_onto_bgra(
+    sid: u32,
+    cap_x: i32,
+    cap_y: i32,
+    cap_w: u32,
+    cap_h: u32,
+    dst_bgra: &mut [u8],
+) -> bool {
+    win::composite_live_overlay(sid, cap_x, cap_y, cap_w, cap_h, dst_bgra)
+}
+
 #[cfg(not(windows))]
 pub fn run_overlay_daemon_cli() -> i32 {
     1
@@ -711,7 +789,7 @@ pub mod client {
         let msg = payload.to_string();
         let _ = sock.send_to(msg.as_bytes(), &addr).ok()?;
         if payload.get("expectReply").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let mut buf = [0u8; 1024];
+            let mut buf = [0u8; 2048];
             if let Ok((n, _)) = sock.recv_from(&mut buf) {
                 return serde_json::from_slice(&buf[..n]).ok();
             }
@@ -1452,6 +1530,193 @@ mod win {
         frame
     }
 
+    pub fn composite_live_overlay(
+        sid: u32,
+        cap_x: i32,
+        cap_y: i32,
+        cap_w: u32,
+        cap_h: u32,
+        dst_bgra: &mut [u8],
+    ) -> bool {
+        let Some(snap) = client::send_udp(
+            sid,
+            &json!({
+                "cmd": "snapshot",
+                "expectReply": true,
+            }),
+        ) else {
+            return false;
+        };
+        if !snap.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return false;
+        }
+        let dpi = snap.get("dpi").and_then(|v| v.as_u64()).unwrap_or(96) as u32;
+        let mon_x = snap.get("mon_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let mon_y = snap.get("mon_y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let screen_w = snap.get("screen_w").and_then(|v| v.as_i64()).unwrap_or(1920).max(640) as i32;
+        let screen_h = snap.get("screen_h").and_then(|v| v.as_i64()).unwrap_or(1080).max(480) as i32;
+        let cur_x = snap.get("cur_x").and_then(|v| v.as_f64()).unwrap_or(960.0) as f32;
+        let cur_y = snap.get("cur_y").and_then(|v| v.as_f64()).unwrap_or(540.0) as f32;
+        let press_scale = snap.get("press_scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let tilt = snap.get("tilt").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let elapsed_s = snap.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let master_op = snap.get("master_op").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let using_text = snap
+            .get("using_text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Codex is using your computer");
+        let cancel_text = snap
+            .get("cancel_text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Esc to cancel");
+        let accent_hex = snap
+            .get("accent_hex")
+            .and_then(|v| v.as_str())
+            .unwrap_or(DEFAULT_ACCENT_HEX);
+
+        let palette = OverlayPalette::from_hex(accent_hex);
+        let accent_rgb = palette.accent.to_rgb_u8();
+        let (cursor_size, cursor_hotspot, dpi_scale) = cursor_metrics_for_dpi(dpi);
+        let edge_len = (96.0 * dpi_scale)
+            .round()
+            .min(screen_w as f32 * 0.5)
+            .min(screen_h as f32 * 0.5)
+            .max(16.0) as i32;
+        let side_h = (screen_h - edge_len * 2).max(1);
+
+        let edge_alpha = (eval_edge_breath_multiplier(elapsed_s) * master_op * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let top_strip = build_static_edge_strip_bgra(
+            screen_w as usize,
+            edge_len as usize,
+            0,
+            edge_len as usize,
+            accent_rgb,
+        );
+        let bot_strip = build_static_edge_strip_bgra(
+            screen_w as usize,
+            edge_len as usize,
+            1,
+            edge_len as usize,
+            accent_rgb,
+        );
+        let left_strip = build_static_edge_strip_bgra(
+            edge_len as usize,
+            side_h as usize,
+            2,
+            edge_len as usize,
+            accent_rgb,
+        );
+        let right_strip = build_static_edge_strip_bgra(
+            edge_len as usize,
+            side_h as usize,
+            3,
+            edge_len as usize,
+            accent_rgb,
+        );
+
+        blit_premul_bgra_layer(
+            dst_bgra,
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            mon_x,
+            mon_y,
+            screen_w as u32,
+            edge_len as u32,
+            &top_strip,
+            edge_alpha,
+        );
+        blit_premul_bgra_layer(
+            dst_bgra,
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            mon_x,
+            mon_y + screen_h - edge_len,
+            screen_w as u32,
+            edge_len as u32,
+            &bot_strip,
+            edge_alpha,
+        );
+        blit_premul_bgra_layer(
+            dst_bgra,
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            mon_x,
+            mon_y + edge_len,
+            edge_len as u32,
+            side_h as u32,
+            &left_strip,
+            edge_alpha,
+        );
+        blit_premul_bgra_layer(
+            dst_bgra,
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            mon_x + screen_w - edge_len,
+            mon_y + edge_len,
+            edge_len as u32,
+            side_h as u32,
+            &right_strip,
+            edge_alpha,
+        );
+
+        let card = build_prebaked_status_card(using_text, cancel_text, dpi_scale, &palette);
+        let pill_win_x = mon_x + ((screen_w - card.pill_w as i32) / 2) - card.shadow_pad as i32;
+        let pill_win_y = mon_y + (56.0 * dpi_scale).round() as i32 - card.shadow_pad as i32;
+        let pill_bgra = render_status_card_frame(&card, elapsed_s);
+        let pill_alpha = (master_op * 255.0).round().clamp(0.0, 255.0) as u8;
+        blit_premul_bgra_layer(
+            dst_bgra,
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            pill_win_x,
+            pill_win_y,
+            card.total_w as u32,
+            card.total_h as u32,
+            &pill_bgra,
+            pill_alpha,
+        );
+
+        let fog_field = build_cursor_fog_field(cursor_size, cursor_hotspot, dpi_scale);
+        let norm_outline = build_normalized_cursor_outline();
+        let cursor_bgra = render_cursor_sprite_bgra(
+            cursor_size,
+            cursor_hotspot,
+            dpi_scale,
+            press_scale,
+            tilt,
+            &fog_field,
+            &norm_outline,
+            accent_rgb,
+            master_op,
+        );
+        blit_premul_bgra_layer(
+            dst_bgra,
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            (cur_x - cursor_hotspot).round() as i32,
+            (cur_y - cursor_hotspot).round() as i32,
+            cursor_size as u32,
+            cursor_size as u32,
+            &cursor_bgra,
+            255,
+        );
+        true
+    }
+
     pub fn run_daemon() -> i32 {
         unsafe {
             let _ = SetProcessDPIAware();
@@ -1804,6 +2069,36 @@ mod win {
                                 let _ = sock.send_to(b"{\"ok\":true}", src_addr);
                             }
                         }
+                        "snapshot" => {
+                            if expect_reply {
+                                let el_s = now.duration_since(start_t).as_secs_f32();
+                                let en_op = (el_s / 0.18).clamp(0.0, 1.0);
+                                let ex_op = exiting_since
+                                    .map(|ex| (1.0 - now.duration_since(ex).as_secs_f32() / 0.24).clamp(0.0, 1.0))
+                                    .unwrap_or(1.0);
+                                let m_op = en_op * ex_op;
+                                let rep = json!({
+                                    "ok": true,
+                                    "active": !capture_hidden && m_op > 0.01,
+                                    "dpi": dpi,
+                                    "mon_x": mon_x,
+                                    "mon_y": mon_y,
+                                    "screen_w": screen_w,
+                                    "screen_h": screen_h,
+                                    "cur_x": cur_pos.0,
+                                    "cur_y": cur_pos.1,
+                                    "press_scale": cur_press_scale,
+                                    "tilt": smoothed_tilt,
+                                    "elapsed_s": el_s,
+                                    "master_op": m_op,
+                                    "using_text": using_str,
+                                    "cancel_text": cancel_str,
+                                    "accent_hex": accent_hex,
+                                })
+                                .to_string();
+                                let _ = sock.send_to(rep.as_bytes(), src_addr);
+                            }
+                        }
                         "stop" => {
                             if exiting_since.is_none() {
                                 exiting_since = Some(now);
@@ -2085,5 +2380,22 @@ mod tests {
         assert!(is_cua_overlay_class("CodexComputerUseCursorOverlay"));
         assert!(!is_cua_overlay_class("Chrome_WidgetWin_1"));
         assert!(sdf_rounded_rect(50.0, 50.0, 50.0, 50.0, 20.0, 10.0, 4.0) < 0.0); assert_eq!(OverlayPalette::from_hex(DEFAULT_ACCENT_HEX).cancel_fg.to_rgb_u8(), (255, 255, 255)); assert_eq!(overlay_udp_port(2), 49722);
+    }
+
+    #[test]
+    fn test_blit_premul_bgra_layer() {
+        let mut dst = vec![255u8; 4 * 4 * 4]; // 4x4 white canvas
+        // 2x2 premultiplied 50% sky-blue sprite (#339CFF -> R=51,G=156,B=255 at a=128)
+        let sprite = [
+            128, 78, 26, 128, 128, 78, 26, 128,
+            128, 78, 26, 128, 128, 78, 26, 128,
+        ];
+        blit_premul_bgra_layer(&mut dst, 0, 0, 4, 4, 1, 1, 2, 2, &sprite, 255);
+        let center_idx = (1 * 4 + 1) * 4;
+        assert_eq!(dst[center_idx], 255); // B stays 255
+        assert!((dst[center_idx + 1] as i32 - 205).abs() <= 2); // G blended
+        assert!((dst[center_idx + 2] as i32 - 153).abs() <= 2); // R blended
+        assert_eq!(dst[0], 255);
+        assert_eq!(dst[2], 255); // corner untouched
     }
 }

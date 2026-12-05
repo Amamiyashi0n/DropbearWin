@@ -83,6 +83,37 @@ pub fn validate_pe_binary(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+async fn wait_for_installed_worker(
+    installed: &Path,
+    worker: &Path,
+    timeout: std::time::Duration,
+) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    let expected = tokio::fs::read(worker).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::fs::metadata(installed).await {
+            Ok(meta) if meta.len() == expected.len() as u64 => match tokio::fs::read(installed).await {
+                Ok(bytes) if bytes == expected => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) => {}
+                Err(e) => return Err(e),
+            },
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep_until((now + std::time::Duration::from_millis(250)).min(deadline)).await;
+    }
+}
+
 #[cfg(not(windows))]
 pub async fn run_supervisor_with_shutdown<F>(
     _service_name: &str,
@@ -150,14 +181,13 @@ mod imp {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::process::{Child, Command};
     use tokio::sync::{Mutex, Notify};
-    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL};
     use windows_sys::Win32::Networking::WinSock::{
         WSADuplicateSocketW, WSAGetLastError, WSASocketW, WSAStartup, FROM_PROTOCOL_INFO,
         INVALID_SOCKET, WSADATA, WSAPROTOCOL_INFOW, WSA_FLAG_OVERLAPPED,
     };
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 
     const SDDL_REVISION_1: u32 = 1;
     const PIPE_SDDL_ADMIN_SYSTEM: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
@@ -344,6 +374,16 @@ mod imp {
             }
         };
 
+        if std::env::var_os("DROPBEAR_SUPERVISOR_MANAGES_INSTALL").is_none() {
+            match legacy_install_target(&client) {
+                Ok(Some(installed)) => {
+                    tokio::spawn(reconcile_legacy_install(installed, accounts.data_dir.clone()));
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("worker could not locate the Supervisor installation: {}", e),
+            }
+        }
+
         let (rd_half, mut wr_half) = tokio::io::split(client);
         let mut rd = BufReader::new(rd_half);
 
@@ -493,6 +533,7 @@ mod imp {
         data_dir: PathBuf,
         workers_dir: PathBuf,
         latest_source_exe: PathBuf,
+        installed_exe: PathBuf,
         next_gen: u64,
         nonce: u32,
         active: Option<ActiveWorker>,
@@ -549,7 +590,8 @@ mod imp {
             })?;
 
             let mut cmd = Command::new(&staged_exe);
-            cmd.arg("--worker")
+            cmd.env("DROPBEAR_SUPERVISOR_MANAGES_INSTALL", "1")
+                .arg("--worker")
                 .arg("--worker-pipe")
                 .arg(&pipe_name)
                 .arg("--port")
@@ -750,57 +792,112 @@ mod imp {
         }
     }
 
-    fn sync_installed_executable(new_exe: &Path) -> Result<bool, String> {
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("cannot resolve current_exe: {}", e))?;
-        let left_canon = std::fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
-        let right_canon = std::fs::canonicalize(new_exe).unwrap_or_else(|_| new_exe.to_path_buf());
-        if left_canon == right_canon {
+    fn legacy_install_target(client: &tokio::net::windows::named_pipe::NamedPipeClient) -> Result<Option<PathBuf>, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+
+        let mut pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut buf = vec![0; 32_768];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) };
+        let error = std::io::Error::last_os_error();
+        unsafe { CloseHandle(process); }
+        if ok == 0 {
+            return Err(error.to_string());
+        }
+        let image = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        let Some(dir) = image.parent().filter(|p| managed_install(p)) else {
+            return Ok(None);
+        };
+        let name = image.file_name().expect("Supervisor image name").to_string_lossy();
+        // The live Supervisor can already be running from the renamed image.
+        let installed_name = match name.split_once(".exe.prev.") {
+            Some((stem, _)) => format!("{}.exe", stem),
+            None => name.into_owned(),
+        };
+        Ok(Some(dir.join(installed_name)))
+    }
+
+    fn managed_install(dir: &Path) -> bool {
+        dir.join(crate::service::INSTALLED_MARKER_FILE).is_file()
+    }
+
+    fn install_maintenance(installed: &Path) -> Value {
+        let shims = crate::service::ensure_cli_shims_in_dir(installed.parent().expect("installation directory"), installed);
+        let configs = crate::service::sanitize_all_codex_configs_on_host();
+        let ok = shims.is_ok() && configs.iter().all(|r| r.get("error").is_none());
+        json!({
+            "ok": ok,
+            "cli_shims_error": shims.err().map(|e| e.to_string()),
+            "codex_configs_cleaned": configs,
+        })
+    }
+
+    fn log_install_maintenance(data_dir: &Path, details: &Value) {
+        use std::io::Write;
+        let path = data_dir.join("service.log");
+        let pid = std::process::id();
+        let line = format!("install maintenance pid={} {}\n", pid, details);
+        if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+            .and_then(|mut file| file.write_all(line.as_bytes()))
+        {
+            eprintln!("{}: {}", path.display(), e);
+            eprint!("{}", line);
+        }
+    }
+
+    async fn reconcile_legacy_install(installed: PathBuf, data_dir: PathBuf) {
+        // Old supervisors send no sync flag and copy the image only after Ready.
+        // Neither the staged worker nor the supervisor's renamed .prev is the shim target.
+        let result = async {
+            let worker = std::env::current_exe().map_err(|e| e.to_string())?;
+            if !wait_for_installed_worker(&installed, &worker, Duration::from_secs(30)).await
+                .map_err(|e| e.to_string())?
+            {
+                // This is also the expected outcome for --no-sync-installed.
+                return Ok(json!({"status": "installed_image_did_not_match_worker"}));
+            }
+            let installed = installed.clone();
+            tokio::task::spawn_blocking(move || install_maintenance(&installed)).await
+                .map_err(|e| e.to_string())
+        }.await;
+        let report = result.unwrap_or_else(|e| json!({"ok": false, "error": e, "installed": installed}));
+        log_install_maintenance(&data_dir, &report);
+    }
+
+    fn sync_installed_executable(new_exe: &Path, current_exe: &Path) -> Result<bool, String> {
+        let source = std::fs::canonicalize(new_exe).map_err(|e| format!("{}: {}", new_exe.display(), e))?;
+        if crate::service::same_file_bytes(&source, current_exe) {
             return Ok(false);
         }
-
-        // If a previous hot-upgrade already renamed the running supervisor image to .prev,
-        // current_exe on disk is no longer locked and can be overwritten directly.
-        if std::fs::copy(new_exe, &current_exe).is_err() {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let prev_exe = current_exe.with_extension(format!("exe.prev.{}", ts));
-            let _ = std::fs::remove_file(&prev_exe);
-            std::fs::rename(&current_exe, &prev_exe).map_err(|e| {
-                format!(
-                    "failed to rename running supervisor '{}' -> '{}': {}",
-                    current_exe.display(),
-                    prev_exe.display(),
-                    e
-                )
-            })?;
-            if let Err(e) = std::fs::copy(new_exe, &current_exe) {
-                let _ = std::fs::rename(&prev_exe, &current_exe);
-                return Err(format!(
-                    "failed to copy new executable '{}' -> '{}': {}",
-                    new_exe.display(),
-                    current_exe.display(),
-                    e
-                ));
-            }
-            let prev_w = to_wide(&prev_exe.to_string_lossy());
-            unsafe {
-                let _ = MoveFileExW(prev_w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
-            }
+        // Copy to a sibling first. Overwriting the existing inode in place
+        // would also overwrite shims still linked to that image.
+        let staged = crate::service::sibling_stage_path(current_exe);
+        if let Err(e) = std::fs::copy(&source, &staged)
+            .and_then(|_| crate::service::publish_executable(&staged, current_exe))
+        {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("failed to publish '{}' at '{}': {}", source.display(), current_exe.display(), e));
         }
 
         // Refresh embedded wsl-bridge if present alongside the installed directory.
         if let Some(install_dir) = current_exe.parent() {
-            let _ = std::process::Command::new(&current_exe)
+            let _ = std::process::Command::new(current_exe)
                 .arg("--wsl-bridge")
                 .arg("--extract")
                 .arg(install_dir)
                 .status();
             let wsl_shims = Path::new(r"C:\Program Files\wsl-bridge");
             if wsl_shims.is_dir() {
-                let _ = std::process::Command::new(&current_exe)
+                let _ = std::process::Command::new(current_exe)
                     .arg("--wsl-bridge")
                     .arg("--install-shims")
                     .arg(wsl_shims)
@@ -857,8 +954,7 @@ mod imp {
             }
             "hot_upgrade" | "hot_reload" => {
                 let (source_exe, sync_installed) = if cmd == "hot_reload" {
-                    let exe = std::env::current_exe().unwrap_or_default();
-                    (exe, false)
+                    (PathBuf::new(), false)
                 } else {
                     let p = match req.get("exe").and_then(|v| v.as_str()) {
                         Some(s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
@@ -877,6 +973,7 @@ mod imp {
                 };
 
                 let mut st = state.lock().await;
+                let source_exe = if cmd == "hot_reload" { st.latest_source_exe.clone() } else { source_exe };
                 let new_worker = match st.spawn_worker_from(&source_exe).await {
                     Ok(w) => w,
                     Err(e) => {
@@ -890,8 +987,9 @@ mod imp {
                 let new_gen = new_worker.generation;
                 let new_pid = new_worker.pid;
                 let new_ver = new_worker.version.clone();
+                let staged_exe = new_worker.staged_exe.clone();
                 let old_worker = st.active.replace(new_worker);
-                st.latest_source_exe = source_exe.clone();
+                st.latest_source_exe = staged_exe.clone();
 
                 let (old_pid, old_ver, old_sessions) = match old_worker {
                     Some(old) => {
@@ -904,7 +1002,7 @@ mod imp {
                 };
 
                 let (synced, sync_warning) = if sync_installed {
-                    match sync_installed_executable(&source_exe) {
+                    match sync_installed_executable(&staged_exe, &st.installed_exe) {
                         Ok(changed) => (changed, None),
                         Err(e) => (false, Some(e)),
                     }
@@ -912,6 +1010,12 @@ mod imp {
                     (false, None)
                 };
 
+                if sync_installed && sync_warning.is_none() {
+                    st.latest_source_exe = st.installed_exe.clone();
+                }
+                let maintenance = (sync_installed && sync_warning.is_none()
+                    && st.installed_exe.parent().is_some_and(managed_install))
+                    .then(|| install_maintenance(&st.installed_exe));
                 let draining_count = st.draining.lock().await.len();
                 let mut resp = json!({
                     "ok": true,
@@ -923,6 +1027,7 @@ mod imp {
                     "old_active_sessions": old_sessions,
                     "draining_workers": draining_count,
                     "synced_installed": synced,
+                    "install_maintenance": maintenance,
                 });
                 if let Some(w) = sync_warning {
                     resp["sync_warning"] = Value::String(w);
@@ -958,6 +1063,10 @@ mod imp {
         let sup_pid = std::process::id();
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("cannot resolve current_exe: {}", e))?;
+        if current_exe.parent().is_some_and(managed_install) {
+            let report = install_maintenance(&current_exe);
+            log_install_maintenance(&accounts.data_dir, &report);
+        }
         let workers_dir = accounts.data_dir.join("workers");
         SupervisorState::cleanup_stale_workers(&workers_dir);
 
@@ -968,6 +1077,7 @@ mod imp {
             data_dir: accounts.data_dir.clone(),
             workers_dir,
             latest_source_exe: current_exe.clone(),
+            installed_exe: current_exe.clone(),
             next_gen: 1,
             nonce: 1,
             active: None,
@@ -1104,14 +1214,13 @@ mod imp {
         exe_path: &str,
         sync_installed: bool,
     ) -> Result<String, String> {
-        let abs = std::fs::canonicalize(exe_path)
-            .unwrap_or_else(|_| PathBuf::from(exe_path));
+        let abs = std::path::absolute(exe_path).map_err(|e| format!("{}: {}", exe_path, e))?;
         // Strip Windows verbatim prefix \? if canonicalize added it, for cleaner display/passing.
         let clean_str = abs.to_string_lossy().to_string();
         let clean_path = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
         validate_pe_binary(Path::new(clean_path))?;
 
-        let resp = send_control_command_sync(
+        let mut resp = send_control_command_sync(
             service_name,
             json!({
                 "cmd": "hot_upgrade",
@@ -1119,16 +1228,23 @@ mod imp {
                 "sync_installed": sync_installed,
             }),
         )?;
-        let pretty = serde_json::to_string_pretty(&resp)
-            .unwrap_or_else(|_| resp.to_string());
-        if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-            Ok(pretty)
-        } else {
-            let err = resp
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("hot_upgrade failed");
+        if sync_installed && resp["synced_installed"] == true
+            && resp["new_version"] == agent::SERVER_VERSION
+            && resp.get("install_maintenance").is_none()
+        {
+            resp["install_maintenance"] = json!({
+                "status": "delegated_to_worker",
+                "details": "Legacy Supervisor cannot report the worker's maintenance outcome. Check service.log for the new worker PID.",
+            });
+        }
+        let pretty = serde_json::to_string_pretty(&resp).unwrap_or_else(|_| resp.to_string());
+        if resp["ok"] != true {
+            let err = resp["error"].as_str().unwrap_or("hot_upgrade failed");
             Err(format!("{}\n{}", err, pretty))
+        } else if resp.get("sync_warning").is_some() || resp["install_maintenance"]["ok"] == false {
+            Err(format!("Worker switched, but install synchronization or maintenance failed\n{}", pretty))
+        } else {
+            Ok(pretty)
         }
     }
 
@@ -1166,6 +1282,25 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_supervisor_must_publish_the_worker_image_before_maintenance() {
+        let dir = std::env::temp_dir().join(format!("db-legacy-install-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let installed = dir.join("dropbear-win-x64.exe");
+        let previous = dir.join("dropbear-win-x64.exe.prev");
+        let worker = dir.join("worker.exe");
+        std::fs::write(&installed, b"old").unwrap();
+        std::fs::write(&worker, b"new").unwrap();
+
+        let timeout = std::time::Duration::ZERO;
+        assert!(!wait_for_installed_worker(&installed, &worker, timeout).await.unwrap());
+        std::fs::rename(&installed, &previous).unwrap();
+        assert!(!wait_for_installed_worker(&installed, &worker, timeout).await.unwrap());
+        std::fs::copy(&worker, &installed).unwrap();
+        assert!(wait_for_installed_worker(&installed, &worker, timeout).await.unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_pipe_name_sanitization() {

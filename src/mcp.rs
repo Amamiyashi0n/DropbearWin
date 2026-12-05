@@ -93,6 +93,38 @@ fn tool_text(text: String, is_error: bool) -> Value {
     })
 }
 
+fn format_screenshot_mcp_result(
+    json_out: String,
+    emit_image_block: bool,
+    keep_raw_b64_in_text: bool,
+) -> Value {
+    if !emit_image_block {
+        return tool_text(json_out, false);
+    }
+    let mut meta = match serde_json::from_str::<serde_json::Map<String, Value>>(&json_out) {
+        Ok(meta) => meta,
+        Err(e) => return tool_text(format!("invalid screenshot metadata: {}", e), true),
+    };
+    let (Some(b64), Some(mime)) = (
+        meta.get("base64").and_then(Value::as_str).map(str::to_owned),
+        meta.get("mime_type").and_then(Value::as_str).map(str::to_owned),
+    ) else {
+        return tool_text("screenshot did not return the requested image".to_string(), true);
+    };
+    if !keep_raw_b64_in_text {
+        for key in ["base64", "base64_png", "base64_jpeg"] {
+            meta.remove(key);
+        }
+    }
+    json!({
+        "content": [
+            { "type": "text", "text": Value::Object(meta).to_string() },
+            { "type": "image", "data": b64, "mimeType": mime }
+        ],
+        "isError": false,
+    })
+}
+
 fn repl_outcome_to_mcp(outcome: qjs::CuaReplOutcome) -> Value {
     let items: Vec<Value> = outcome
         .content
@@ -153,7 +185,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "dropbear_qjs",
-            "description": "PREFERRED default engine for scripting, file/JSON/base64/hash edits, TCP/UDP sockets, and HTTP/HTTPS requests. Runs embedded QuickJS-NG (qjs) in-process with zero cmd.exe, zero temp files, and no 8KB command-line limit (globals: fs/base64/net/http/env/hash/exit/ARGS/STDIN; supports code, expr, or file + optional cwd/args/stdin). Prefer this over dropbear_exec, PowerShell, cmd.exe, curl, or temporary scripts.",
+            "description": "[TIER 1 — PRIMARY] Default first-choice engine for ALL file read/write/atomic patching (fs.readFile/writeFile/writeAtomic/readdir/stat/mkdir/remove), JSON/text/base64/hash, TCP/UDP/HTTP, and exact-argv user/session process orchestration (proc.exec / proc.spawn / proc.sessions, zero cmd.exe, zero temp files, no 8KB limit). Always prefer dropbear_qjs over dropbear_wsl and dropbear_exec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -168,15 +200,14 @@ fn tools_schema() -> Value {
             }
         },
         {
-            "name": "dropbear_exec",
-            "description": "Run a Windows command via cmd.exe or powershell.exe (commands containing qjs still bypass cmd.exe in-process). Prefer dropbear_qjs for scripting, file/JSON/hash/base64, TCP/UDP, and HTTP/HTTPS tasks; use dropbear_exec only when external CLI binaries or Windows-only COM/WMI/SCM tools are required.",
+            "name": "dropbear_wsl",
+            "description": "[TIER 2 — SECONDARY] Second-choice Linux/POSIX execution via embedded wsl-bridge (e.g. ['status'], ['bash', '-lc', '...'], ['exec', '--', 'git', 'status']). Use when tasks require full POSIX toolchains (git, cargo/gcc, sshpass, complex POSIX pipelines, or Linux daemons).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string" },
-                    "shell": { "type": "string", "enum": ["cmd", "powershell"], "default": "cmd" }
+                    "args": { "type": "array", "items": { "type": "string" } }
                 },
-                "required": ["command"],
+                "required": ["args"],
                 "additionalProperties": false
             }
         },
@@ -219,6 +250,9 @@ fn tools_schema() -> Value {
                     "app": { "type": "string" },
                     "out": { "type": "string" },
                     "max_width": { "type": "integer" },
+                    "format": { "type": "string", "enum": ["png", "jpeg"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "include_overlay": { "type": "boolean" },
                     "base64": { "type": "boolean" }
                 },
                 "required": ["action"],
@@ -227,7 +261,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "dropbear_session_screenshot",
-            "description": "Capture a lossless PNG screenshot of a Windows interactive WTS session (active console/RDP, specific session_id, or user). Supports full virtual desktop, primary monitor, region (x,y,w,h), max_width downscaling for low bandwidth, and optional base64_png inline return.",
+            "description": "Capture a PNG or compact Baseline JPEG screenshot of a Windows interactive WTS session (active console/RDP, specific session_id, or user). Supports full virtual desktop, primary monitor, region (x,y,w,h), max_width downscaling, format ('png'|'jpeg'), quality (1-100), include_overlay (for visual CUA inspection), and native MCP image content block return.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,7 +272,12 @@ fn tools_schema() -> Value {
                     "primary": { "type": "boolean", "default": false },
                     "region": { "type": "string", "description": "x,y,w,h" },
                     "max_width": { "type": "integer" },
-                    "base64": { "type": "boolean", "default": false }
+                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 75 },
+                    "include_overlay": { "type": "boolean", "default": false },
+                    "return_image": { "type": "boolean", "default": false, "description": "Emit a native MCP image content block (defaults format to jpeg and max_width to 1280 when omitted)." },
+                    "base64": { "type": "boolean", "default": false },
+                    "raw_base64_in_text": { "type": "boolean", "default": false }
                 },
                 "additionalProperties": false
             }
@@ -268,14 +307,16 @@ fn tools_schema() -> Value {
             }
         },
         {
-            "name": "dropbear_wsl",
-            "description": "Invoke embedded wsl-bridge (e.g. ['status'], ['bash', '-c', '...'], ['exec', '--', 'uname', '-a']).",
+            "name": "dropbear_exec",
+            "description": "[TIER 3 — FALLBACK ONLY] Last-resort Windows cmd.exe / powershell.exe wrapper. Use ONLY when Windows-proprietary CLI/COM/WMI/SCM tools cannot be handled by Tier 1 dropbear_qjs (fs/proc) or Tier 2 dropbear_wsl.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "args": { "type": "array", "items": { "type": "string" } }
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "shell": { "type": "string", "enum": ["cmd", "powershell"], "default": "cmd" }
                 },
-                "required": ["args"],
+                "required": ["command"],
                 "additionalProperties": false
             }
         }
@@ -322,19 +363,32 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
             tool_text(out, false)
         }
         "dropbear_exec" => {
-            let cmd_str = match args.get("command").and_then(|v| v.as_str()) {
+            let raw_cmd = match args.get("command").and_then(|v| v.as_str()) {
                 Some(s) if !s.trim().is_empty() => s,
                 _ => return tool_text("missing required 'command' string".to_string(), true),
             };
+            let (lead_cwd, _force_sys, stripped_cmd) = crate::exec::extract_leading_cd_and_system(raw_cmd);
+            let base_cwd = args.get("cwd").and_then(Value::as_str).map(crate::exec::normalize_exec_cwd_path);
+            let cwd = match (base_cwd, lead_cwd) {
+                (Some(base), Some(lead)) => Some(base.join(lead)),
+                (base, lead) => base.or(lead),
+            };
+            let explicit_cwd = match cwd.as_deref().map(crate::exec::resolve_exec_cwd).transpose() {
+                Ok(cwd) => cwd,
+                Err(e) => return tool_text(e, true),
+            };
+            let cmd_str = stripped_cmd.as_str();
             let shell = args
                 .get("shell")
                 .and_then(|v| v.as_str())
                 .unwrap_or("cmd");
             if shell != "powershell" {
-                if let Some(out) = crate::qjs_io::try_execute_qjs_chain_sync(
+                if let Some(out) = crate::qjs_io::try_execute_qjs_chain_with_cwd_and_hooks(
                     cmd_str.trim(),
+                    explicit_cwd.clone(),
                     Vec::new(),
                     &HashMap::new(),
+                    None,
                 ) {
                     let res = json!({
                         "exit_code": out.exit_code,
@@ -361,6 +415,9 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                 }
                 p
             };
+            if let Some(ref dir) = explicit_cwd {
+                c.current_dir(dir);
+            }
             c.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -486,17 +543,55 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                     tokens.push(reg.trim().to_string());
                 }
             }
+            let return_image = args
+                .get("return_image")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let want_b64 = return_image
+                || args
+                    .get("base64")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let keep_raw_b64_in_text = args
+                .get("raw_base64_in_text")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let Some(mw) = args.get("max_width").and_then(|v| v.as_u64()) {
                 tokens.push("--max-width".to_string());
                 tokens.push(mw.to_string());
+            } else if return_image {
+                tokens.push("--max-width".to_string());
+                tokens.push("1280".to_string());
             }
-            if args.get("base64").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(fmt) = args.get("format").and_then(|v| v.as_str()) {
+                if !fmt.trim().is_empty() {
+                    tokens.push("--format".to_string());
+                    tokens.push(fmt.trim().to_string());
+                }
+            } else if return_image {
+                tokens.push("--format".to_string());
+                tokens.push("jpeg".to_string());
+            }
+            if let Some(q) = args.get("quality").and_then(|v| v.as_u64()) {
+                tokens.push("--quality".to_string());
+                tokens.push(q.to_string());
+            }
+            if args
+                .get("include_overlay")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                tokens.push("--include-overlay".to_string());
+            }
+            if want_b64 {
                 tokens.push("--base64".to_string());
             }
             match crate::screenshot::parse_screenshot_tokens(&tokens)
                 .and_then(|a| crate::screenshot::execute_screenshot(&a))
             {
-                Ok(json_out) => tool_text(json_out, false),
+                Ok(json_out) => {
+                    format_screenshot_mcp_result(json_out, return_image, keep_raw_b64_in_text)
+                }
                 Err(e) => tool_text(e, true),
             }
         }
@@ -520,7 +615,7 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                 None => return tool_text("missing 'args'".to_string(), true),
             };
             let full = format!("bg {}", raw);
-            let out = win_runas::run_bg_command(&full);
+            let out = win_runas::run_bg_command(&full, None);
             let res = json!({
                 "exit_code": out.exit_code,
                 "stdout": String::from_utf8_lossy(&out.stdout),
@@ -593,7 +688,7 @@ pub fn handle_request(req: &Value, ssh_user: &str, port: u16) -> Option<Value> {
                     "name": "dropbear-win",
                     "version": agent::SERVER_VERSION
                 },
-                "instructions": "Prefer dropbear_qjs (embedded QuickJS-NG, zero cmd.exe, zero temp files, no 8KB limit) by default for scripting, file/JSON/base64/hash manipulation, TCP/UDP sockets (net), and HTTP/HTTPS requests (http via native WinHTTP). Use dropbear_exec only when external Windows CLI tools or COM/WMI/SCM APIs are specifically required. For file transfers over limited bandwidth, prefer compressed SCP (scp -z compress-to-disk before transfer, or scp -O -C). Use dropbear_session_screenshot (or built-in screenshot) to capture live PNG screenshots of logged-on Windows sessions."
+                "instructions": "Follow the 3-tier execution stack: [TIER 1 — PRIMARY] dropbear_qjs (embedded QuickJS-NG with fs.{readFile,writeFile,writeAtomic,readdir,stat,mkdir,remove} and proc.{exec,spawn,sessions} wired directly to WTS user tokens with zero cmd.exe) -> [TIER 2 — SECONDARY] dropbear_wsl (embedded wsl-bridge for Linux/POSIX git, cargo, sshpass, pipelines) -> [TIER 3 — FALLBACK ONLY] dropbear_exec (last resort for Windows-only COM/WMI/SCM tools). Use dropbear_session_screenshot (return_image: true, format: 'jpeg', include_overlay: true) for compact native MCP image inspection."
             }),
         ),
         "ping" => ok_rpc(id, json!({})),
@@ -763,7 +858,14 @@ fn call_cua_repl_tool(name: &str, args: &Value) -> Value {
             tool_text("ok".to_string(), false)
         }
         "turn_ended" => {
-            crate::cua_overlay::notify_all_sessions_stop();
+            if let (Some(sid), _) = qjs::get_cua_repl_target() {
+                #[cfg(windows)]
+                crate::cua_overlay::client::notify_stop(sid);
+                #[cfg(not(windows))]
+                let _ = sid;
+            } else {
+                crate::cua_overlay::notify_all_sessions_stop();
+            }
             tool_text("ok".to_string(), false)
         }
         _ => tool_text(format!("unknown cua_repl tool: {}", name), true),
@@ -815,7 +917,6 @@ pub fn serve_cua_stdio<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> 
 
 pub fn run_mcp_cli() -> i32 {
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = io::stdout();
     match serve_stdio(&mut reader, &mut writer, "local", 22) {
@@ -856,7 +957,6 @@ pub fn apply_cua_mcp_cli_flags(extra_args: &[String]) {
 pub fn run_cua_mcp_cli(extra_args: &[String]) -> i32 {
     apply_cua_mcp_cli_flags(extra_args);
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = io::stdout();
     match serve_cua_stdio(&mut reader, &mut writer) {
@@ -951,5 +1051,33 @@ mod tests {
         assert!(content4.iter().any(|c| c["type"] == "image" && c["mimeType"] == "image/png"));
         assert_eq!(lines[5]["result"]["content"][0]["text"], "100");
         assert_eq!(lines[6]["result"]["content"][0]["text"], "ok");
+    }
+
+    #[test]
+    fn test_session_screenshot_native_image_block_strips_text_bloat() {
+        let sample = json!({
+            "ok": true,
+            "session_id": 2,
+            "format": "jpeg",
+            "mime_type": "image/jpeg",
+            "width": 1280,
+            "height": 720,
+            "bytes": 18420,
+            "base64": "/9j/4AAQSkZJRg==",
+            "base64_jpeg": "/9j/4AAQSkZJRg=="
+        })
+        .to_string();
+        let res = format_screenshot_mcp_result(sample, true, false);
+        assert_eq!(res["isError"], false);
+        let content = res["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert!(meta.get("base64").is_none());
+        assert!(meta.get("base64_jpeg").is_none());
+        assert_eq!(meta["bytes"], 18420);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/jpeg");
+        assert_eq!(content[1]["data"], "/9j/4AAQSkZJRg==");
     }
 }

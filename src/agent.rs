@@ -123,6 +123,13 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         "agent_discovery": manifest_value(),
     });
     if let Some(m) = obj.as_object_mut() {
+        m.insert("execution_tiers".to_string(), json!(["qjs", "wsl-bridge", "windows-shell"]));
+        match crate::exec::default_token_policy() {
+            Ok(policy) => m.insert("default_token_policy".to_string(), Value::String(policy)),
+            Err(e) => m.insert("default_token_policy_error".to_string(), Value::String(e)),
+        };
+        m.insert("system_override".to_string(), Value::String("--system <cmd>".to_string()));
+        m.insert("cli_shims".to_string(), json!(["runas-user.exe", "bg.exe", "qjs.exe", "runas-user.cmd", "bg.cmd", "qjs.cmd", "cua.cmd", "cua-repl.cmd", "screenshot.cmd"]));
         m.insert("scp_compressed".to_string(), Value::Bool(true));
         m.insert("scp_compression".to_string(), Value::String("gzip-stage".to_string()));
         m.insert("transfer_preference".to_string(), Value::String("scp -z (compress-to-disk before transfer) / scp -O -C".to_string()));
@@ -161,21 +168,24 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
 pub fn guide_markdown(ssh_user: &str, shell_backend: &str, port: u16) -> String {
     let sec = sysinfo::runtime_security();
     let sftp_dir = crate::sftp::default_transfer_dir();
+    let policy = crate::exec::default_token_policy().unwrap_or_else(|e| format!("unavailable: {}", e));
     format!(
         "# DropbearWin ({ver})\n\
-Context: ssh_user=`{ssh_user}` (auth label) | win_user=`{win_user}` | token=`{token}` | session=`{sid}` | shell=`{shell}` | port=`{port}` | sftp_dir=`{sftp_dir}`\n\
+Context: ssh_user=`{ssh_user}` | win_user=`{win_user}` | token=`{token}` (policy=`{policy}`, override=`--system <cmd>`) | session=`{sid}` | shell=`{shell}` | port=`{port}` | sftp_dir=`{sftp_dir}`\n\
 Discover: `__dropbear_win_probe__`, `__dropbear_win_manifest__`, `__dropbear_win_skill__`, `wsl-bridge status`, `wsl-bridge skill`\n\
-Rules:\n\
-- Non-PTY exec returns raw bytes; live HKLM+HKCU PATH refreshed per connection.\n\
-- >7.5KB cmds auto-stage natively (PS->BOM .ps1, Py->.py, Node->.js/.mjs, wsl-bash->.sh, else .cmd+chcp 65001).\n\
-- SFTP v3 & SCP (-z compressed preferred, -O/-r); relative paths default to 3-tier user Temp (logged-on -> Admin -500 -> ephemeral exe\\temp).\n\
-- **Script rule**: Prefer built-in `qjs` (`qjs -` stdin zero-temp / `-e|-p|<file>`) + `fs/env/hash/ARGS/STDIN` over PS/Python/temp files.\n\
-- Built-ins: `qjs`, `mcp` (`--mcp` / `--cua-mcp`), `runas-user`, `screenshot`, `cua`, `bg`, `dropbear-exec-v1` (DBX1/DBX2), `uname|sysinfo|cpuinfo|meminfo|diskinfo|toolsinfo`.\n\
-- When `wsl_bridge=true`, use `wsl-bridge exec -- <cmd>` or `wsl-bash -c \"<cmd>\"` for POSIX/UTF-8/binary tasks.\n",
+Execution Stack Priority:\n\
+1. **[TIER 1 — PRIMARY] Built-in `qjs`** (`dropbear_qjs` / `qjs -` stdin / `-e|-p|<file>`, zero `cmd.exe`, zero temp files):\n\
+   - `fs`: `read/readFile(p)`, `write/writeFile(p,s|bytes)`, `writeAtomic(p,s|bytes)`, `append/appendFile(p,s)`, `readBytes(p)`, `writeBytes(p,b)`, `readJson(p)`, `writeJson(p,v,ind?)`, `exists(p)`, `stat(p)`, `ls/readdir(p?)`, `mkdir(p)`, `rm/remove/unlink(p)`, `copy(s,d)`, `rename(s,d)`\n\
+   - `proc`: `exec(file,args?,{{cwd,env,stdin,user,session,active,elevated,timeoutMs,stdoutPath,stderrPath}})`, `spawn(file,args?,opts?)` (detached `bg:true`), `sessions()`\n\
+   - `base64.{{encode,decode,decodeText}}` | `hash.{{sha256,sha256File}}` | `env.{{get,all,cwd,temp}}` | `net.{{resolve,tcpPing,tcpRequest,udpSend}}` | `http.{{request,get,post,put,delete}}` | `cua` | `nodeRepl`\n\
+2. **[TIER 2 — SECONDARY] `wsl-bridge`** (`dropbear_wsl` / `wsl-bash -c \"...\"` / `wsl-bridge exec -- ...`): Linux/POSIX toolchains (`git`, `cargo`, `sshpass`, POSIX pipelines).\n\
+3. **[TIER 3 — FALLBACK ONLY] Windows Shell** (`dropbear_exec` / `cmd` / `powershell`): ONLY for Windows-proprietary COM/WMI/SCM tools.\n\
+Built-ins & Shims (in-process & on PATH): `qjs`, `runas-user` (`--runas-user`), `bg` (`--bg`), `cua`, `screenshot` (`--format jpeg --quality 75 --include-overlay`), `mcp` (`--mcp`/`--cua-mcp`), `scp -z`.\n",
         ver = SERVER_VERSION,
         ssh_user = ssh_user,
         win_user = sec.windows_user,
         token = sec.access_token,
+        policy = policy,
         sid = sec.session_id,
         shell = shell_backend,
         port = port,
@@ -206,6 +216,6 @@ mod tests {
         let b = agent_banner();
         assert!(b.len() < 600, "banner too verbose: {} bytes", b.len());
         let g = guide_markdown("tester", "cmd", 22222);
-        assert!(g.len() < 1100, "guide too verbose: {} bytes", g.len());
+        assert!(g.len() < 2200, "guide too verbose: {} bytes", g.len());
     }
 }

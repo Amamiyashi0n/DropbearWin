@@ -252,11 +252,12 @@ pub async fn run_qjs_subsystem(
 
 /// Dedicated SSH exec handler for any command containing `qjs`.
 /// Dispatched directly from `server.rs` so it never enters `cmd.exe` fallback code.
-pub async fn run_qjs_exec(
+pub async fn run_qjs_exec_with_cwd(
     channel_id: ChannelId,
     handle: Handle,
     ssh_user: String,
     command: String,
+    initial_cwd: Option<PathBuf>,
     mut extra_env: HashMap<String, String>,
     mut stdin_rx: mpsc::Receiver<StdinEvent>,
 ) {
@@ -281,7 +282,13 @@ pub async fn run_qjs_exec(
     let hooks = make_stream_hooks(&tx);
 
     let res = tokio::task::spawn_blocking(move || {
-        try_execute_qjs_chain_with_hooks(&trimmed, stdin_bytes, &extra_env, Some(hooks))
+        try_execute_qjs_chain_with_cwd_and_hooks(
+            &trimmed,
+            initial_cwd,
+            stdin_bytes,
+            &extra_env,
+            Some(hooks),
+        )
             .unwrap_or_else(|| qjs::QjsOutput {
                 stdout: Vec::new(),
                 stderr: b"qjs: failed to dispatch command\n".to_vec(),
@@ -646,12 +653,12 @@ fn parse_cd_stage(stage: &str) -> Option<PathBuf> {
     if tokens.len() == 2
         && (tokens[0].eq_ignore_ascii_case("cd") || tokens[0].eq_ignore_ascii_case("chdir"))
     {
-        Some(PathBuf::from(&tokens[1]))
+        Some(crate::exec::normalize_exec_cwd_path(&tokens[1]))
     } else if tokens.len() == 3
         && (tokens[0].eq_ignore_ascii_case("cd") || tokens[0].eq_ignore_ascii_case("chdir"))
-        && tokens[1].eq_ignore_ascii_case("/d")
+        && (tokens[1].eq_ignore_ascii_case("/d") || tokens[1] == "--")
     {
-        Some(PathBuf::from(&tokens[2]))
+        Some(crate::exec::normalize_exec_cwd_path(&tokens[2]))
     } else {
         None
     }
@@ -1019,21 +1026,17 @@ fn run_companion_stage_sync(
     let rest_trimmed = rest.trim();
 
     // 1. Built-in runas-user / bg
-    if rest_trimmed == "runas-user" || rest_trimmed.starts_with("runas-user ") {
-        let out = win_runas::run_runas_command(rest_trimmed);
-        return qjs::QjsOutput {
-            stdout: out.stdout,
-            stderr: out.stderr,
-            exit_code: out.exit_code,
-        };
-    }
-    if rest_trimmed == "bg" || rest_trimmed.starts_with("bg ") {
-        let out = win_runas::run_bg_command(rest_trimmed);
-        return qjs::QjsOutput {
-            stdout: out.stdout,
-            stderr: out.stderr,
-            exit_code: out.exit_code,
-        };
+    let (builtin, redirects) = crate::exec::strip_trailing_builtin_redirs(rest_trimmed);
+    let output = if builtin == "runas-user" || builtin.starts_with("runas-user ") {
+        Some(win_runas::run_runas_command_in(&builtin, Some(cwd)))
+    } else if builtin == "bg" || builtin.starts_with("bg ") {
+        Some(win_runas::run_bg_command(&builtin, Some(cwd)))
+    } else {
+        None
+    };
+    if let Some(out) = output {
+        let (stdout, stderr) = crate::exec::apply_builtin_redirs(out.stdout, out.stderr, redirects);
+        return qjs::QjsOutput { stdout, stderr, exit_code: out.exit_code };
     }
 
     let live_path_str = sysinfo::live_path();
@@ -1256,12 +1259,23 @@ pub fn try_execute_qjs_chain_with_hooks(
     extra_env: &HashMap<String, String>,
     stream_hooks: Option<qjs::QjsStreamHooks>,
 ) -> Option<qjs::QjsOutput> {
+    try_execute_qjs_chain_with_cwd_and_hooks(trimmed, None, ssh_stdin, extra_env, stream_hooks)
+}
+
+pub fn try_execute_qjs_chain_with_cwd_and_hooks(
+    trimmed: &str,
+    initial_cwd: Option<PathBuf>,
+    ssh_stdin: Vec<u8>,
+    extra_env: &HashMap<String, String>,
+    stream_hooks: Option<qjs::QjsStreamHooks>,
+) -> Option<qjs::QjsOutput> {
     if !command_contains_qjs(trimmed) {
         return None;
     }
 
     let segments = split_shell_chain(trimmed);
-    let mut cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut cwd = initial_cwd
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut env_vars = extra_env.clone();
     let mut total_stdout: Vec<u8> = Vec::new();
     let mut total_stderr: Vec<u8> = Vec::new();

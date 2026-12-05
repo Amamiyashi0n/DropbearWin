@@ -121,15 +121,9 @@ impl Handler for ConnectionHandler {
         };
         let env_map = self.env_vars.clone();
         let port = self.port;
-        if qjs_io::command_contains_qjs(command.trim()) {
-            tokio::spawn(async move {
-                qjs_io::run_qjs_exec(channel, handle, user, command, env_map, rx).await;
-            });
-        } else {
-            tokio::spawn(async move {
-                exec::run_exec(channel, handle, user, port, command, env_map, rx).await;
-            });
-        }
+        tokio::spawn(async move {
+            exec::run_exec(channel, handle, user, port, command, env_map, rx).await;
+        });
         Ok(())
     }
 

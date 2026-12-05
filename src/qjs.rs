@@ -235,7 +235,8 @@ Usage:\n\
   qjs -v | -V | --version                     Print version\n\
 Host globals:\n\
   print(...), console.log/info/warn/error, exit(code), ARGS, STDIN\n\
-  fs:     read(p), write(p,s), append(p,s), readBytes(p), writeBytes(p,b), readJson(p), writeJson(p,v,indent), copy(s,d), rename(s,d), exists(p), ls(p), stat(p), mkdir(p), rm(p)\n\
+  fs:     read/readFile(p), write/writeFile(p,s|bytes), writeAtomic(p,s|bytes), append/appendFile(p,s), readBytes(p), writeBytes(p,b), readJson(p), writeJson(p,v,indent?), copy(s,d), rename(s,d), exists(p), ls/readdir(p?), stat(p), mkdir(p), rm/remove/unlink(p)\n\
+  proc:   exec(file,args?,{cwd,env,stdin,user,session,active,elevated,timeoutMs,stdoutPath,stderrPath}), spawn(file,args?,opts?), sessions()\n\
   base64: encode(s|bytes), decode(s)->Uint8Array, decodeText(s)->string (aliases: b64encode, b64decode)\n\
   env:    get(k), all(), cwd(), temp()\n\
   hash:   sha256(s), sha256File(p)\n\
@@ -397,6 +398,7 @@ const BOOTSTRAP_JS: &str = r#"
     const id = String(spec || '');
     const clean = id.startsWith('node:') ? id.slice(5) : id;
     if (clean === 'fs') return globalThis.fs;
+    if (clean === 'proc') return globalThis.proc;
     if (clean === 'path') return globalThis.path;
     if (clean === 'http' || clean === 'https') return globalThis.http;
     const bs = String.fromCharCode(92);
@@ -490,27 +492,52 @@ const BOOTSTRAP_JS: &str = r#"
   globalThis.b64encode = globalThis.base64.encode;
   globalThis.b64decode = globalThis.base64.decode;
 
+  const _fsRead = (p) => __host_unwrap(__host_fs_read(String(p)));
+  const _fsWrite = (p, s) => { __host_unwrap(__host_fs_write(String(p), String(s))); };
+  const _fsAppend = (p, s) => { __host_unwrap(__host_fs_append(String(p), String(s))); };
+  const _fsReadBytes = (p) => _b64ToBytes(__host_unwrap(__host_fs_read_bytes(String(p))));
+  const _fsWriteBytes = (p, data) => {
+    const b64 = (typeof data === 'string') ? __host_b64_encode_str(data) : _bytesToB64(data);
+    __host_unwrap(__host_fs_write_bytes(String(p), b64));
+  };
+  const _fsWriteAtomic = (p, data) => {
+    const b64 = (typeof data === 'string') ? __host_b64_encode_str(data) : _bytesToB64(data);
+    __host_unwrap(__host_fs_write_atomic(String(p), b64));
+  };
+  const _fsWriteAny = (p, data) => {
+    if (data instanceof Uint8Array || ArrayBuffer.isView(data) || data instanceof ArrayBuffer) {
+      _fsWriteBytes(p, data);
+    } else {
+      _fsWrite(p, data);
+    }
+  };
+  const _fsLs = (p) => JSON.parse(__host_unwrap(__host_fs_ls(p === undefined ? '.' : String(p))));
+  const _fsRm = (p) => { __host_unwrap(__host_fs_rm(String(p))); };
   globalThis.fs = {
-    read: (p) => __host_unwrap(__host_fs_read(String(p))),
-    write: (p, s) => { __host_unwrap(__host_fs_write(String(p), String(s))); },
-    append: (p, s) => { __host_unwrap(__host_fs_append(String(p), String(s))); },
-    readBytes: (p) => _b64ToBytes(__host_unwrap(__host_fs_read_bytes(String(p)))),
-    writeBytes: (p, data) => {
-      const b64 = (typeof data === 'string') ? __host_b64_encode_str(data) : _bytesToB64(data);
-      __host_unwrap(__host_fs_write_bytes(String(p), b64));
-    },
-    readJson: (p) => JSON.parse(__host_unwrap(__host_fs_read(String(p)))),
+    read: _fsRead,
+    readFile: _fsRead,
+    write: _fsWrite,
+    writeFile: _fsWriteAny,
+    writeAtomic: _fsWriteAtomic,
+    append: _fsAppend,
+    appendFile: _fsAppend,
+    readBytes: _fsReadBytes,
+    writeBytes: _fsWriteBytes,
+    readJson: (p) => JSON.parse(_fsRead(p)),
     writeJson: (p, v, indent) => {
       const ind = indent === undefined ? 2 : indent;
-      __host_unwrap(__host_fs_write(String(p), JSON.stringify(v, null, ind) + '\n'));
+      _fsWrite(p, JSON.stringify(v, null, ind) + '\n');
     },
     copy: (src, dst) => { __host_unwrap(__host_fs_copy(String(src), String(dst))); },
     rename: (src, dst) => { __host_unwrap(__host_fs_rename(String(src), String(dst))); },
     exists: (p) => __host_fs_exists(String(p)),
-    ls: (p) => JSON.parse(__host_unwrap(__host_fs_ls(p === undefined ? '.' : String(p)))),
+    ls: _fsLs,
+    readdir: _fsLs,
     stat: (p) => JSON.parse(__host_unwrap(__host_fs_stat(String(p)))),
     mkdir: (p) => { __host_unwrap(__host_fs_mkdir(String(p))); },
-    rm: (p) => { __host_unwrap(__host_fs_rm(String(p))); },
+    rm: _fsRm,
+    remove: _fsRm,
+    unlink: _fsRm,
   };
   globalThis.env = {
     get: (k) => {
@@ -530,6 +557,45 @@ const BOOTSTRAP_JS: &str = r#"
     if (typeof data === "string") return __host_b64_encode_str(data);
     return _bytesToB64(data);
   }
+  function _runProc(file, args = [], o = {}, defaultBg) {
+    if (typeof file !== 'string' || !Array.isArray(args)) {
+      throw new TypeError('proc requires a file string and an args array');
+    }
+    const req = {
+      file,
+      args: args.map(String),
+      cwd: o.cwd ?? null,
+      env: o.env ?? {},
+      stdinB64: o.stdin == null ? "" : _toB64Payload(o.stdin),
+      user: o.user ?? null,
+      session: o.session ?? null,
+      active: o.active ?? false,
+      elevated: o.elevated ?? false,
+      inSession: o.inSession ?? false,
+      bg: o.bg ?? defaultBg,
+      timeoutMs: o.timeoutMs ?? null,
+      stdoutPath: o.stdoutPath ?? null,
+      stderrPath: o.stderrPath ?? null,
+    };
+    const raw = JSON.parse(__host_unwrap(__host_proc_run(JSON.stringify(req))));
+    return {
+      ok: raw.ok,
+      detached: raw.detached,
+      pid: raw.pid,
+      exitCode: raw.exit_code,
+      exit_code: raw.exit_code,
+      timedOut: raw.timedOut,
+      stdout: raw.stdout,
+      stderr: raw.stderr,
+      stdoutBytes: _b64ToBytes(raw.stdoutB64),
+      stderrBytes: _b64ToBytes(raw.stderrB64),
+    };
+  }
+  globalThis.proc = {
+    exec: (file, args, opts) => _runProc(file, args, opts, false),
+    spawn: (file, args, opts) => _runProc(file, args, opts, true),
+    sessions: () => JSON.parse(__host_unwrap(__host_proc_sessions())),
+  };
   globalThis.net = {
     resolve: (host) => JSON.parse(__host_unwrap(__host_net_resolve(String(host)))),
     tcpPing: (host, port, timeoutMs) => __host_net_tcp_ping(String(host), Number(port) | 0, timeoutMs === undefined ? 3000 : (Number(timeoutMs) | 0)),
@@ -740,25 +806,30 @@ const BOOTSTRAP_JS: &str = r#"
 
   function _normalizeSortedRegions(arr) {
     const copy = (arr || []).slice().sort((a, b) => Number(a.zIndex || 0) - Number(b.zIndex || 0));
-    return copy.map((r) => ({
-      rawB64: String(r.base64_png || ''),
-      region: {
-        id: String(r.id || ''),
-        zIndex: Number(r.zIndex || 0),
-        bytes: r.base64_png ? _b64ToBytes(r.base64_png) : new Uint8Array(0),
-        originX: r.originX,
-        originY: r.originY,
-        width: r.width,
-        height: r.height,
-        path: r.path,
-      },
-    }));
+    return copy.map((r) => {
+      const b64 = String(r.base64 || r.base64_png || r.base64_jpeg || '');
+      const mime = String(r.mime_type || (r.base64_jpeg ? 'image/jpeg' : 'image/png'));
+      return {
+        rawB64: b64,
+        mimeType: mime,
+        region: {
+          id: String(r.id || ''),
+          zIndex: Number(r.zIndex || 0),
+          bytes: b64 ? _b64ToBytes(b64) : new Uint8Array(0),
+          originX: r.originX,
+          originY: r.originY,
+          width: r.width,
+          height: r.height,
+          path: r.path,
+        },
+      };
+    });
   }
 
   function _emitWindowsRegions(mapped) {
     for (const item of mapped) {
       if (item.rawB64) {
-        _pushImageBlock(item.rawB64, 'image/png', true);
+        _pushImageBlock(item.rawB64, item.mimeType || 'image/png', true);
       }
       _pushTextBlock(
         'screenshotId: ' + item.region.id + ' (zIndex=' + item.region.zIndex +
@@ -1226,6 +1297,90 @@ fn rename_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+
+fn write_atomic_preserve_existing(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_extension(format!("dbw-tmp.{}.{:016x}", std::process::id(), rand::random::<u64>()));
+    let metadata = match fs::metadata(dst) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        #[cfg(not(windows))]
+        if let Some(ref meta) = metadata {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()?;
+        drop(file);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2;
+            use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, ReplaceFileW};
+            let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+            let dst_w = wide(dst);
+            let tmp_w = wide(&tmp);
+            if metadata.is_none() {
+                // A concurrently created file must not be replaced without preserving its ACL.
+                return if unsafe { MoveFileExW(tmp_w.as_ptr(), dst_w.as_ptr(), 0) } != 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                };
+            }
+            let backup = tmp.with_extension(format!("dbw-prev.{:016x}", rand::random::<u64>()));
+            let backup_w = wide(&backup);
+            if unsafe { ReplaceFileW(dst_w.as_ptr(), tmp_w.as_ptr(), backup_w.as_ptr(), 0, std::ptr::null(), std::ptr::null()) } != 0 {
+                return fs::remove_file(&backup).map_err(|e| {
+                    std::io::Error::other(format!("file replaced, but could not remove backup '{}': {}", backup.display(), e))
+                });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32) {
+                if unsafe { MoveFileExW(backup_w.as_ptr(), dst_w.as_ptr(), 0) } == 0 {
+                    return Err(std::io::Error::other(format!("{}; could not restore '{}': {}", err, backup.display(), std::io::Error::last_os_error())));
+                }
+            }
+            Err(err)
+        }
+        #[cfg(not(windows))]
+        fs::rename(&tmp, dst)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn host_proc_sessions_json() -> String {
+    match crate::win_runas::list_sessions() {
+        Ok(list) => {
+            let arr: Vec<serde_json::Value> = list
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "session_id": s.session_id,
+                        "domain": s.domain,
+                        "username": s.username,
+                        "state": s.state,
+                    })
+                })
+                .collect();
+            ok_str(serde_json::Value::Array(arr).to_string())
+        }
+        #[cfg(not(windows))]
+        Err(_) => ok_str("[]".to_string()),
+        #[cfg(windows)]
+        Err(e) => err_str(e),
+    }
+}
+
 fn ok_str(s: String) -> String {
     s
 }
@@ -1486,6 +1641,33 @@ pub fn execute_qjs_streaming(
                     Err(e) => err_str(e),
                 }
             }),
+        );
+        let c_write_at = cwd_arc.clone();
+        let _ = globals.set(
+            "__host_fs_write_atomic",
+            Function::new(ctx.clone(), move |p: String, b64: String| {
+                match b64_decode(&b64) {
+                    Ok(bytes) => match write_atomic_preserve_existing(&resolve_path(&c_write_at, &p), &bytes) {
+                        Ok(()) => ok_str(String::new()),
+                        Err(e) => err_str(e),
+                    },
+                    Err(e) => err_str(e),
+                }
+            }),
+        );
+        let c_proc = cwd_arc.clone();
+        let _ = globals.set(
+            "__host_proc_run",
+            Function::new(ctx.clone(), move |req_json: String| {
+                match crate::win_runas::run_native_proc_json(&req_json, &c_proc) {
+                    Ok(resp) => ok_str(resp),
+                    Err(e) => err_str(e),
+                }
+            }),
+        );
+        let _ = globals.set(
+            "__host_proc_sessions",
+            Function::new(ctx.clone(), host_proc_sessions_json),
         );
         let c_copy = cwd_arc.clone();
         let _ = globals.set(
@@ -2030,6 +2212,17 @@ fn init_persistent_repl_runtime() -> Result<(Runtime, Context, Arc<Mutex<Vec<u8>
             Ok(bytes) => match fs::write(resolve_path(&cwb, &p), &bytes) { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) },
             Err(e) => err_str(e),
         }));
+        let cwat = cwd_arc.clone();
+        let _ = g.set("__host_fs_write_atomic", Function::new(c.clone(), move |p: String, b64: String| match b64_decode(&b64) {
+            Ok(bytes) => match write_atomic_preserve_existing(&resolve_path(&cwat, &p), &bytes) { Ok(()) => ok_str(String::new()), Err(e) => err_str(e) },
+            Err(e) => err_str(e),
+        }));
+        let cprc = cwd_arc.clone();
+        let _ = g.set("__host_proc_run", Function::new(c.clone(), move |req_json: String| match crate::win_runas::run_native_proc_json(&req_json, &cprc) {
+            Ok(resp) => ok_str(resp),
+            Err(e) => err_str(e),
+        }));
+        let _ = g.set("__host_proc_sessions", Function::new(c.clone(), host_proc_sessions_json));
         let ccp = cwd_arc.clone();
         let _ = g.set("__host_fs_copy", Function::new(c.clone(), move |src: String, dst: String| match fs::copy(resolve_path(&ccp, &src), resolve_path(&ccp, &dst)) {
             Ok(_) => ok_str(String::new()),
@@ -2644,5 +2837,84 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t_surf.value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn test_qjs_fs_aliases_write_atomic_and_proc_exec_spawn() {
+        let dir = env::temp_dir().join(format!("db-qjs-tier1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let code = r#"
+            fs.mkdir('sub');
+            fs.writeFile('sub/hello.txt', 'line1\n');
+            fs.appendFile('sub/hello.txt', 'line2\n');
+            fs.writeAtomic('sub/atomic.txt', 'old');
+            fs.writeAtomic('sub/atomic.txt', 'ATOMIC_OK');
+            fs.writeFile('sub/bin.dat', new Uint8Array([10, 20, 30]));
+            const list = fs.readdir('sub');
+            const content = fs.readFile('sub/hello.txt').trim() + '|' + fs.readFile('sub/atomic.txt') + '|' + fs.readBytes('sub/bin.dat')[1];
+            fs.remove('sub/bin.dat');
+            const afterList = fs.readdir('sub');
+            print(list.length + '|' + afterList.length + '|' + content);
+        "#;
+        let args = vec![
+            "-C".to_string(),
+            dir.to_string_lossy().into_owned(),
+            "-e".to_string(),
+            code.to_string(),
+        ];
+        let parsed = parse_qjs_args(&args).unwrap();
+        let out = execute_qjs(&parsed, Vec::new(), &HashMap::new());
+        assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "3|2|line1\nline2|ATOMIC_OK|20"
+        );
+
+        let bad_target = dir.join("sub");
+        assert!(write_atomic_preserve_existing(&bad_target, b"not a directory").is_err());
+        assert!(bad_target.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        #[cfg(not(windows))]
+        {
+            let proc_code = r#"
+                const r = proc.exec('/bin/sh', ['-c', 'printf "%s|%s|" "$1" "$MY_K"; cat', 'sh', 'ARG_ONE'], {
+                    env: { MY_K: 'ENV_V' },
+                    stdin: 'STDIN_PAYLOAD',
+                    stdoutPath: 'captured.txt'
+                });
+                for (const [run, key] of [
+                    [proc.exec, 'stdoutPath'],
+                    [proc.exec, 'stderrPath'],
+                    [proc.spawn, 'stdoutPath'],
+                    [proc.spawn, 'stderrPath'],
+                ]) {
+                    let reported = false;
+                    try { run('/bin/true', [], { [key]: 'sub' }); }
+                    catch (e) { reported = String(e).includes(key); }
+                    if (!reported) throw new Error('expected output path failure for ' + key);
+                }
+                const r2 = proc.exec('/bin/echo', ['arg with spaces & "quotes"']);
+                const bgRes = proc.spawn('/bin/sh', ['-c', 'printf "BG_DONE"'], { stdoutPath: 'bg.log' });
+                print([r.ok, r.exitCode, r.stdout, fs.readFile('captured.txt'), r2.stdout.trim(), bgRes.detached, bgRes.pid > 0].join('#'));
+            "#;
+            let pargs = vec![
+                "-C".to_string(),
+                dir.to_string_lossy().into_owned(),
+                "-e".to_string(),
+                proc_code.to_string(),
+            ];
+            let pp = parse_qjs_args(&pargs).unwrap();
+            let pout = execute_qjs(&pp, Vec::new(), &HashMap::new());
+            assert_eq!(pout.exit_code, 0, "stderr={}", String::from_utf8_lossy(&pout.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&pout.stdout).trim(),
+                r##"true#0#ARG_ONE|ENV_V|STDIN_PAYLOAD#ARG_ONE|ENV_V|STDIN_PAYLOAD#arg with spaces & "quotes"#true#true"##
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

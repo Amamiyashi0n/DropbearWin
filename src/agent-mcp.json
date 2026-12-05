@@ -16,13 +16,13 @@
     "dropbear_skill",
     "dropbear_sysinfo",
     "dropbear_qjs",
-    "dropbear_exec",
+    "dropbear_wsl",
     "dropbear_cua_repl",
     "dropbear_cua",
     "dropbear_session_screenshot",
     "dropbear_runas_user",
     "dropbear_bg_start",
-    "dropbear_wsl"
+    "dropbear_exec"
   ],
   "cua_repl_tools": [
     "js",

@@ -63,6 +63,246 @@ pub fn build_service_binary_path(exe: &Path, opts: &InstallOptions) -> String {
     parts.join(" ")
 }
 
+
+#[cfg(any(windows, test))]
+pub const CLI_SHIM_EXES: &[&str] = &["runas-user.exe", "bg.exe", "qjs.exe"];
+#[cfg(any(windows, test))]
+pub const CLI_SHIM_CMDS: &[(&str, &str)] = &[
+    ("runas-user.cmd", "--runas-user"),
+    ("bg.cmd", "--bg"),
+    ("qjs.cmd", "--qjs"),
+    ("cua.cmd", "--cua"),
+    ("cua-repl.cmd", "--cua-mcp"),
+    ("screenshot.cmd", "--session-screenshot"),
+];
+
+fn is_cua_helper_entry(s: &str) -> bool {
+    s.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case("cua-amiya-helper.exe"))
+}
+
+/// Unwrap the historical root notify command without reinterpreting other settings.
+pub fn sanitize_codex_config_toml_str(content: &str) -> Result<Option<(String, usize)>, String> {
+    let mut doc: toml_edit::DocumentMut = content.parse()
+        .map_err(|e: toml_edit::TomlError| format!("invalid TOML: {}", e.message()))?;
+    let Some(array) = doc.get("notify").and_then(toml_edit::Item::as_array) else {
+        return Ok(None);
+    };
+    if !array.get(0).and_then(toml_edit::Value::as_str).is_some_and(is_cua_helper_entry) {
+        return Ok(None);
+    }
+    let mut hook = array.iter().map(|arg| {
+        arg.as_str().map(str::to_owned).ok_or("notify hook contains a non-string argument")
+    }).collect::<Result<Vec<_>, _>>()?;
+    let mut depth = 0;
+    while hook.first().is_some_and(|entry| is_cua_helper_entry(entry)) {
+        depth += 1;
+        hook = match hook.iter().position(|arg| arg == "--previous-notify") {
+            Some(pos) => {
+                let previous = hook.get(pos + 1).ok_or("notify hook is missing --previous-notify value")?;
+                serde_json::from_str::<Vec<String>>(previous)
+                    .map_err(|e| format!("invalid --previous-notify JSON: {}", e))?
+            }
+            None => Vec::new(),
+        };
+    }
+    if hook.is_empty() {
+        doc.remove("notify");
+    } else {
+        let mut restored: toml_edit::Array = hook.into_iter().collect();
+        *restored.decor_mut() = array.decor().clone();
+        doc["notify"] = toml_edit::value(restored);
+    }
+    Ok(Some((doc.to_string(), depth)))
+}
+
+fn open_codex_config(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ,
+        };
+        // Use one handle for inspection and writing. Do not follow aliases out of a
+        // user profile or overwrite a multiply-linked file as the service account.
+        let file = options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        let info = file_info(&file)?;
+        let mut buf = vec![0; 32_768];
+        let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if len == 0 || len as usize >= buf.len() {
+            return Err(io::Error::last_os_error());
+        }
+        let actual = String::from_utf16_lossy(&buf[..len as usize]);
+        let expected = path.to_string_lossy();
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1
+            || !actual.trim_start_matches(r"\\?\").eq_ignore_ascii_case(expected.trim_start_matches(r"\\?\"))
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to edit an aliased Codex config"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    options.open(path)
+}
+
+/// Preserve the original file identity, owner, and DACL.
+fn sanitize_codex_config_file(path: &Path) -> Result<Option<(usize, u64, u64)>, String> {
+    use std::io::{Read, Seek};
+    let mut file = match open_codex_config(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to open '{}': {}", path.display(), e)),
+    };
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    let Some((cleaned, depth)) = sanitize_codex_config_toml_str(&raw)
+        .map_err(|e| format!("{}: {}", path.display(), e))? else {
+        return Ok(None);
+    };
+    file.rewind()
+        .and_then(|_| file.write_all(cleaned.as_bytes()))
+        .and_then(|_| file.set_len(cleaned.len() as u64))
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;
+    Ok(Some((depth, raw.len() as u64, cleaned.len() as u64)))
+}
+
+fn codex_profile_config(profile: &Path) -> PathBuf {
+    profile.join(".codex").join("config.toml")
+}
+
+pub fn sanitize_all_codex_configs_on_host() -> Vec<serde_json::Value> {
+    let mut results = Vec::new();
+    let mut candidates = Vec::<PathBuf>::new();
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let users = PathBuf::from(format!(r"{}\Users", drive));
+        match fs::read_dir(&users) {
+            Ok(entries) => for entry in entries {
+                match entry {
+                    Ok(entry) => match entry.file_type() {
+                        Ok(kind) if kind.is_dir() && !kind.is_symlink() => {
+                            candidates.push(codex_profile_config(&entry.path()));
+                        }
+                        Ok(_) => {}
+                        Err(e) => results.push(serde_json::json!({"path": entry.path(), "error": e.to_string()})),
+                    },
+                    Err(e) => results.push(serde_json::json!({"path": users, "error": e.to_string()})),
+                }
+            },
+            Err(e) => results.push(serde_json::json!({"path": users, "error": e.to_string()})),
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let cfg = codex_profile_config(Path::new(&profile));
+        if !candidates.iter().any(|p| paths_equivalent(p, &cfg)) {
+            candidates.push(cfg);
+        }
+    }
+    for cfg in candidates {
+        match sanitize_codex_config_file(&cfg) {
+            Ok(Some((depth, old_bytes, new_bytes))) => results.push(serde_json::json!({
+                "path": cfg, "unwrapped_layers": depth, "old_bytes": old_bytes, "new_bytes": new_bytes,
+            })),
+            Ok(None) => {}
+            Err(error) => results.push(serde_json::json!({"path": cfg, "error": error})),
+        }
+    }
+    results
+}
+
+#[cfg(windows)]
+fn file_info(file: &fs::File) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+    let mut info = std::mem::MaybeUninit::uninit();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() })
+}
+
+#[cfg(any(windows, test))]
+fn file_id(file: &fs::File) -> io::Result<(u32, u64)> {
+    #[cfg(windows)]
+    {
+        let info = file_info(file)?;
+        Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = file.metadata()?;
+        Ok((info.dev() as u32, info.ino()))
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn sibling_stage_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("stage.{}.{:016x}", std::process::id(), rand::random::<u64>()))
+}
+
+#[cfg(any(windows, test))]
+pub fn publish_executable(staged: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(staged, dst) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+            // A mapped executable can block replacement but can still be renamed.
+            let prev = dst.with_extension(format!("exe.prev.{}.{:016x}", std::process::id(), rand::random::<u64>()));
+            fs::rename(dst, &prev)?;
+            if let Err(publish) = fs::rename(staged, dst) {
+                return match fs::rename(&prev, dst) {
+                    Ok(()) => Err(publish),
+                    Err(rollback) => Err(io::Error::other(format!("{publish}; rollback from '{}': {rollback}", prev.display()))),
+                };
+            }
+            // The backup is no longer a live entry point. Deletion is housekeeping.
+            let wide: Vec<u16> = prev.as_os_str().encode_wide().chain(Some(0)).collect();
+            if unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) } == 0 {
+                eprintln!("could not schedule removal of '{}': {}", prev.display(), io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Refresh hard links by file identity, not by name, and never fall back to EXE copies.
+#[cfg(any(windows, test))]
+pub fn ensure_cli_shims_in_dir(install_dir: &Path, target_exe: &Path) -> io::Result<()> {
+    let target_id = file_id(&fs::File::open(target_exe)?)?;
+    let exe_name = target_exe.file_name().expect("install executable path").to_string_lossy();
+    for shim_name in CLI_SHIM_EXES {
+        let shim = install_dir.join(shim_name);
+        match fs::File::open(&shim) {
+            Ok(file) if file_id(&file)? == target_id => continue,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {}", shim.display(), e))),
+        }
+        let stage = sibling_stage_path(&shim);
+        fs::hard_link(target_exe, &stage)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {}", shim.display(), e)))?;
+        if let Err(e) = publish_executable(&stage, &shim) {
+            let _ = fs::remove_file(stage);
+            return Err(io::Error::new(e.kind(), format!("{}: {}", shim.display(), e)));
+        }
+    }
+    for (name, flag) in CLI_SHIM_CMDS {
+        let path = install_dir.join(name);
+        let body = format!("@echo off\r\n\"%~dp0{}\" {} %*\r\n", exe_name, flag);
+        fs::write(&path, body).map_err(|e| io::Error::new(e.kind(), format!("{}: {}", path.display(), e)))?;
+    }
+    Ok(())
+}
+
 pub fn build_uninstall_cmd(exe_file_name: &str, service_name: &str) -> String {
     let svc_arg = if service_name == DEFAULT_SERVICE_NAME {
         String::new()
@@ -1216,35 +1456,42 @@ mod win_scm {
                 ));
             }
 
-            if !paths_equivalent(&current_exe, &installed_exe) {
-                if installed_exe.is_file() {
-                    let _ = fs::remove_file(&backup_exe);
-                    if fs::rename(&installed_exe, &backup_exe).is_ok() {
-                        backed_up_exe = true;
+            let prepare_files = (|| -> io::Result<()> {
+                if !paths_equivalent(&current_exe, &installed_exe) {
+                    let stage = sibling_stage_path(&installed_exe);
+                    let result = (|| {
+                        fs::copy(&current_exe, &stage)?;
+                        match fs::rename(&installed_exe, &backup_exe) {
+                            Ok(()) => backed_up_exe = true,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        }
+                        fs::rename(&stage, &installed_exe)?;
+                        copied_exe = true;
+                        Ok(())
+                    })();
+                    if result.is_err() {
+                        let _ = fs::remove_file(&stage);
                     }
+                    result?;
                 }
-                if let Err(e) = fs::copy(&current_exe, &installed_exe) {
-                    if !existing.is_null() {
-                        CloseServiceHandle(existing);
-                    }
-                    CloseServiceHandle(scm);
-                    return Err(format!(
-                        "failed to copy executable to {}: {}",
-                        installed_exe.display(),
-                        e
-                    ));
-                }
-                copied_exe = true;
-            }
 
-            // 4. Write installed marker & companion uninstall-dropbear-service.cmd
-            if !had_marker {
-                let _ = fs::write(&marker_path, b"installed\n");
+                // The marker is also the worker's proof that this is a managed install.
+                if !had_marker {
+                    fs::write(&marker_path, b"installed\n")?;
+                }
+                fs::write(
+                    install_dir.join(UNINSTALL_SCRIPT_FILE),
+                    build_uninstall_cmd(&exe_name, &opts.service_name),
+                )
+            })();
+            if let Err(e) = prepare_files {
+                if !existing.is_null() {
+                    CloseServiceHandle(existing);
+                }
+                CloseServiceHandle(scm);
+                return Err(format!("failed to prepare install files in '{}': {}", install_dir.display(), e));
             }
-            let _ = fs::write(
-                install_dir.join(UNINSTALL_SCRIPT_FILE),
-                build_uninstall_cmd(&exe_name, &opts.service_name),
-            );
 
             // 5. Register or update Windows SCM service (AUTO_START, LocalSystem)
             let bin_path = build_service_binary_path(&installed_exe, opts);
@@ -1352,6 +1599,14 @@ mod win_scm {
 
         if backed_up_exe {
             let _ = fs::remove_file(&backup_exe);
+        }
+
+        if let Err(e) = ensure_cli_shims_in_dir(&install_dir, &installed_exe) {
+            return Err(format!("Service installed, but CLI shim refresh failed: {}", e));
+        }
+        let configs = sanitize_all_codex_configs_on_host();
+        if configs.iter().any(|entry| entry.get("error").is_some()) {
+            return Err(format!("Service installed, but Codex config cleanup failed: {}", serde_json::Value::Array(configs)));
         }
 
         println!("Installed executable: {}", installed_exe.display());
@@ -1472,7 +1727,7 @@ mod win_scm {
             "dropbear-win-x64.exe",
             "dropbear-win-x86.exe",
             INSTALLED_MARKER_FILE,
-        ] {
+        ].into_iter().chain(CLI_SHIM_EXES.iter().copied()).chain(CLI_SHIM_CMDS.iter().map(|(name, _)| *name)) {
             let p = install_dir.join(name);
             let _ = remove_installed_file(&p, &mut restart_required);
         }
@@ -1622,5 +1877,96 @@ mod tests {
         assert_eq!(purged, 2);
         assert!(!dst.exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shims_follow_published_executable_not_its_backup() {
+        let dir = std::env::temp_dir().join(format!("db-shims-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let installed = dir.join("dropbear-win-x64.exe");
+        let prev = dir.join("dropbear-win-x64.exe.prev");
+        fs::write(&installed, b"legacy").unwrap();
+        ensure_cli_shims_in_dir(&dir, &installed).unwrap();
+        fs::rename(&installed, &prev).unwrap();
+        fs::write(&installed, b"current").unwrap();
+        ensure_cli_shims_in_dir(&dir, &installed).unwrap();
+        ensure_cli_shims_in_dir(&dir, &installed).unwrap();
+        fs::write(&installed, b"updated in-place").unwrap();
+        for name in CLI_SHIM_EXES {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"updated in-place");
+        }
+        for (name, arg) in CLI_SHIM_CMDS {
+            let cmd = fs::read_to_string(dir.join(name)).unwrap();
+            assert!(cmd.contains(&format!("\"%~dp0dropbear-win-x64.exe\" {} %*", arg)));
+        }
+        assert_eq!(fs::read(&prev).unwrap(), b"legacy");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_previous_hook_keeps_existing_config() {
+        let dir = std::env::temp_dir().join(format!("db-config-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = codex_profile_config(&dir);
+        assert_eq!(path.as_os_str(), dir.join(".codex").join("config.toml").as_os_str());
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let invalid = r#"notify = ["cua-amiya-helper.exe", "turn-ended", "--previous-notify", "invalid json"]"#;
+        fs::write(&path, invalid).unwrap();
+        assert!(sanitize_codex_config_file(&path).unwrap_err().contains("invalid --previous-notify JSON"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_sanitize_codex_config_exponential_notify_and_preserve_inner() {
+        let helper = r"C:\Users\Amamiya\Dev-ws\repos\DropbearWin\vendor\cua\cua-amiya-helper.exe";
+        let mut cur: Vec<String> = Vec::new();
+        for _ in 0..12 {
+            if cur.is_empty() {
+                cur = vec![helper.to_string(), "turn-ended".to_string()];
+            } else {
+                let prev = serde_json::to_string(&cur).unwrap();
+                cur = vec![
+                    helper.to_string(),
+                    "turn-ended".to_string(),
+                    "--previous-notify".to_string(),
+                    prev,
+                ];
+            }
+        }
+        let outer_prev = cur[3].clone();
+        let polluted = format!(
+            "model = \"gpt-6.2-sol\"\nnotify = ['{}', \"turn-ended\", \"--previous-notify\", '{}']\n\n[mcp_servers.dropbear_win]\nargs = [\"--mcp\"]\n",
+            helper, outer_prev
+        );
+        assert!(polluted.len() > 40_000, "expected exponential bloat, got {}", polluted.len());
+        let (cleaned, depth) = sanitize_codex_config_toml_str(&polluted).unwrap().unwrap();
+        assert_eq!(depth, 12);
+        assert!(!cleaned.contains("cua-amiya-helper"));
+        assert!(!cleaned.contains("notify ="));
+        assert!(cleaned.contains("model = \"gpt-6.2-sol\""));
+        assert!(cleaned.contains("[mcp_servers.dropbear_win]"));
+        assert!(sanitize_codex_config_toml_str(&cleaned).unwrap().is_none());
+
+        // Also preserve genuine user inner hook when present
+        let user_hook = vec!["C:\\Tools\\my-hook.exe".to_string(), "--done".to_string()];
+        let wrapped1 = serde_json::to_string(&user_hook).unwrap();
+        let wrapped2 = serde_json::to_string(&vec![
+            helper.to_string(),
+            "turn-ended".to_string(),
+            "--previous-notify".to_string(),
+            wrapped1,
+        ])
+        .unwrap();
+        let with_inner = format!(
+            "model = \"o3\"\nnotify = ['{}', \"turn-ended\", \"--previous-notify\", '{}']\n",
+            helper, wrapped2
+        );
+        let (cleaned2, depth2) = sanitize_codex_config_toml_str(&with_inner).unwrap().unwrap();
+        assert_eq!(depth2, 2);
+        let doc: toml_edit::DocumentMut = cleaned2.parse().unwrap();
+        let actual = doc["notify"].as_array().unwrap().iter()
+            .map(|item| item.as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(actual, user_hook);
     }
 }

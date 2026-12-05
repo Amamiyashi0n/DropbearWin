@@ -135,8 +135,14 @@ pub fn live_path() -> String {
         )
         .unwrap_or_default();
         let usr_p = read_reg_string(HKEY_CURRENT_USER, "Environment", "Path").unwrap_or_default();
+        let inst_dir = crate::service::default_install_dir();
         let mut parts: Vec<String> = Vec::new();
-        for src in [sys_p, usr_p, env::var("PATH").unwrap_or_default()] {
+        for src in [
+            inst_dir.to_string_lossy().into_owned(),
+            sys_p,
+            usr_p,
+            env::var("PATH").unwrap_or_default(),
+        ] {
             for seg in src.split(';') {
                 let s = seg.trim();
                 if s.is_empty() {

@@ -50,10 +50,14 @@ Options:\n\
   --cua-overlay-daemon           Run per-session pixel-exact CUA visual overlay daemon\n\
   --cua-repl <code>              Evaluate JS once in persistent CUA REPL\n\
   --cua <action> [opts]          Native cross-session desktop automation (windows/focus/click/drag/scroll/type/key/launch)\n\
-  --session-screenshot [opts]    Capture lossless PNG screenshot of target WTS session\n\
+  --session-screenshot [opts]    Capture PNG or compact Baseline JPEG screenshot of target WTS session\n\
+  --runas-user [opts] <cmd...>   Run command silently as logged-on WTS desktop user (--list / --active / --session)\n\
+  --bg [opts] <cmd...>           Launch detached background process surviving SSH disconnect\n\
   --desktop-launch [opts] <cmd>  Launch program in interactive desktop user session\n\
   --wsl-bridge [args...]         Run embedded wsl-bridge (supports --extract / --install-shims)\n\
   --qjs [args...]                Run embedded QuickJS-NG script engine (-e/-p/<file>/-)\n\
+  --default-user-session <mode>  Default exec token policy (system | match-ssh-user | auto | active | <user>)\n\
+  --cleanup-codex-config         Idempotently unwrap recursive cua-amiya-helper notify bloat in .codex/config.toml\n\
   --dropbear-win-probe           Print Agent probe JSON and exit\n\
   --dropbear-win-guide           Print Agent guide Markdown and exit\n\
   --dropbear-win-skill           Print embedded SKILL.md and exit\n\
@@ -65,8 +69,34 @@ Options:\n\
     );
 }
 
+fn invoked_shim_stem() -> Option<String> {
+    let argv0 = env::args().next()?;
+    let trimmed = argv0.trim().trim_matches('"');
+    let base = trimmed.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match stem {
+        "runas-user" | "bg" | "qjs" | "cua" | "cua-repl" | "screenshot" | "session-screenshot" => {
+            Some(stem.to_string())
+        }
+        _ => None,
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(shim) = invoked_shim_stem() {
+        let code = match shim.as_str() {
+            "runas-user" => win_runas::run_runas_cli_entry(&args, 1),
+            "bg" => win_runas::run_bg_cli_entry(&args, 1),
+            "qjs" => qjs::run_qjs_cli(&args),
+            "cua" => cua::run_cua_cli(&args),
+            "cua-repl" => mcp::run_cua_mcp_cli(&args),
+            "screenshot" | "session-screenshot" => screenshot::run_screenshot_cli(&args),
+            _ => 2,
+        };
+        process::exit(code);
+    }
     let mut port: u16 = 22;
     let mut bind_addr = "0.0.0.0".to_string();
     let mut data_dir: Option<PathBuf> = None;
@@ -119,6 +149,28 @@ fn main() {
             "--session-screenshot" => {
                 let code = screenshot::run_screenshot_cli(&args[i + 1..]);
                 process::exit(code);
+            }
+            "--runas-user" | "runas-user" => {
+                let code = win_runas::run_runas_cli_entry(&args[i + 1..], i + 2);
+                process::exit(code);
+            }
+            "--bg" | "bg" => {
+                let code = win_runas::run_bg_cli_entry(&args[i + 1..], i + 2);
+                process::exit(code);
+            }
+            "--cleanup-codex-config" => {
+                let cleaned = service::sanitize_all_codex_configs_on_host();
+                let ok = cleaned.iter().all(|entry| entry.get("error").is_none());
+                println!("{}", serde_json::json!({ "ok": ok, "cleaned": cleaned }));
+                process::exit(if ok { 0 } else { 1 });
+            }
+            "--default-user-session" => {
+                i += 1;
+                if args.get(i).is_none_or(|mode| mode.trim().is_empty()) {
+                    eprintln!("missing value for --default-user-session <mode>");
+                    process::exit(2);
+                }
+                env::set_var("DROPBEAR_DEFAULT_USER_SESSION", &args[i]);
             }
             "--desktop-launch" => {
                 let code = win_runas::run_desktop_launch(&args[i + 1..]);

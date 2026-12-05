@@ -138,10 +138,14 @@ pub fn parse_scp_command(cmd: &str) -> Result<ScpArgs, String> {
     })
 }
 
-pub fn normalize_scp_path(raw: &str) -> PathBuf {
+fn normalize_scp_path(raw: &str, cwd: Option<&Path>) -> PathBuf {
     let s = raw.trim();
-    if s.is_empty() || s == "." || s == "~" {
+    let base = || cwd.map(Path::to_path_buf).unwrap_or_else(crate::sftp::default_transfer_dir);
+    if s == "~" {
         return crate::sftp::default_transfer_dir();
+    }
+    if s.is_empty() || s == "." {
+        return base();
     }
     let stripped = if s.len() >= 3
         && s.as_bytes()[0] == b'/'
@@ -161,7 +165,7 @@ pub fn normalize_scp_path(raw: &str) -> PathBuf {
     if is_win_abs || p.is_absolute() {
         p
     } else {
-        crate::sftp::default_transfer_dir().join(p)
+        base().join(p)
     }
 }
 
@@ -371,6 +375,7 @@ pub async fn run_scp(
     channel_id: ChannelId,
     handle: Handle,
     command: String,
+    cwd: Option<&Path>,
     stdin_rx: mpsc::Receiver<StdinEvent>,
 ) {
     let args = match parse_scp_command(&command) {
@@ -384,7 +389,7 @@ pub async fn run_scp(
         }
     };
 
-    let target = normalize_scp_path(&args.target);
+    let target = normalize_scp_path(&args.target, cwd);
     let mut reader = ChannelReader::new(stdin_rx);
     let res = if args.sink {
         run_sink(channel_id, &handle, &mut reader, &target, args.target_dir, args.compress).await
@@ -694,11 +699,11 @@ mod tests {
     #[test]
     fn test_normalize_scp_path() {
         assert_eq!(
-            normalize_scp_path("/C:/Windows/Temp/a.txt"),
+            normalize_scp_path("/C:/Windows/Temp/a.txt", None),
             PathBuf::from(r"C:\Windows\Temp\a.txt")
         );
         assert_eq!(
-            normalize_scp_path("C:/Temp/file.bin"),
+            normalize_scp_path("C:/Temp/file.bin", None),
             PathBuf::from(r"C:\Temp\file.bin")
         );
     }
