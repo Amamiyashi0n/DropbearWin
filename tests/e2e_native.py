@@ -308,10 +308,23 @@ def tool_text(result):
     return "\n".join(item["text"] for item in result["content"] if item["type"] == "text")
 
 
-def check_mcp(exe, version):
-    tools, manifest, evaluation, failure = rpc_batch(exe, "--mcp", version, [
+def check_mcp(exe, version, work):
+    (work / "mcp-preload.js").write_text(
+        'globalThis.mcpLabel = env.get("DBW_MCP_M5");', encoding="utf-8"
+    )
+    (work / "mcp-next.js").write_text(
+        'globalThis.mcpLabel += "-include";', encoding="utf-8"
+    )
+    tools, manifest, evaluation, module, failure = rpc_batch(exe, "--mcp", version, [
         ("tools/list", {}), ("resources/read", {"uri": "dropbear://manifest"}),
-        tool_call("dropbear_qjs", expr="6 * 7"), tool_call("dropbear_qjs"),
+        tool_call("dropbear_qjs", expr="6 * 7"),
+        tool_call("dropbear_qjs", module=True, std=True, cwd=str(work),
+                  include=["mcp-preload.js", "mcp-next.js"],
+                  env={"DBW_MCP_M5": "native-mcp"}, memory_limit="64M", stack_size=2097152,
+                  code=("import {sprintf} from 'qjs:std'; "
+                        "await new Promise(resolve => setTimeout(resolve, 1)); "
+                        "print(sprintf('%s:%d:%s', mcpLabel, 6 * 7, typeof os));")),
+        tool_call("dropbear_qjs"),
     ])
     assert {"dropbear_qjs", "dropbear_wsl", "dropbear_exec", "dropbear_cua"} <= {
         tool["name"] for tool in tools["tools"]
@@ -319,6 +332,9 @@ def check_mcp(exe, version):
     assert json.loads(manifest["contents"][0]["text"])["storage"] == "in-binary"
     value = json.loads(tool_text(evaluation))
     assert value["exit_code"] == 0 and value["stdout"].strip() == "42" and not value["stderr"]
+    value = json.loads(tool_text(module))
+    assert value["exit_code"] == 0 and value["stdout"].strip() == "native-mcp-include:42:object"
+    assert not value["stderr"], value
     assert failure["isError"] is True
 
 
@@ -384,7 +400,7 @@ def main(artifact):
                         ("SFTP v3 read/write", lambda: check_sftp(ssh, work)),
                         ("DBX1 subsystem", lambda: check_dbx(ssh, work, 1)),
                         ("DBX2 subsystem", lambda: check_dbx(ssh, work, 2)),
-                        ("Native --mcp stdio", lambda: check_mcp(exe, version)),
+                        ("Native --mcp stdio", lambda: check_mcp(exe, version, work)),
                         ("Native --cua-mcp stdio (no desktop actions)", lambda: check_cua_mcp(exe, version)),
                     ]
                     for name, check in checks:

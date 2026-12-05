@@ -1,4 +1,5 @@
 use crate::{agent, qjs, sysinfo, win_runas};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
@@ -185,16 +186,23 @@ fn tools_schema() -> Value {
         },
         {
             "name": "dropbear_qjs",
-            "description": "[TIER 1 — PRIMARY] Default first-choice engine for ALL file read/write/atomic patching (fs.readFile/writeFile/writeAtomic/readdir/stat/mkdir/remove), JSON/text/base64/hash, TCP/UDP/HTTP, and exact-argv user/session process orchestration (proc.exec / proc.spawn / proc.sessions, zero cmd.exe, zero temp files, no 8KB limit). Always prefer dropbear_qjs over dropbear_wsl and dropbear_exec.",
+            "description": "[TIER 1 — PRIMARY] Embedded QuickJS-NG for streaming file I/O, atomic writes, hashing, TCP/UDP and async fetch, and exact-argv process execution (proc.exec/spawn). Supply code, expr, or file. Supports CommonJS require, ES modules with top-level await, qjs:std/os/bjson, ordered includes, environment overrides, and configurable heap and stack limits. Prefer this tool over dropbear_wsl and dropbear_exec when its APIs fit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "code": { "type": "string" },
-                    "expr": { "type": "string" },
-                    "file": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "args": { "type": "array", "items": { "type": "string" } },
-                    "stdin": { "type": "string" }
+                    "code": { "type": "string", "description": "JavaScript source" },
+                    "expr": { "type": "string", "description": "Expression whose result is printed in classic mode" },
+                    "file": { "type": "string", "description": "Script path, or '-' to read source from stdin. .mjs defaults to module mode." },
+                    "cwd": { "type": "string", "description": "Initial working directory" },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Script arguments exposed as ARGS" },
+                    "stdin": { "type": "string", "description": "Input exposed as STDIN and std.in, or JavaScript source when file is '-'" },
+                    "module": { "type": "boolean", "description": "True forces ES module mode. False forces classic mode. Omit to detect .mjs files." },
+                    "script": { "type": "boolean", "description": "True forces classic mode, even when module is true." },
+                    "std": { "type": "boolean", "description": "Expose std, os, and bjson as globals" },
+                    "include": { "type": "array", "items": { "type": "string" }, "description": "Files to run in order before the main source" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment overrides for the runtime and its child processes" },
+                    "memory_limit": { "type": ["integer", "string"], "minimum": 0, "description": "QuickJS heap limit in bytes or a K/M/G size string. Defaults to 256 MiB." },
+                    "stack_size": { "type": ["integer", "string"], "minimum": 0, "description": "QuickJS stack limit in bytes or a K/M/G size string. Defaults to 2 MiB." }
                 },
                 "additionalProperties": false
             }
@@ -323,6 +331,122 @@ fn tools_schema() -> Value {
     ])
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QjsSize {
+    Bytes(u64),
+    Size(String),
+}
+
+impl QjsSize {
+    fn into_argument(self) -> String {
+        match self {
+            Self::Bytes(bytes) => bytes.to_string(),
+            Self::Size(size) => size,
+        }
+    }
+}
+
+// An omitted property is optional, but an explicitly supplied value must match its schema.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+fn qjs_env<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, String>, D::Error> {
+    HashMap::deserialize(d).map_err(|err| {
+        serde::de::Error::custom(format!("env must be an object with string values: {err}"))
+    })
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct QjsToolArgs {
+    #[serde(deserialize_with = "present")]
+    code: Option<String>,
+    #[serde(deserialize_with = "present")]
+    expr: Option<String>,
+    #[serde(deserialize_with = "present")]
+    file: Option<String>,
+    #[serde(deserialize_with = "present")]
+    cwd: Option<String>,
+    args: Vec<String>,
+    stdin: String,
+    #[serde(deserialize_with = "present")]
+    module: Option<bool>,
+    script: bool,
+    std: bool,
+    include: Vec<String>,
+    #[serde(deserialize_with = "qjs_env")]
+    env: HashMap<String, String>,
+    #[serde(deserialize_with = "present")]
+    memory_limit: Option<QjsSize>,
+    #[serde(deserialize_with = "present")]
+    stack_size: Option<QjsSize>,
+}
+
+fn call_qjs_tool(args: &Value) -> Value {
+    if !args.is_object() {
+        return tool_text("dropbear_qjs arguments must be an object".to_string(), true);
+    }
+    let args = match QjsToolArgs::deserialize(args) {
+        Ok(args) => args,
+        Err(err) => return tool_text(format!("invalid dropbear_qjs arguments: {err}"), true),
+    };
+
+    let mut argv = Vec::new();
+    if let Some(cwd) = args.cwd.filter(|dir| !dir.trim().is_empty()) {
+        argv.extend(["-C".to_string(), cwd]);
+    }
+    if !args.stdin.is_empty() {
+        argv.push("--stdin".to_string());
+    }
+    if args.script || args.module == Some(false) {
+        argv.push("--script".to_string());
+    } else if args.module == Some(true) {
+        argv.push("--module".to_string());
+    }
+    if args.std {
+        argv.push("--std".to_string());
+    }
+    for file in args.include {
+        argv.extend(["--include".to_string(), file]);
+    }
+    for (flag, size) in [
+        ("--memory-limit", args.memory_limit),
+        ("--stack-size", args.stack_size),
+    ] {
+        if let Some(size) = size {
+            argv.extend([flag.to_string(), size.into_argument()]);
+        }
+    }
+    if let Some(expr) = args.expr {
+        argv.extend(["-p".to_string(), expr]);
+    } else if let Some(code) = args.code {
+        argv.extend(["-e".to_string(), code]);
+    } else if let Some(file) = args.file {
+        argv.extend(["--".to_string(), file]);
+    } else {
+        return tool_text("provide 'code', 'expr', or 'file'".to_string(), true);
+    }
+    argv.extend(args.args);
+
+    let parsed = match qjs::parse_qjs_args(&argv) {
+        Ok(parsed) => parsed,
+        Err(err) => return tool_text(err, true),
+    };
+    let out = qjs::execute_qjs(&parsed, args.stdin.into_bytes(), &args.env);
+    let result = json!({
+        "exit_code": out.exit_code,
+        "stdout": String::from_utf8_lossy(&out.stdout),
+        "stderr": String::from_utf8_lossy(&out.stderr),
+    });
+    tool_text(result.to_string(), out.exit_code != 0)
+}
+
 fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
     match name {
         "dropbear_context" => {
@@ -440,50 +564,7 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                 Err(e) => tool_text(format!("exec failed: {}", e), true),
             }
         }
-        "dropbear_qjs" => {
-            let mut argv = Vec::new();
-            if let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) {
-                if !cwd.trim().is_empty() {
-                    argv.push("-C".to_string());
-                    argv.push(cwd.to_string());
-                }
-            }
-            let stdin_str = args.get("stdin").and_then(|v| v.as_str()).unwrap_or("");
-            if !stdin_str.is_empty() {
-                argv.push("--stdin".to_string());
-            }
-            if let Some(expr) = args.get("expr").and_then(|v| v.as_str()) {
-                argv.push("-p".to_string());
-                argv.push(expr.to_string());
-            } else if let Some(code) = args.get("code").and_then(|v| v.as_str()) {
-                argv.push("-e".to_string());
-                argv.push(code.to_string());
-            } else if let Some(file) = args.get("file").and_then(|v| v.as_str()) {
-                argv.push("--".to_string());
-                argv.push(file.to_string());
-            } else {
-                return tool_text("provide 'code', 'expr', or 'file'".to_string(), true);
-            }
-            if let Some(arr) = args.get("args").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        argv.push(s.to_string());
-                    }
-                }
-            }
-            match qjs::parse_qjs_args(&argv) {
-                Ok(parsed) => {
-                    let out = qjs::execute_qjs(&parsed, stdin_str.as_bytes().to_vec(), &HashMap::new());
-                    let res = json!({
-                        "exit_code": out.exit_code,
-                        "stdout": String::from_utf8_lossy(&out.stdout),
-                        "stderr": String::from_utf8_lossy(&out.stderr),
-                    });
-                    tool_text(res.to_string(), out.exit_code != 0)
-                }
-                Err(e) => tool_text(e, true),
-            }
-        }
+        "dropbear_qjs" => call_qjs_tool(args),
         "dropbear_cua_repl" => {
             if let Some(sid) = args.get("session_id").and_then(|v| v.as_u64()) {
                 qjs::set_cua_repl_target(Some(sid as u32), None);
@@ -688,7 +769,7 @@ pub fn handle_request(req: &Value, ssh_user: &str, port: u16) -> Option<Value> {
                     "name": "dropbear-win",
                     "version": agent::SERVER_VERSION
                 },
-                "instructions": "Follow the 3-tier execution stack: [TIER 1 — PRIMARY] dropbear_qjs (embedded QuickJS-NG with fs.{readFile,writeFile,writeAtomic,readdir,stat,mkdir,remove} and proc.{exec,spawn,sessions} wired directly to WTS user tokens with zero cmd.exe) -> [TIER 2 — SECONDARY] dropbear_wsl (embedded wsl-bridge for Linux/POSIX git, cargo, sshpass, pipelines) -> [TIER 3 — FALLBACK ONLY] dropbear_exec (last resort for Windows-only COM/WMI/SCM tools). Use dropbear_session_screenshot (return_image: true, format: 'jpeg', include_overlay: true) for compact native MCP image inspection."
+                "instructions": "Follow the 3-tier execution stack: [TIER 1 — PRIMARY] dropbear_qjs (embedded QuickJS-NG with ESM/top-level await, streaming and atomic file I/O, async fetch, and native process execution with optional WTS user/session selection) -> [TIER 2 — SECONDARY] dropbear_wsl (embedded wsl-bridge for Linux/POSIX git, cargo, sshpass, pipelines) -> [TIER 3 — FALLBACK ONLY] dropbear_exec (last resort for Windows-only COM/WMI/SCM tools). Use dropbear_session_screenshot (return_image: true, format: 'jpeg', include_overlay: true) for compact native MCP image inspection."
             }),
         ),
         "ping" => ok_rpc(id, json!({})),
@@ -1002,6 +1083,17 @@ mod tests {
         let qjs_idx = tools.iter().position(|t| t["name"] == "dropbear_qjs").unwrap();
         let exec_idx = tools.iter().position(|t| t["name"] == "dropbear_exec").unwrap();
         assert!(qjs_idx < exec_idx, "dropbear_qjs should be listed before dropbear_exec");
+        let schema = &tools[qjs_idx]["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        let properties = &schema["properties"];
+        for (key, kind) in [("module", "boolean"), ("script", "boolean"), ("std", "boolean"),
+                            ("include", "array"), ("env", "object")] {
+            assert_eq!(properties[key]["type"], kind, "{key}");
+        }
+        assert_eq!(properties["env"]["additionalProperties"]["type"], "string");
+        for key in ["memory_limit", "stack_size"] {
+            assert_eq!(properties[key]["type"], json!(["integer", "string"]), "{key}");
+        }
         let qjs_txt = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
         let qjs_val: Value = serde_json::from_str(qjs_txt).unwrap();
         assert_eq!(qjs_val["exit_code"], 0);
@@ -1014,6 +1106,39 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("# DropbearWin"));
+    }
+
+    #[test]
+    fn test_mcp_qjs_module_options_and_env_validation() {
+        let result = call_tool("dropbear_qjs", &json!({
+            "code": "import {sprintf} from 'qjs:std'; await new Promise(r => setTimeout(r, 1)); print(sprintf('%s:%s', env.get('DBW_MCP_M5'), typeof bjson));",
+            "module": true,
+            "std": true,
+            "env": {"DBW_MCP_M5": "from-mcp"},
+            "memory_limit": "64M",
+            "stack_size": 2097152,
+        }), "tester", 22222);
+        assert_eq!(result["isError"], false, "{result}");
+        let output: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(output, json!({"stdout": "from-mcp:object\n", "stderr": "", "exit_code": 0}));
+
+        let classic = call_tool("dropbear_qjs", &json!({
+            "expr": "this === globalThis",
+            "module": true,
+            "script": true,
+        }), "tester", 22222);
+        assert_eq!(classic["isError"], false, "{classic}");
+        let output: Value = serde_json::from_str(classic["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(output["stdout"].as_str().unwrap().trim(), "true");
+
+        for env in [json!({"DBW_MCP_M5": 42}), json!([])] {
+            let result = call_tool("dropbear_qjs", &json!({"expr": "42", "env": env}), "tester", 22222);
+            assert_eq!(result["isError"], true, "{result}");
+            assert!(result["content"][0]["text"].as_str().unwrap().contains("env"));
+        }
+
+        let invalid = call_tool("dropbear_qjs", &json!({"expr": "42", "memory_limit": "2T"}), "tester", 22222);
+        assert_eq!(invalid["isError"], true, "{invalid}");
     }
 
     #[test]

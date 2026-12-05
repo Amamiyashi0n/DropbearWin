@@ -13,11 +13,45 @@ The manifest reports `storage: "in-binary"` and SHA-256 values. Read it using `_
 
 ## Execution
 
-1. Use `dropbear_qjs` for JavaScript, files, networking, and exact argv process execution. Supply `code`, `expr`, or `file`; `cwd`, `args`, and `stdin` are optional. The host exposes `fs`, `proc`, `env`, `hash`, `base64`, `net`, and `http`.
+1. Use `dropbear_qjs` for JavaScript, files, networking, and exact-argv process execution. See its parameters and runtime APIs below.
 2. Use `dropbear_wsl` with an `args` array for Linux tools, for example `{"args":["exec","--","git","status"]}`.
 3. Use `dropbear_exec` for commands that require a Windows shell. Pass `command`, optionally `cwd` and `shell` (`cmd` or `powershell`).
 
 `dropbear_context` reports the Windows user, token and session. An SSH username does not select a Windows user. `dropbear_runas_user` and `dropbear_bg_start` accept the native command's argument string in `args`; `{"args":"--list"}` on the former enumerates WTS sessions. `dropbear-exec-v1` is an independent SSH subsystem with DBX1/DBX2 framing, not an MCP tool.
+
+## `dropbear_qjs` parameters
+
+Supply `code`, `expr`, or `file` as the entry point. All other fields are optional.
+
+| Parameter | Type | Behavior |
+| --- | --- | --- |
+| `code` | string | JavaScript source. Use `print()` for stdout from an ES module. |
+| `expr` | string | Evaluate an expression and print its result in classic mode. |
+| `file` | string | Script file. `.mjs` defaults to ESM. Use `-` to read source from `stdin`. |
+| `cwd` | string | Initial working directory. |
+| `args` | string[] | Script arguments exposed as `ARGS`. |
+| `stdin` | string | Input exposed as `STDIN` and `std.in`, or the source if `file` is `-`. |
+| `module` | boolean | `true` forces ESM with top-level `await` and dynamic `import()`. `false` forces classic mode. |
+| `script` | boolean | `true` forces classic mode and takes precedence over `module`. |
+| `std` | boolean | `true` exposes `std`, `os`, and `bjson` as globals. |
+| `include` | string[] | Script paths executed in order before the entry point, relative to the current working directory. |
+| `env` | object of string values | Environment overrides visible to `env.get()` and child processes. Non-string values are rejected. |
+| `memory_limit` | integer or string | QuickJS heap limit in bytes or a size such as `128M`. Default 256 MiB. |
+| `stack_size` | integer or string | QuickJS stack limit in bytes or a size such as `2M`. Default 2 MiB. |
+
+Limit strings accept `K`, `M`, or `G` suffixes. Use underscores for MCP fields. The CLI uses `--memory-limit` and `--stack-size`, and the SSH `QJS1` header uses `memory-limit` and `stack-size`.
+
+```json
+{"module":true,"env":{"NAME":"world"},"code":"import {sprintf} from 'qjs:std'; await new Promise(r => setTimeout(r, 1)); print(sprintf('hello %s', env.get('NAME')));"}
+```
+
+Successful calls return `exit_code`, `stdout`, and `stderr` as JSON inside a text content block. Invalid arguments or a nonzero script exit set the tool result's `isError` flag.
+
+**Runtime APIs**
+
+- Modules include `fs`, `path` (`posix`/`win32`), `proc`, `child_process`, `http`/`https`, `net`, `crypto`, `url`, `util`, `events`, `qjs:std`, `qjs:os`, and `qjs:bjson`. Core modules accept `node:` aliases. CommonJS `require()` also resolves relative files, `.json`, and `node_modules`.
+- Host globals include `fs` for atomic writes, raw bytes, `open/read/write/seek/fstat/fsync/close`, `walk` and `glob`, `proc` for `exec`, `spawn`, `sessions`, `pid`, and `kill`, and `env` for `get/set/unset/cwd/chdir`. Also available are `hash`, `base64`, `net`, `http`, `cua`, `nodeRepl`, `sleep`, and timers.
+- Web APIs include concurrent async `fetch` via WinHTTP, `Headers`/`Response`, `URL`/`URLSearchParams`, UTF-8 `TextEncoder`/`TextDecoder`, and `crypto` for random values, UUIDs, SHA-256, and HMAC-SHA-256.
 
 ## Desktop
 

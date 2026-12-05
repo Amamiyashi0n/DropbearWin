@@ -34,12 +34,46 @@ SSH 用户名只是认证标签。本地 MCP 继承启动进程的 Windows 身�
 
 | 用途 | 工具 |
 | --- | --- |
-| 文件、哈希、网络、精确 argv 进程执行 | 首选 `dropbear_qjs`。传 `code`、`expr` 或 `file`，可选 `cwd`、`args`、`stdin` |
+| 脚本、文件、哈希、网络、精确 argv 进程执行 | 首选 `dropbear_qjs`，支持 CommonJS、ESM 与顶层 `await`，参数见下表 |
 | Linux/POSIX 工具链 | `dropbear_wsl`，例如 `{"args":["exec","--","git","status"]}` |
 | 专用 Windows Shell 命令 | `dropbear_exec`，传 `command`、可选 `cwd` 和 `shell`（`cmd` 或 `powershell`） |
 | 系统、会话和后台进程 | `dropbear_context`、`dropbear_sysinfo`、`dropbear_runas_user`、`dropbear_bg_start`。后两者的 `args` 为内置命令的参数串 |
 | Windows 桌面操作 | `dropbear_cua`、`dropbear_cua_repl` 或专用 `cua_repl` |
 | 会话截图 | `dropbear_session_screenshot`，可指定 `session_id`、`format`、`quality`、`max_width`、`include_overlay`、`return_image` |
+
+## `dropbear_qjs` 参数
+
+从 `code`、`expr`、`file` 中选一个作为入口，其余字段可选。
+
+| 参数 | 类型 | 用途 |
+| --- | --- | --- |
+| `code` | 字符串 | JavaScript 源码。ESM 中用 `print()` 写入 stdout。 |
+| `expr` | 字符串 | 求值并在经典脚本模式下打印表达式结果。 |
+| `file` | 字符串 | 脚本路径。`.mjs` 默认按 ESM 执行，`-` 从 `stdin` 读源码。 |
+| `cwd` | 字符串 | 初始工作目录。 |
+| `args` | 字符串数组 | 脚本参数，通过 `ARGS` 读取。 |
+| `stdin` | 字符串 | 通过 `STDIN` 或 `std.in` 读取，`file` 为 `-` 时作为源码。 |
+| `module` | 布尔值 | `true` 强制 ESM，支持顶层 `await` 和动态 `import()`，`false` 强制经典脚本。 |
+| `script` | 布尔值 | `true` 强制经典脚本，优先于 `module`。 |
+| `std` | 布尔值 | `true` 将 `std`、`os`、`bjson` 挂为全局对象。 |
+| `include` | 字符串数组 | 在入口之前依次执行的脚本路径，按当前工作目录解析。 |
+| `env` | 对象，值均为字符串 | 注入环境覆盖，供 `env.get()` 和子进程读取。非字符串值会报错。 |
+| `memory_limit` | 整数或字符串 | QuickJS 堆上限，接收字节数或如 `128M` 的大小字符串，默认 256 MiB。 |
+| `stack_size` | 整数或字符串 | QuickJS 栈上限，接收字节数或如 `2M` 的大小字符串，默认 2 MiB。 |
+
+大小字符串接受 `K`、`M`、`G` 后缀。MCP 字段用下划线，CLI 选项为 `--memory-limit`、`--stack-size`，SSH 子系统 `QJS1` 头字段为 `memory-limit`、`stack-size`。
+
+```json
+{"module":true,"env":{"NAME":"world"},"code":"import {sprintf} from 'qjs:std'; await new Promise(r => setTimeout(r, 1)); print(sprintf('hello %s', env.get('NAME')));"}
+```
+
+执行结果的文本块包含 `exit_code`、`stdout` 和 `stderr`。参数非法或脚本退出码非零时，工具结果标记 `isError`。
+
+- 内置模块包括 `fs`、`path`（`posix`/`win32`）、`proc`、`child_process`、`http`/`https`、`net`、`crypto`、`url`、`util`、`events`、`qjs:std`、`qjs:os`、`qjs:bjson`。核心模块支持 `node:` 别名，CommonJS `require()` 还支持本地相对路径、`.json` 和 `node_modules`。
+- 宿主 API 包括 `fs` 原子写、原始字节、`open/read/write/seek/fstat/fsync/close`、`walk/glob`，`proc.exec/spawn/sessions/pid/kill`，以及 `env.get/set/unset/cwd/chdir`。另有 `hash`、`base64`、`net`、`http`、`cua`、`nodeRepl`、`sleep` 和定时器。
+- Web API 包括基于 WinHTTP 的异步并发 `fetch`、`Headers`/`Response`、`URL`/`URLSearchParams`、UTF-8 `TextEncoder`/`TextDecoder`，以及 `crypto` 的随机值、UUID、SHA-256 和 HMAC-SHA-256。
+
+## 独立 SSH 子系统与桌面 REPL
 
 独立 SSH 客户端也可直接打开 `dropbear-exec-v1` 子系统，通过 DBX1（UTF-8 字段）或 DBX2（Base64 字段）发送程序、工作目录、环境、argv 和二进制 stdin。这不是 MCP 工具。
 

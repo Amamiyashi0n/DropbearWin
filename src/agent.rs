@@ -172,15 +172,14 @@ pub fn guide_markdown(ssh_user: &str, shell_backend: &str, port: u16) -> String 
     format!(
         "# DropbearWin ({ver})\n\
 Context: ssh_user=`{ssh_user}` | win_user=`{win_user}` | token=`{token}` (policy=`{policy}`, override=`--system <cmd>`) | session=`{sid}` | shell=`{shell}` | port=`{port}` | sftp_dir=`{sftp_dir}`\n\
-Discover: `__dropbear_win_probe__`, `__dropbear_win_manifest__`, `__dropbear_win_skill__`, `wsl-bridge status`, `wsl-bridge skill`\n\
-Execution Stack Priority:\n\
-1. **[TIER 1 — PRIMARY] Built-in `qjs`** (`dropbear_qjs` / `qjs -` stdin / `-e|-p|<file>`, zero `cmd.exe`, zero temp files):\n\
-   - `fs`: `read/readFile(p)`, `write/writeFile(p,s|bytes)`, `writeAtomic(p,s|bytes)`, `append/appendFile(p,s)`, `readBytes(p)`, `writeBytes(p,b)`, `readJson(p)`, `writeJson(p,v,ind?)`, `exists(p)`, `stat(p)`, `ls/readdir(p?)`, `mkdir(p)`, `rm/remove/unlink(p)`, `copy(s,d)`, `rename(s,d)`\n\
-   - `proc`: `exec(file,args?,{{cwd,env,stdin,user,session,active,elevated,timeoutMs,stdoutPath,stderrPath}})`, `spawn(file,args?,opts?)` (detached `bg:true`), `sessions()`\n\
-   - `base64.{{encode,decode,decodeText}}` | `hash.{{sha256,sha256File}}` | `env.{{get,all,cwd,temp}}` | `net.{{resolve,tcpPing,tcpRequest,udpSend}}` | `http.{{request,get,post,put,delete}}` | `cua` | `nodeRepl`\n\
-2. **[TIER 2 — SECONDARY] `wsl-bridge`** (`dropbear_wsl` / `wsl-bash -c \"...\"` / `wsl-bridge exec -- ...`): Linux/POSIX toolchains (`git`, `cargo`, `sshpass`, POSIX pipelines).\n\
-3. **[TIER 3 — FALLBACK ONLY] Windows Shell** (`dropbear_exec` / `cmd` / `powershell`): ONLY for Windows-proprietary COM/WMI/SCM tools.\n\
-Built-ins & Shims (in-process & on PATH): `qjs`, `runas-user` (`--runas-user`), `bg` (`--bg`), `cua`, `screenshot` (`--format jpeg --quality 75 --include-overlay`), `mcp` (`--mcp`/`--cua-mcp`), `scp -z`.\n",
+Discover: `__dropbear_win_probe__`, `__dropbear_win_manifest__`, `__dropbear_win_skill__`, `__dropbear_win_mcp__`\n\
+1. **Tier 1: `qjs` / `dropbear_qjs`** — in-process scripting. CLI `-e`, `-p`, file or stdin. `-m` / `.mjs`: ESM, dynamic `import()` and top-level `await`. CJS `require`: `path`, `child_process`, relative `.js`/`.json`, `node_modules`. Import `qjs:std`, `qjs:os`, `qjs:bjson` or expose them with `--std`.\n\
+   - `fs`: atomic writes, raw bytes, `open/read/write/seek/fstat/fsync/close`, `walk`/`glob`. `proc`: `exec`, `spawn`, `sessions`, `pid`, `kill`. `env`: `get`, `set`, `unset`, `cwd`, `chdir`.\n\
+   - Concurrent `fetch` via WinHTTP, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `crypto`, `sleep`, timers. Also `net`, `http`, `hash`, `base64`, `cua`, `nodeRepl`.\n\
+   - MCP options: `module`, `script`, `std`, `include`, `env`, `memory_limit`, `stack_size`. See `tools/list` or `qjs --help`.\n\
+2. **Tier 2: `wsl-bridge` / `dropbear_wsl`** — Linux/POSIX tooling (`git`, `cargo`, pipelines). Check `wsl-bridge status`.\n\
+3. **Tier 3: `dropbear_exec` / Windows shell** — Windows-only COM/WMI/SCM and shell commands.\n\
+Built-ins & shims: `runas-user`, `bg`, `cua`, `screenshot` (`--format jpeg --include-overlay`), `--mcp`, `--cua-mcp`, `scp -z`.\n",
         ver = SERVER_VERSION,
         ssh_user = ssh_user,
         win_user = sec.windows_user,

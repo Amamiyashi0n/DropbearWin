@@ -1,6 +1,6 @@
 interface:
   display_name: "DropbearWin"
-  short_description: "Discover Windows SSH identity and operate DropbearWin hosts"
-  default_prompt: "Use $dropbear-win to inspect the configured Windows SSH host and carry out the requested task."
+  short_description: "Windows SSH with native qjs scripting and CUA"
+  default_prompt: "Use $dropbear-win to verify the Windows host identity. Prefer Tier-1 dropbear_qjs for scripts, including ESM and top-level await, file and network I/O, and native subprocesses. Use native CUA or cua_repl for desktop and browser tasks in the intended Windows session."
 policy:
   allow_implicit_invocation: true
