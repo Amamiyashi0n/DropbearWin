@@ -1728,11 +1728,11 @@ mod imp {
             b64
         );
         let runas_line = if let Some(sid) = req_sid {
-            format!("runas-user --in-session --session {} {}", sid, child_cmd)
+            format!("runas-user --elevated --in-session --session {} {}", sid, child_cmd)
         } else if let Some(u) = req_user {
-            format!("runas-user --in-session {} {}", quote_arg(u), child_cmd)
+            format!("runas-user --elevated --in-session {} {}", quote_arg(u), child_cmd)
         } else {
-            format!("runas-user --in-session --active {}", child_cmd)
+            format!("runas-user --elevated --in-session --active {}", child_cmd)
         };
         let res = crate::win_runas::run_runas_command(&runas_line);
         if res.exit_code != 0 {
