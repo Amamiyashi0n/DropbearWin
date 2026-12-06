@@ -1,6 +1,6 @@
 # DropbearWin 阶段交接与进度台账（更新：2026-12-06）
 
-> 当前状态：**M2–M6 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.97.0`，二进制 SHA-256 见第六节，110 Session 2 真实鼠标拖拽与实时叠加层补验闭环见第七节）。
+> 当前状态：**M2–M7 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.97.1`，二进制 SHA-256 见第八节，顶部胶囊状态条已统一调整为 `"Cua is using your computer · Esc to cancel"` 并在 110 Session 2 完成实机核验闭环）。
 
 ## 一、已完成并在线上生效的内容（Completed & Live）
 
@@ -120,3 +120,18 @@
 - **清理与无残留独立复核**：
   - 实测记录：画布脏状态下发送 `Alt+F4` 会弹出独立保存确认模态框，继续向主窗口发送裸 `"n"` 不会触发模态框“不保存”（纯 UI 关闭需发送 `Alt+n` 或点击模态框 `不保存` 按钮，故本次 `gracefulClosed = false`，由限定 `SessionId -eq 2` 的受控回退回收该临时 `mspaint` 进程）；随后调用 `--session 2` 的 `turn_ended` 返回 `"ok"`，并删除临时截图文件。
   - 经 `Session 2` 内独立 `Get-Process` 与 Win32 `EnumWindows` 复核确认：`mspaint_s2 = 0`、`CodexComputerUse* = 0`，用户全部原有工作窗口（`chrome.exe`、`explorer.exe`、`lceda-pro.exe`、`Adobe*`、`WindowsTerminal.exe` 等）完好无损。
+
+## 八、M7 视觉叠加层顶部状态条文案调整为 `"Cua is using your computer · Esc to cancel"`（`v2026.97.1`，2026-12-06）
+
+- **双渲染路径与文档统一收敛**：
+  - 在 `src/cua_overlay.rs` 新增公开常量 `DEFAULT_USING_TEXT = "Cua is using your computer"` 与 `DEFAULT_CANCEL_TEXT = "Esc to cancel"`（保留内部 Win32 窗口类名前缀 `OVERLAY_CLASS_PREFIX = "CodexComputerUse"` 不变以兼容既有零残留枚举契约），统一覆盖实时 `UpdateLayeredWindow` 守护循环（`run_overlay_daemon_loop`）与最小化/无头会话 UDP `"snapshot"` 软件预乘 Alpha 合成路径（`composite_live_overlay_onto_bgra`），并补齐单测断言。
+  - 同步更新 `Cargo.toml`（`2026.97.1`）、`skills/dropbear-win/SKILL.md`（编译期内嵌 `EMBEDDED_SKILL_MD`）、`AGENTS.md`、`CLAUDE.md` 与 `.agent/CUA-PARITY.md`。
+- **构建、单测与双机零停机热升级**：
+  - 宿主机单测 **64/64 通过**，Windows x64 Release 交叉编译零告警，`tests/e2e_native.py` **9/9 通过**。
+  - 最终产物：`dist/dropbear-win-x64.exe`（`7,992,320 B`），SHA-256 `4F34D48EE7011FA3D1ED43CA8ABAC4F232523DBD7A07B128F507CA803749E9DF`。
+  - 双机零停机 `--hot-upgrade`：`192.168.30.144` 切换至 Active Worker `DropbearWin-2026.97.1`（`generation 32`，PID `32208`）；`192.168.30.110` 切换至 Active Worker `DropbearWin-2026.97.1`（`generation 21`，PID `26496`）；`skills/dropbear-win/SKILL.md`（`12,642 B`，SHA-256 `390E76B1C00B47DFD9EB54844F4667A1EEA042CC23FFF06A4362D613CCF52A0A`）已同步覆盖双机全部 6 处技能目录并与在线 `__dropbear_win_skill__` 一致。
+- **`192.168.30.110` `Session 2`（`zcode`）实机视觉核验与零残留闭环**：
+  - 全程未在 `192.168.30.144` 执行任何 GUI/CUA 动作；在 `110` `Session 2` 基线确认 `mspaint=0`、`overlay_daemon=0` 后启动临时最大化干净画板并激活叠加层。
+  - 实时查询 `127.0.0.1:49722` UDP `"snapshot"` 返回 `active: true`、`using_text: "Cua is using your computer"`、`cancel_text: "Esc to cancel"`、`cur_x: 960`、`cur_y: 540`、`master_op: 1`。
+  - 执行 `screenshot --session 2 --max-width 1280 --format jpeg --quality 65 --include-overlay`（`mode: "composited_windows"`），产物 `1280×720`（原始 `1920×1080`），`58,486 B`，SHA-256 `A43C782B0F110E33B83E9B0079A76E5F536BB79B0045DEC7C054A35766769F18`；肉眼核验确认顶部 `y=56px` `#0073D2` 胶囊卡片清晰呈现 **`"Cua is using your computer · Esc to cancel"`**，四边 `96px` `#339CFF` 呼吸渐变与中央贝塞尔雾化光标完整无遮挡。
+  - 优雅关闭临时画板、执行 `cua --session 2 turn-ended` 返回 `ok` 并清理临时截图后复核确认：`mspaint=0`、`overlay_daemon=0`。

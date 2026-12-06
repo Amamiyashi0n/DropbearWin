@@ -20,7 +20,7 @@
 //!    - Top-centered status card at y = 56px (56 * scale from top of monitor),
 //!      height = 48px, corner_radius = 8px, 18px centered #AFDEFF Gaussian drop shadow
 //!      (BlurRadius = 18px, sigma = 6px), 16px horizontal padding, "Segoe UI Variable"
-//!      / "Segoe UI" 16px text, "Codex is using your computer" with 2.0s 4-stop
+//!      / "Segoe UI" 16px text, "Cua is using your computer" with 2.0s 4-stop
 //!      (0.0:0, 0.4:1, 0.6:1, 1.0:0) shimmer sweep (width = 0.5 * text_w), 12px gap +
 //!      4px (r = 2px) rgba(255,255,255,0.8) dot + 12px gap + "Esc to cancel".
 //!
@@ -38,6 +38,8 @@ use serde_json::{json, Value};
 
 pub const OVERLAY_CLASS_PREFIX: &str = "CodexComputerUse";
 pub const DEFAULT_ACCENT_HEX: &str = "#339cff";
+pub const DEFAULT_USING_TEXT: &str = "Cua is using your computer";
+pub const DEFAULT_CANCEL_TEXT: &str = "Esc to cancel";
 
 /// Returns true if a Win32 window class belongs to the CUA visual overlay subsystem.
 pub fn is_cua_overlay_class(class_name: &str) -> bool {
@@ -1564,11 +1566,11 @@ mod win {
         let using_text = snap
             .get("using_text")
             .and_then(|v| v.as_str())
-            .unwrap_or("Codex is using your computer");
+            .unwrap_or(DEFAULT_USING_TEXT);
         let cancel_text = snap
             .get("cancel_text")
             .and_then(|v| v.as_str())
-            .unwrap_or("Esc to cancel");
+            .unwrap_or(DEFAULT_CANCEL_TEXT);
         let accent_hex = snap
             .get("accent_hex")
             .and_then(|v| v.as_str())
@@ -1838,11 +1840,11 @@ mod win {
         let using_str = std::env::var("CUA_OVERLAY_USING_TEXT")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Codex is using your computer".to_string());
+            .unwrap_or_else(|| DEFAULT_USING_TEXT.to_string());
         let cancel_str = std::env::var("CUA_OVERLAY_CANCEL_TEXT")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Esc to cancel".to_string());
+            .unwrap_or_else(|| DEFAULT_CANCEL_TEXT.to_string());
 
         let status_card = build_prebaked_status_card(&using_str, &cancel_str, dpi_scale, &palette);
         let mut pill_win_x =
@@ -2370,6 +2372,8 @@ mod tests {
 
     #[test]
     fn test_cubic_bezier_and_overlay_port() {
+        assert_eq!(DEFAULT_USING_TEXT, "Cua is using your computer");
+        assert_eq!(DEFAULT_CANCEL_TEXT, "Esc to cancel");
         let p0 = (100.0, 200.0);
         let p3 = (500.0, 400.0);
         let (p1, p2) = build_cursor_bezier_controls(p0, p3);
