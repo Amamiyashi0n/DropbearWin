@@ -128,8 +128,8 @@
   - 同步更新 `Cargo.toml`（`2026.97.1`）、`skills/dropbear-win/SKILL.md`（编译期内嵌 `EMBEDDED_SKILL_MD`）、`AGENTS.md`、`CLAUDE.md` 与 `.agent/CUA-PARITY.md`。
 - **构建、单测与双机零停机热升级**：
   - 宿主机单测 **64/64 通过**，Windows x64 Release 交叉编译零告警，`tests/e2e_native.py` **9/9 通过**。
-  - 最终产物：`dist/dropbear-win-x64.exe`（`7,992,320 B`），SHA-256 `4F34D48EE7011FA3D1ED43CA8ABAC4F232523DBD7A07B128F507CA803749E9DF`。
-  - 双机零停机 `--hot-upgrade`：`192.168.30.144` 切换至 Active Worker `DropbearWin-2026.97.1`（`generation 32`，PID `32208`）；`192.168.30.110` 切换至 Active Worker `DropbearWin-2026.97.1`（`generation 21`，PID `26496`）；`skills/dropbear-win/SKILL.md`（`12,642 B`，SHA-256 `390E76B1C00B47DFD9EB54844F4667A1EEA042CC23FFF06A4362D613CCF52A0A`）已同步覆盖双机全部 6 处技能目录并与在线 `__dropbear_win_skill__` 一致。
+  - 全量四阶段多架构产物（`dist/build-manifest.json`）：`dist/dropbear-win-x64.exe`（`7,992,320 B`，内嵌重编后的 `wsl-bridge.exe`，SHA-256 `115BCD4A2FF49F44A55D78CF7E3E605F68876FF889D3BDD868406913444DAA64`）、`dist/dropbear-win-x86.exe`（`7,964,160 B`，SHA-256 `C216BC4E8749387157255B44AFD45AE79BD2E2803512B5C2FE3B5D9EC5142377`）、`dist/wsl-bridge.exe`（`1,238,528 B`，SHA-256 `5F678106F28291FFCCEB14E631F1F72C13011C729971C4F6C687A2412CB41D13`）。
+  - 双机零停机 `--hot-upgrade`：`192.168.30.144` 切换至 Active Worker `DropbearWin-2026.97.1`（`generation 33`，PID `35724`）；`192.168.30.110` 切换至 Active Worker `DropbearWin-2026.97.1`（`generation 22`，PID `8756`）；`skills/dropbear-win/SKILL.md`（`12,642 B`，SHA-256 `390E76B1C00B47DFD9EB54844F4667A1EEA042CC23FFF06A4362D613CCF52A0A`）已同步覆盖双机全部 6 处技能目录并与在线 `__dropbear_win_skill__` 一致。
 - **`192.168.30.110` `Session 2`（`zcode`）实机视觉核验与零残留闭环**：
   - 全程未在 `192.168.30.144` 执行任何 GUI/CUA 动作；在 `110` `Session 2` 基线确认 `mspaint=0`、`overlay_daemon=0` 后启动临时最大化干净画板并激活叠加层。
   - 实时查询 `127.0.0.1:49722` UDP `"snapshot"` 返回 `active: true`、`using_text: "Cua is using your computer"`、`cancel_text: "Esc to cancel"`、`cur_x: 960`、`cur_y: 540`、`master_op: 1`。
