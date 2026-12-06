@@ -153,7 +153,7 @@ async function main() {
   };
 
   try {
-    await step('[1/8] Cold-boot DPAPI vault & passwordless zero-session auto-bootstrap', async () => {
+    await step('[1/12] Cold-boot DPAPI vault & passwordless zero-session auto-bootstrap', async () => {
       const sp = JSON.parse(runSync(exe, ['--rdp', 'save-profile', '--user', user, '--size', '1600x900', '--password-stdin'], password + '\n', 15000));
       const cipher = fs.readFileSync(dpapiFile);
       if (cipher.includes(Buffer.from(password, 'utf8')) || cipher.includes(Buffer.from(password, 'utf16le'))) {
@@ -168,9 +168,9 @@ async function main() {
       return { sessionId: targetSid, cipherBytes: sp.saved_profile.cipher_bytes, out: r.content[0].text.trim() };
     });
 
-    await step('[2/8] Loopback RDP idempotency & Disconnected-session auto-reattach', async () => {
+    await step('[2/12] Loopback RDP idempotency & Disconnected-session auto-reattach', async () => {
       const t0 = Date.now();
-      const rReuse = await mainMcp.evalJs('const ens = await cua.ensureSession(); console.log(JSON.stringify(ens));');
+      const rReuse = await mainMcp.evalJs('let ens = await cua.ensureSession(), { sessionId: sidCopy } = cua.target(); console.log(JSON.stringify(Object.assign({}, ens, { sidCopy })));');
       const reuseMs = Date.now() - t0;
       const ensObj = JSON.parse(rReuse.content[0].text.trim());
       if (!ensObj.reused || ensObj.created) throw new Error('expected reused:true created:false, got ' + JSON.stringify(ensObj));
@@ -191,7 +191,7 @@ async function main() {
       return { reuseMs, discState, reattachedSid: targetSid };
     });
 
-    await step('[3/8] Notepad Win32 + UIAutomation AX + Unicode/CJK typeText + paste + Ctrl+S disk verification', async () => {
+    await step('[3/12] Notepad Win32 + UIAutomation AX + Unicode/CJK typeText + paste + Ctrl+S disk verification', async () => {
       fs.writeFileSync(noteFile, '', 'utf8');
       const code = [
         'const app = await cua.launchApp(' + JSON.stringify('notepad.exe ' + noteFile) + ');',
@@ -214,7 +214,7 @@ async function main() {
       return { meta: JSON.parse(r.content[0].text.trim()), savedBytes: Buffer.byteLength(saved, 'utf8') };
     });
 
-    await step('[4/8] Paint canvas drag strokes, silent JPEG/PNG formats & real pixel-diff check', async () => {
+    await step('[4/12] Paint canvas drag strokes, silent JPEG/PNG formats & real pixel-diff check', async () => {
       const code = [
         'const app = await cua.launchApp("mspaint.exe");',
         'await app.maximize();',
@@ -252,7 +252,7 @@ async function main() {
       return info;
     });
 
-    await step('[5/8] Minimized-window HWND fallback & turn_ended SuppressOutput lifecycle', async () => {
+    await step('[5/12] Minimized-window HWND fallback & turn_ended SuppressOutput lifecycle', async () => {
       fs.writeFileSync(bgFile, '', 'utf8');
       await mainMcp.request('tools/call', { name: 'turn_ended', arguments: {} });
       await sleep(300);
@@ -285,7 +285,7 @@ async function main() {
       return { supBefore, supAfter, bgSaved };
     });
 
-    await step('[6/8] Cross-session standalone screenshot CLI scaling & Baseline SOF0 verification', async () => {
+    await step('[6/12] Cross-session standalone screenshot CLI scaling & Baseline SOF0 verification', async () => {
       const rawOut = JSON.parse(runSync(exe, [
         '--session-screenshot', '--user', user, '--format', 'jpeg', '--quality', '75', '--max-width', '800', '--base64'
       ]));
@@ -296,7 +296,77 @@ async function main() {
       return { jpegBytes: jpgBuf.length, sof };
     });
 
-    await step('[7/8] Chrome CDP browser automation (listBrowsers, browser-less getTab, typeText, click, scroll)', async () => {
+    await step('[7/12] UIAutomation elementIndex setValue/scroll & Win32 CF_HTML/Markdown clipboard check', async () => {
+      const code = [
+        'const app = await cua.launchApp("notepad.exe");',
+        'await app.focus();',
+        'const ax = await app.getAXState({ emit: false });',
+        'let editIdx = null;',
+        'for (const ln of ax.split(String.fromCharCode(10))) {',
+        '  const tr = ln.trim();',
+        '  const n = parseInt(tr.startsWith("[") ? tr.slice(1) : tr, 10);',
+        '  if (!Number.isFinite(n)) continue;',
+        '  if (tr.includes("text field") || tr.includes("Edit") || tr.includes("Document") || tr.includes("文本编辑器")) { editIdx = n; break; }',
+        '}',
+        'if (!Number.isFinite(editIdx)) throw new Error("Notepad Edit control not found in AX: " + ax);',
+        'const manyLines = Array.from({ length: 30 }, (_, i) => "Line_" + (i + 1)).join(String.fromCharCode(13, 10));',
+        'await app.setValue(editIdx, manyLines);',
+        'await app.scroll(editIdx, "down", 240);',
+        'await app.paste("<b>CF_HTML_994</b>", { format: "html" });',
+        'console.log(JSON.stringify({ editIdx }));'
+      ].join('\n');
+      const r1 = await mainMcp.evalJs(code);
+      const psClip = cp.spawnSync(exe, [
+        '--runas-user', '--in-session', '--session', String(targetSid),
+        'powershell', '-NoProfile', '-Sta', '-Command',
+        'Add-Type -AssemblyName System.Windows.Forms; [pscustomobject]@{ hasHtml = [Windows.Forms.Clipboard]::ContainsText([Windows.Forms.TextDataFormat]::Html); html = [Windows.Forms.Clipboard]::GetText([Windows.Forms.TextDataFormat]::Html) } | ConvertTo-Json'
+      ], { encoding: 'utf8', timeout: 15000 });
+      const clipInfo = JSON.parse(psClip.stdout);
+      if (!clipInfo.hasHtml || !String(clipInfo.html).includes('Version:0.9') || !String(clipInfo.html).includes('<b>CF_HTML_994</b>')) {
+        throw new Error('CF_HTML clipboard format verification failed: ' + JSON.stringify(clipInfo));
+      }
+      await mainMcp.evalJs('const w = (await cua.listWindows()).find(x => (x.app||"").toLowerCase().includes("notepad")); if (w) { const a = await cua.getApp({ windowId: w.id }); await a.paste("**MD_994**", { format: "md" }); }');
+      cp.spawnSync('powershell', ['-NoProfile', '-Command', 'Get-Process notepad -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq ' + targetSid + ' } | Stop-Process -Force']);
+      return { axEdit: JSON.parse(r1.content[0].text.trim()), hasHtml: clipInfo.hasHtml };
+    });
+
+    await step('[8/12] Layered CUA visual overlay rendering & include_overlay screenshot diff via --mcp', async () => {
+      await mainMcp.evalJs('await cua.move([540, 420]);');
+      await sleep(350);
+      const mcpPrimary = new CuaMcpClient(exe, ['--mcp']);
+      try {
+        await mcpPrimary.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'e2e-mcp', version: '1.0' } });
+        const sHidden = await mcpPrimary.request('tools/call', { name: 'dropbear_session_screenshot', arguments: { session_id: targetSid, return_image: true, format: 'png', max_width: 800, include_overlay: false } });
+        const sShown = await mcpPrimary.request('tools/call', { name: 'dropbear_session_screenshot', arguments: { session_id: targetSid, return_image: true, format: 'png', max_width: 800, include_overlay: true } });
+        const imgH = (sHidden.content || []).find((c) => c.type === 'image');
+        const imgS = (sShown.content || []).find((c) => c.type === 'image');
+        if (!imgH || !imgS) throw new Error('missing image block from dropbear_session_screenshot');
+        if (imgH.data === imgS.data) throw new Error('expected include_overlay:true PNG to differ from include_overlay:false');
+        return { hiddenB64Len: imgH.data.length, shownB64Len: imgS.data.length };
+      } finally {
+        await mcpPrimary.close(3000);
+      }
+    });
+
+    await step('[9/12] Primary --mcp (dropbear_cua, dropbear_rdp, dropbear_cua_repl) & .cmd shims E2E', async () => {
+      const mcpPrimary = new CuaMcpClient(exe, ['--mcp']);
+      try {
+        await mcpPrimary.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'e2e-mcp2', version: '1.0' } });
+        const rdpRes = await mcpPrimary.request('tools/call', { name: 'dropbear_rdp', arguments: { action: 'status', user } });
+        const cuaRes = await mcpPrimary.request('tools/call', { name: 'dropbear_cua', arguments: { action: 'windows', session_id: targetSid } });
+        const replRes = await mcpPrimary.request('tools/call', { name: 'dropbear_cua_repl', arguments: { session_id: targetSid, code: 'let [w0] = await cua.listWindows(); Boolean(w0)' } });
+        if (rdpRes.isError || cuaRes.isError || replRes.isError) throw new Error('primary MCP tool failed');
+      } finally {
+        await mcpPrimary.close(3000);
+      }
+      const shimDir = path.dirname(exe);
+      const sRdp = cp.spawnSync('cmd.exe', ['/c', 'rdp.cmd', 'status', '--user', user], { cwd: shimDir, encoding: 'utf8', timeout: 10000 });
+      const sCua = cp.spawnSync('cmd.exe', ['/c', 'cua.cmd', 'windows', '--session', String(targetSid)], { cwd: shimDir, encoding: 'utf8', timeout: 10000 });
+      if (sRdp.status !== 0 || sCua.status !== 0) throw new Error('CLI .cmd shim failed');
+      return { rdpOk: JSON.parse(sRdp.stdout).ok, winCount: (JSON.parse(sCua.stdout).windows || []).length };
+    });
+
+    await step('[10/12] Chrome CDP browser automation (listBrowsers, browser-less getTab, typeText, click, scroll)', async () => {
       const chromeExe = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
       if (!fs.existsSync(chromeExe)) return { skipped: 'chrome not installed' };
       const html = '<!doctype html><html><head><meta charset="utf-8"><title>INIT_CDP</title></head>' +
@@ -304,9 +374,18 @@ async function main() {
         '<input id="inp" aria-label="QueryBox" placeholder="QueryBox" value="" />' +
         '<button id="btn">RunAction</button><script>document.getElementById("btn").onclick=function(){document.title="DONE:"+document.getElementById("inp").value;};</script>' +
         '</body></html>';
+      const html2 = '<!doctype html><html><head><meta charset="utf-8"><title>PageTwoMarker</title></head><body style="padding:20px">' +
+        '<input id="sv" aria-label="ValInput" value="init" />' +
+        '<div id="rich" contenteditable="true" role="textbox" aria-label="RichEditor" style="border:1px solid #333;min-height:40px;padding:8px">seed</div>' +
+        '<button id="vbtn">VerifyDom</button>' +
+        '<script>document.getElementById("vbtn").onclick=function(){document.title="DOM:"+document.getElementById("sv").value+"|"+Boolean(document.getElementById("dom_b"));};</script>' +
+        '</body></html>';
+      const html3 = '<!doctype html><html><head><meta charset="utf-8"><title>PAGE_THREE</title></head><body><h1>Page3</h1></body></html>';
       const srv = http.createServer((req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(html);
+        if ((req.url || '').startsWith('/page2')) res.end(html2);
+        else if ((req.url || '').startsWith('/page3')) res.end(html3);
+        else res.end(html);
       });
       await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
       const srvPort = srv.address().port;
@@ -361,6 +440,45 @@ async function main() {
         if (!cdpInfo.titles.includes('DONE:CDP_2026_OK')) {
           throw new Error('CDP click/typeText did not update tab title: ' + JSON.stringify(cdpInfo));
         }
+        // Also exercise multi-tab createBrowserTab, getTab({ mention }), setValue, selectText, HTML paste, goto/back/forward/reload & close!
+        const multiJs = [
+          'const bs = await cua.listBrowsers({ emit: false });',
+          'const created = await cua.createBrowserTab(bs[0].id, ' + JSON.stringify('http://127.0.0.1:') + ' + ' + String('srvPort') + ' + "/page2", { emit: false });',
+          'await new Promise(r => setTimeout(r, 450));',
+          'const t2 = await cua.getTab({ mention: "PageTwoMarker" }, { emit: false });',
+          'const ax2 = await t2.getAXState({ emit: false, disableDiffing: true });',
+          'let valIdx = null, richIdx = null, vbtnIdx = null;',
+          'for (const ln of ax2.split(String.fromCharCode(10))) {',
+          '  const tr = ln.trim(); if (!tr.startsWith("[") || !tr.includes("]")) continue;',
+          '  const idx = parseInt(tr.slice(1), 10);',
+          '  if (tr.includes("ValInput")) valIdx = idx;',
+          '  if (tr.includes("RichEditor") || tr.includes("seed")) richIdx = idx;',
+          '  if (tr.includes("VerifyDom")) vbtnIdx = idx;',
+          '}',
+          'await t2.setValue(valIdx, "HelloSelectVal");',
+          'await t2.selectText(valIdx, "Select");',
+          'await t2.click(richIdx);',
+          'await t2.paste("<b id=dom_b>RICH_OK</b>", { format: "html" });',
+          'await t2.click(vbtnIdx);',
+          'await new Promise(r => setTimeout(r, 250));',
+          'const midTitles = (await cua.listTabs({ emit: false })).map(t => t.title);',
+          'await t2.goto(' + JSON.stringify('http://127.0.0.1:') + ' + ' + String('srvPort') + ' + "/page3");',
+          'await new Promise(r => setTimeout(r, 350));',
+          'const p3Titles = (await cua.listTabs({ emit: false })).map(t => t.title);',
+          'await t2.back(); await new Promise(r => setTimeout(r, 300));',
+          'await t2.forward(); await new Promise(r => setTimeout(r, 300));',
+          'await t2.reload(); await new Promise(r => setTimeout(r, 250));',
+          'const countBeforeClose = (await cua.listTabs({ emit: false })).length;',
+          'await t2.close(); await new Promise(r => setTimeout(r, 250));',
+          'const countAfterClose = (await cua.listTabs({ emit: false })).length;',
+          'console.log(JSON.stringify({ midTitles, p3Titles, countBeforeClose, countAfterClose }));'
+        ].join('\n');
+        const rMulti = await mainMcp.evalJs(multiJs.replace(/srvPort/g, String(srvPort)));
+        const mInfo = JSON.parse(rMulti.content[0].text.trim());
+        if (!mInfo.midTitles.includes('DOM:HelloSelectVal|true')) throw new Error('Multi-tab setValue/HTML paste failed: ' + JSON.stringify(mInfo));
+        if (!mInfo.p3Titles.includes('PAGE_THREE')) throw new Error('t2.goto(/page3) failed: ' + JSON.stringify(mInfo));
+        if (mInfo.countAfterClose >= mInfo.countBeforeClose) throw new Error('t2.close() did not decrement tab count: ' + JSON.stringify(mInfo));
+        cdpInfo.multiTab = mInfo;
         return cdpInfo;
       } finally {
         try { srv.close(); } catch (_) {}
@@ -368,7 +486,21 @@ async function main() {
       }
     });
 
-    await step('[8/8] Clean stdio EOF shutdown & zero-residue session/daemon teardown', async () => {
+    await step('[11/12] Invalid-credential fast-fail guardrail & zero-orphan/zero-leak check', async () => {
+      const fakePass = 'WrongPass_' + Date.now();
+      const bad = cp.spawnSync(exe, ['--rdp', 'ensure', '--user', 'dbw_nonexistent_e2e', '--timeout-ms', '8000', '--password-stdin'], { input: fakePass + '\n', encoding: 'utf8', timeout: 15000 });
+      if (bad.status === 0) throw new Error('expected invalid RDP user/pass to fail');
+      const combined = (bad.stdout || '') + (bad.stderr || '');
+      if (combined.includes(fakePass)) throw new Error('failed RDP output leaked password string');
+      if (fs.existsSync('C:\\ProgramData\\DropbearWin\\rdp\\state_dbw_nonexistent_e2e.json')) {
+        throw new Error('failed RDP left orphan state file');
+      }
+      const dCnt = Number(cp.spawnSync('powershell', ['-NoProfile', '-Command', "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'dropbear*' -and $_.CommandLine -like '*--rdp-session-daemon*' }).Count"], { encoding: 'utf8' }).stdout.trim());
+      if (dCnt !== 1) throw new Error('expected exactly 1 active daemon (orphan leaked), got ' + dCnt);
+      return { failedCleanly: true, activeDaemons: dCnt };
+    });
+
+    await step('[12/12] Clean stdio EOF shutdown & zero-residue session/daemon teardown', async () => {
       const exitInfo = await mainMcp.close(3500);
       mainMcp = null;
       runSync(exe, ['--rdp', 'clear-profile']);

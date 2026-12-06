@@ -1116,9 +1116,12 @@ pub fn execute_tab_op(req: &Value) -> Result<Value, String> {
             }
             let text = req.get("text").and_then(|s| s.as_str()).unwrap_or("");
             if op == "paste" && fmt == "html" {
+                let idx_num = req.get("elementIndex").and_then(|v| v.as_u64()).unwrap_or(0);
                 let js = format!(
-                    "(() => {{ const html = {}; if (document.activeElement && document.activeElement.isContentEditable) {{ document.execCommand('insertHTML', false, html); return true; }} return false; }})()",
-                    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+                    "(() => {{ const html = {}; const m = ({} > 0 && window.__dbwCuaTabEls) ? window.__dbwCuaTabEls[{}] : null; const el = (m && m.el) ? m.el : document.activeElement; if (el && el.isContentEditable) {{ el.focus(); const before = el.innerHTML; if (!document.execCommand('insertHTML', false, html) || el.innerHTML === before) {{ el.insertAdjacentHTML('beforeend', html); el.dispatchEvent(new Event('input', {{bubbles:true}})); }} return true; }} return false; }})()",
+                    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
+                    idx_num,
+                    idx_num
                 );
                 let r = cdp.call("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }))?;
                 if r.pointer("/result/value").and_then(|b| b.as_bool()) != Some(true) {

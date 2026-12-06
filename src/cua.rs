@@ -479,6 +479,17 @@ pub fn cli_tokens_to_request(tokens: &[String]) -> Result<Value, String> {
     while i < tokens.len() {
         match tokens[i].as_str() {
             "-h" | "--help" => return Err(usage_text().to_string()),
+            "--session" | "--session-id" => {
+                i += 1;
+                let v = tokens.get(i).ok_or("missing value for --session")?;
+                let sid: u64 = v.parse().map_err(|_| format!("invalid --session '{}'", v))?;
+                req.insert("sessionId".into(), json!(sid));
+            }
+            "--user" => {
+                i += 1;
+                let v = tokens.get(i).ok_or("missing value for --user")?;
+                req.insert("user".into(), json!(v));
+            }
             "--hwnd" => {
                 i += 1;
                 let v = tokens.get(i).ok_or("missing --hwnd")?;
@@ -2073,6 +2084,17 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn test_cua_cli_post_action_session_and_user_flags() {
+        let t1: Vec<String> = ["cua", "windows", "--session", "5"].iter().map(|s| s.to_string()).collect();
+        let r1 = cli_tokens_to_request(&t1).unwrap();
+        assert_eq!(r1["action"], "windows");
+        assert_eq!(r1["sessionId"], 5);
+        let t2: Vec<String> = ["cua", "windows", "--user", "zcode"].iter().map(|s| s.to_string()).collect();
+        let r2 = cli_tokens_to_request(&t2).unwrap();
+        assert_eq!(r2["user"], "zcode");
+    }
+
     fn test_resolve_windows_app_launch_splits_cmdline_args() {
         let (p1, a1, h1) = resolve_windows_app_launch("notepad.exe C:/Windows/Temp/note.txt").unwrap();
         assert_eq!(p1, "notepad.exe");

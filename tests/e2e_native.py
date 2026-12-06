@@ -442,6 +442,19 @@ def check_cua_mcp(exe, version):
     assert "cua_err_msg_preserved_99" in err_txt, err_txt
 
 
+
+def check_repl_hoisting_contracts(exe, version):
+    _, t_multi, t_destr, t_read = rpc_batch(exe, "--cua-mcp", version, [
+        ("tools/list", {}),
+        tool_call("js", code="let alpha = [10, 20], beta, gamma = 3; beta = 7;"),
+        tool_call("js", code="const { k1, nested: [k2 = 99, ...krest] } = { k1: 'ok', nested: [42, 8, 9] };"),
+        tool_call("js", code="console.log(JSON.stringify({ sum: alpha[0] + alpha[1] + beta + gamma, k1, k2, krest }));"),
+    ])
+    assert not t_multi.get("isError") and not t_destr.get("isError")
+    hoisted = json.loads(tool_text(t_read).splitlines()[0])
+    assert hoisted == {"sum": 40, "k1": "ok", "k2": 42, "krest": [8, 9]}, hoisted
+
+
 def main(artifact):
     if os.name != "nt":
         raise SystemExit("Run this test with Windows Python.")
@@ -494,6 +507,7 @@ def main(artifact):
                         ("Probe, rdp.exe shim & dropbear_rdp readonly contracts", lambda: check_probe_and_rdp_readonly(ssh, exe, version, root)),
                         ("Sandboxed Win32 DPAPI vault roundtrip & zero-plaintext check", lambda: check_dpapi_vault_sandboxed(exe, root)),
                         ("Native --cua-mcp @oai/sky & @oai/cua SDK contracts (no GUI)", lambda: check_cua_mcp(exe, version)),
+                        ("Persistent REPL multi-declarator & destructuring hoisting", lambda: check_repl_hoisting_contracts(exe, version)),
                     ]
                     for name, check in checks:
                         print(f"  {name}: ", end="", flush=True)

@@ -1011,8 +1011,12 @@ const BOOTSTRAP_JS: &str = r#"
         else if (Array.isArray(target) && target.length === 2) { req.x = target[0]; req.y = target[1]; }
         _cuaCall(req);
       },
-      async paste(elementIndex, text, opts) {
-        _cuaCall({ action: 'tabOp', op: 'paste', tabId: tid, browserId: bid, elementIndex, text: String(text), format: (opts && opts.format) || 'text' });
+      async paste(a, b, c) {
+        const hasIdx = typeof a === 'number';
+        const elementIndex = hasIdx ? a : undefined;
+        const text = hasIdx ? String(b ?? '') : String(a ?? '');
+        const opts = hasIdx ? c : b;
+        _cuaCall({ action: 'tabOp', op: 'paste', tabId: tid, browserId: bid, elementIndex, text, format: (opts && opts.format) || 'text' });
       },
       async pressKey(elementIndex, key) {
         _cuaCall({ action: 'tabOp', op: 'pressKey', tabId: tid, browserId: bid, elementIndex, key: String(key) });
@@ -2005,10 +2009,202 @@ fn is_ident_start(b: u8) -> bool { b.is_ascii_alphabetic() || b == b'_' || b == 
 fn is_ident_cont(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80 }
 #[allow(dead_code)]
 pub fn wrap_persistent_repl_async(code: &str) -> String { rewrite_repl_code_candidates(code).0 }
+fn skip_js_string_or_comment(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i >= len { return None; }
+    let b = bytes[i];
+    if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        i += 2;
+        while i < len && bytes[i] != b'\n' { i += 1; }
+        return Some(i);
+    }
+    if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        i += 2;
+        while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+        return Some((i + 2).min(len));
+    }
+    if b == 0x27 || b == 0x22 || b == 0x60 {
+        let q = b;
+        i += 1;
+        while i < len {
+            if bytes[i] == b'\\' { i = (i + 2).min(len); continue; }
+            if bytes[i] == q { return Some(i + 1); }
+            i += 1;
+        }
+        return Some(len);
+    }
+    None
+}
+
+fn split_top_level_js(s: &str, sep: u8) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth: i32 = 0;
+    while i < len {
+        if let Some(next) = skip_js_string_or_comment(bytes, i) { i = next; continue; }
+        let b = bytes[i];
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            _ if b == sep && depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn split_first_top_level_assign(s: &str) -> (&str, Option<&str>) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth: i32 = 0;
+    while i < len {
+        if let Some(next) = skip_js_string_or_comment(bytes, i) { i = next; continue; }
+        let b = bytes[i];
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = if i + 1 < len { bytes[i + 1] } else { 0 };
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' && next != b'>' {
+                    return (&s[..i], Some(&s[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (s, None)
+}
+
+fn is_plain_js_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_cont(c))
+}
+
+fn collect_destructure_idents(pat: &str, out: &mut Vec<String>) {
+    let (lhs_raw, _) = split_first_top_level_assign(pat.trim());
+    let lhs = lhs_raw.trim().strip_prefix("...").unwrap_or(lhs_raw.trim()).trim();
+    if lhs.is_empty() { return; }
+    if is_plain_js_ident(lhs) {
+        if !out.iter().any(|x| x == lhs) { out.push(lhs.to_string()); }
+        return;
+    }
+    if lhs.starts_with('{') && lhs.ends_with('}') {
+        let inner = &lhs[1..lhs.len() - 1];
+        for prop in split_top_level_js(inner, b',') {
+            let pt = prop.trim();
+            if pt.is_empty() { continue; }
+            if let Some(rest) = pt.strip_prefix("...") {
+                collect_destructure_idents(rest, out);
+                continue;
+            }
+            let cols = split_top_level_js(pt, b':');
+            if cols.len() >= 2 {
+                let rhs_pat = pt[cols[0].len() + 1..].trim();
+                collect_destructure_idents(rhs_pat, out);
+            } else {
+                collect_destructure_idents(pt, out);
+            }
+        }
+    } else if lhs.starts_with('[') && lhs.ends_with(']') {
+        let inner = &lhs[1..lhs.len() - 1];
+        for elem in split_top_level_js(inner, b',') {
+            let et = elem.trim();
+            if !et.is_empty() {
+                collect_destructure_idents(et, out);
+            }
+        }
+    }
+}
+
+fn try_rewrite_top_level_decl(code: &str, start: usize, kw_len: usize) -> Option<(usize, String)> {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let after_kw = start + kw_len;
+    if after_kw >= len || !bytes[after_kw].is_ascii_whitespace() { return None; }
+    let mut p = after_kw;
+    while p < len && bytes[p].is_ascii_whitespace() { p += 1; }
+    if p >= len || (!is_ident_start(bytes[p]) && bytes[p] != b'{' && bytes[p] != b'[') { return None; }
+
+    let body_start = p;
+    let mut j = p;
+    let mut sub_depth: i32 = 0;
+    let mut last_sig: u8 = 0;
+    while j < len {
+        if let Some(next) = skip_js_string_or_comment(bytes, j) { last_sig = b'"'; j = next; continue; }
+        let b = bytes[j];
+        if sub_depth == 0 && b == b';' { break; }
+        if sub_depth == 0 && b == b'\n' {
+            let line_continues = matches!(last_sig, b',' | b'=' | b'+' | b'-' | b'*' | b'|' | b'&' | b'?' | b':');
+            if !line_continues {
+                let mut k = j + 1;
+                while k < len && matches!(bytes[k], b' ' | b'\t' | b'\r') { k += 1; }
+                if k >= len || !matches!(bytes[k], b'.' | b'?' | b':' | b'|' | b'&' | b'+' | b'-' | b'*' | b'=' | b',') {
+                    break;
+                }
+            }
+        }
+        match b {
+            b'(' | b'[' | b'{' => { sub_depth += 1; last_sig = b; }
+            b')' | b']' | b'}' => { sub_depth = (sub_depth - 1).max(0); last_sig = b; }
+            _ if !b.is_ascii_whitespace() => { last_sig = b; }
+            _ => {}
+        }
+        j += 1;
+    }
+    let decl_slice = code[body_start..j].trim();
+    if decl_slice.is_empty() { return None; }
+    let items = split_top_level_js(decl_slice, b',');
+    let all_plain = items.iter().all(|it| {
+        let (lhs, _) = split_first_top_level_assign(it.trim());
+        is_plain_js_ident(lhs.trim())
+    });
+    if all_plain {
+        if items.len() == 1 {
+            let (lhs, rhs_opt) = split_first_top_level_assign(items[0].trim());
+            let id = lhs.trim();
+            let rep = match rhs_opt {
+                Some(rhs) => format!("globalThis.{} = {}", id, rhs.trim()),
+                None => format!("globalThis.{} = undefined", id),
+            };
+            return Some((j, rep));
+        }
+        let mut assigns = Vec::with_capacity(items.len());
+        for it in items {
+            let (lhs, rhs_opt) = split_first_top_level_assign(it.trim());
+            let id = lhs.trim();
+            match rhs_opt {
+                Some(rhs) => assigns.push(format!("globalThis.{} = {}", id, rhs.trim())),
+                None => assigns.push(format!("globalThis.{} = undefined", id)),
+            }
+        }
+        return Some((j, format!("({})", assigns.join(", "))));
+    }
+
+    let mut bound = Vec::new();
+    for it in items {
+        collect_destructure_idents(it, &mut bound);
+    }
+    if bound.is_empty() { return None; }
+    let hoist: Vec<String> = bound.iter().map(|id| format!("globalThis.{0} = {0}", id)).collect();
+    let end_with_semi = if j < len && bytes[j] == b';' { j + 1 } else { j };
+    Some((end_with_semi, format!("{}; {};", code[start..j].trim_end(), hoist.join("; "))))
+}
+
 pub fn rewrite_repl_code_candidates(code: &str) -> (String, Option<String>) {
     let bytes = code.as_bytes();
     let len = bytes.len();
-    let mut edits: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut stmt_starts: Vec<usize> = Vec::new();
     let mut i = 0usize;
     let mut depth: i32 = 0;
@@ -2039,25 +2235,23 @@ pub fn rewrite_repl_code_candidates(code: &str) -> (String, Option<String>) {
                 || rest_kw.starts_with("catch ") || rest_kw.starts_with("catch(") || rest_kw.starts_with("finally ") || rest_kw.starts_with("finally{");
             if !is_else_or_catch { stmt_starts.push(i); }
             at_stmt_start = false;
+            let mut handled_decl = false;
             for kw in ["const", "let", "var"] {
                 if code[i..].starts_with(kw) {
-                    let after_kw = i + kw.len();
-                    if after_kw < len && bytes[after_kw].is_ascii_whitespace() {
-                        let mut p = after_kw;
-                        while p < len && bytes[p].is_ascii_whitespace() { p += 1; }
-                        if p < len && is_ident_start(bytes[p]) {
-                            let id_start = p;
-                            while p < len && is_ident_cont(bytes[p]) { p += 1; }
-                            let id_end = p;
-                            while p < len && bytes[p].is_ascii_whitespace() { p += 1; }
-                            if id_end > id_start && p < len && bytes[p] == b'=' && (p + 1 >= len || bytes[p + 1] != b'=') {
-                                edits.push((i, id_start, "globalThis."));
-                            }
+                    if let Some((end_idx, rep)) = try_rewrite_top_level_decl(code, i, kw.len()) {
+                        edits.push((i, end_idx, rep));
+                        i = end_idx;
+                        if i < len && bytes[i] == b';' {
+                            at_stmt_start = true;
+                            prev_can_start_regex = true;
+                            i += 1;
                         }
+                        handled_decl = true;
                     }
                     break;
                 }
             }
+            if handled_decl { continue; }
         }
         if b == 0x27 || b == 0x22 || b == 0x60 {
             let quote = b; i += 1;
@@ -2090,10 +2284,11 @@ pub fn rewrite_repl_code_candidates(code: &str) -> (String, Option<String>) {
         }
     }
     let orig_last_start = stmt_starts.last().copied();
-    let mut rewritten = String::with_capacity(code.len() + edits.len() * 8);
+    let mut rewritten = String::with_capacity(code.len() + edits.len() * 16);
     let mut cursor = 0usize;
     let mut mapped_last_start: Option<usize> = None;
-    for &(s, e, rep) in &edits {
+    for (s, e, rep) in &edits {
+        let s = *s; let e = *e;
         if let Some(ls) = orig_last_start { if mapped_last_start.is_none() && ls <= s { mapped_last_start = Some(rewritten.len() + (ls - cursor)); } }
         rewritten.push_str(&code[cursor..s]);
         if orig_last_start == Some(s) { mapped_last_start = Some(rewritten.len()); }
@@ -2638,6 +2833,10 @@ mod tests {
         assert_eq!(t1.content, vec![ReplContentBlock::Text("42".to_string())]);
 
         let t2 = eval_on_repl_context(&ctx, &out_b, &err_b, "counter += 8; counter").unwrap();
+        eval_on_repl_context(&ctx, &out_b, &err_b, "let mA = [1, 2], mB, mC = 9; mB = 5;").unwrap();
+        eval_on_repl_context(&ctx, &out_b, &err_b, "const { dx, dy: [dz = 7, ...drest] } = { dx: 10, dy: [20, 30, 40] };").unwrap();
+        let t_hoist = eval_on_repl_context(&ctx, &out_b, &err_b, "JSON.stringify([mA.length, mB, mC, dx, dz, drest])").unwrap();
+        assert_eq!(t_hoist.value.as_deref(), Some("[2,5,9,10,20,[30,40]]")); // Multi-declarator let/var
         assert_eq!(t2.content, vec![ReplContentBlock::Text("48".to_string())]);
 
         let t_help = eval_on_repl_context(&ctx, &out_b, &err_b, "await cua.help()").unwrap();

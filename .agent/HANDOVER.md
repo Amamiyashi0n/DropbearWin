@@ -215,3 +215,16 @@
 - **构建、双机热升级与双层全绿实证**：
   - 宿主机单测 **69/69 通过**，本地 `tests/e2e_native.py` **11/11 通过**，`192.168.30.110` 真机 `tests/e2e_cua_rdp_live.js` **8/8 一次全绿通过**（总耗时约 `22s`，收尾 `rdpDaemons = 0`、`overlayDaemons = 0`，`Session 2` 与 `Session 5` 原样未动）。
   - 全架构产物：`dropbear-win-x64.exe`（`12,398,592 B`，SHA-256 `7DA911C33FA227833E8F265050871801D4249796BCBDBF722FA0D8955AB4403C`）、`dropbear-win-x86.exe`（`12,128,768 B`，SHA-256 `234E3FAC0758FEDAD2B54DAAD7FFBD0AB6D9EC70586920CB6A0A454272402F3E`）；`144` 运行于 `g47`（PID `28552`），`110` 运行于 `g35`（PID `28892`）。
+
+## 十五、M14 深水区全表面端到端扩充（12+12 项）与三项语法/交互一致性修复（`v2026.99.4`，2026-12-06）
+
+- **端到端覆盖纵深推进（`12` 项本地契约 + `12` 项真机全表面交互）**：
+  - `tests/e2e_native.py` 扩充至 **12/12**：新增持久 REPL 跨轮次并列声明（`let a = [10, 20], b, c = 3`）与嵌套对象/数组解构（`const { k1, nested: [k2 = 99, ...krest] } = ...`）提升回归。
+  - `tests/e2e_cua_rdp_live.js` 扩充至 **12/12**：在原有 8 项基础上深入覆盖 ⑦UIAutomation 按 `elementIndex` 执行 `setValue`/`scroll` 及 Win32 剪贴板 `CF_HTML` v0.9（`Version:0.9` 字节偏移）与 Markdown 双格式实证、⑧CUA 视觉浮层（`Cua is using your computer · Esc to cancel`）渲染及主 `--mcp` `dropbear_session_screenshot(include_overlay: false vs true)` 实拍差分校验、⑨主 `--mcp`（`dropbear_cua` / `dropbear_rdp` / `dropbear_cua_repl`）与 `rdp.cmd` / `cua.cmd` 垫片跨会话联调、⑩Chrome CDP 多标签页创建（`createBrowserTab`）、`getTab({ mention })`、`setValue`、`selectText`、`contenteditable` 富文本 HTML 粘贴、历史导航（`goto/back/forward/reload`）与 `tab.close()` 计数递减校验、⑪错误凭据 `513ms` 快速失败与零明文泄漏/零孤儿守护进程安全护栏校验。
+- **深水区实测捕获并根治的三项真实缺陷**：
+  - **持久 REPL 并列声明与解构变量跨轮提升（`src/qjs.rs`）**：重写 `try_rewrite_top_level_decl` 词法扫描器，完整支持顶层逗号并列声明、无初值 `let/var` 及任意嵌套对象/数组/剩余元素解构自动挂载至 `globalThis`。
+  - **CLI 动作后置会话参数兼容（`src/cua.rs`）**：`cli_tokens_to_request` 支持在 `<action>` 前后任意位置传入 `--session / --session-id` 与 `--user`（如 `cua windows --session 2`）。
+  - **浏览器标签页 `tab.paste` 双签名兼容与失焦富文本注入（`src/qjs.rs` / `src/cua_cdp.rs`）**：兼容 `tab.paste(text, opts)` 两参调用与 `tab.paste(idx, text, opts)` 三参调用，并在无头/失焦会话下当 `execCommand("insertHTML")` 未生效时自动回退至 `insertAdjacentHTML + input 事件`。
+- **构建、双机热升级与全绿终验**：
+  - 宿主机单测 **70/70 通过**，本地 `tests/e2e_native.py` **12/12 通过**，`192.168.30.110` 真机 `tests/e2e_cua_rdp_live.js` **12/12 一次全绿通过**（收尾零守护进程残留，`Session 2` 与 `Session 5` 零扰动）。
+  - 全架构产物：`dropbear-win-x64.exe`（`12,407,808 B`，SHA-256 `A6C6E3847F3F910013C6B422C4B1EED9C55D595277A0267F39D669AA138AB1B0`）、`dropbear-win-x86.exe`（`12,137,472 B`，SHA-256 `D0A6722AF5E6D3894898E44167932DA2F9B6F5ED73E3591D8376FFC7F5085A16`）；`144` 运行于 `g50`（PID `30864`），`110` 运行于 `g38`（PID `27644`）。
