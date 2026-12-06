@@ -163,3 +163,17 @@
   - 宿主机单测 **65/65 通过**，`tests/e2e_native.py` **9/9 通过**；`dist/` 产物：`dropbear-win-x64.exe`（`8,009,728 B`，SHA-256 `D1FBE862AB509C255F5BDD7A84683A9717A0121F2728F7968880DC40E4E70705`）、`dropbear-win-x86.exe`（`7,985,152 B`，SHA-256 `921106B6E2BF3472A7DBC4C3F9FF513475B353EA0CADD3A4FA5B7DD4E0F2DFAF`）。
   - 清理 `144` 与 `110` 安装目录残留 `{` 及旧 `.prev.*` 文件；在双机 `.codex/config.toml` 中禁用重复的 `unified-computer-use@openai-bundled` 并移除重复 `[mcp_servers.cua_repl]` 块，统一收敛至单一 `[mcp_servers.node_repl]`（`dropbear-win-x64.exe --cua-mcp`）；同步全部 `SKILL.md`（SHA-256 `b1a8364b669669e5fd27321012682bfe178729ce97b9931174e97e45c76247e5`）。
   - `144` 热升级至 `g36`（PID `24328`），`110` 热升级至 `g25`（PID `8932`）；在 `110` `Session 2`（`zcode`）实机验证首轮零废话输出、`cua.setTarget(2)`、`{ emit: false }` 静默 JPEG、`paste({ format: "html" })`、`click` 修饰键长按、元素索引 `scroll`、`drag` 与 `close` 全部成功，残留 `mspaint = 0`、`overlay_daemon = 0`。
+
+## 十一、M10 内置无头本地回环 RDP 登录与桌面保活模块（`v2026.99.0`，2026-12-06）
+
+- **架构定位与零解码协议实现（`src/rdp.rs`）**：
+  - 解决目标主机重启或注销后无交互式 WTS 桌面会话（`Session >= 1`）导致 CUA 无法运行的问题：基于 `ironrdp-connector` + `ironrdp-tokio` + `ironrdp-tls`（Windows 原生 `schannel` `native-tls`，仅链接系统标准 DLL，不引入图形编解码、剪贴板或音频虚拟通道）实现严格面向 `127.0.0.1` 的内置无头 RDP 客户端。
+  - 完整处理冷启动首次登录的 `ServerDeactivateAll` 二次重激活序列；FastPath 画面帧零解码直接丢弃；CUA 执行期间保持 `AllowDisplayUpdates` 激活 `WinSta0\Default` 硬件输入汇，`turn_ended` 自动发送 `SuppressOutputPdu`（`suppress_output = true`）将空闲 DWM 编码 CPU 降至 `0%`。
+  - 独立脱离守护进程 `--rdp-session-daemon`（跨 `--hot-upgrade` 与 SSH 断连存活）：密码仅经匿名 `stdin` 管道一次性传入并立即 `write_volatile` 清零内存，`C:\ProgramData\DropbearWin\rdp\` 状态文件零密码留存；内置物理 Console 防误踢保护（检测到物理控制台存在其他活跃用户时默认拒绝抢占，除非显式传 `--force` / `force: true`）。
+- **对外接口收敛**：
+  - CLI / SSH 内建命令：`rdp ensure --user <u> [--password-stdin | RDP_PASS] [--domain <d>] [--port <p>] [--size WxH] [--once] [--force]`、`rdp status`、`rdp suppress`、`rdp resume`、`rdp disconnect`。
+  - JS / CUA 联动：`await cua.ensureSession({ user, password?, domain?, width?, height?, once?, force? })`（同步挂载 `sky.ensure_session`）登录或复用后自动执行 `cua.setTarget(session_id)`；MCP 新增 `dropbear_rdp`。
+- **构建、双机热升级与真机零会话冷启动验证**：
+  - 宿主机单测 **66/66 通过**，双架构交叉编译零警告，Windows 原生 `tests/e2e_native.py` **9/9 通过**；`dist/dropbear-win-x64.exe`（`12,368,384 B`，SHA-256 `B165280EE921AAEAAE2F380C4B6D326642DA58FAA47FCA1344EBB7EFCD1A6F49`）、`dist/dropbear-win-x86.exe`（`12,095,488 B`，SHA-256 `F7441916A3F063FE257F60D3F6DE57C260CF307E2F801954CFD106274BC4CE38`）。
+  - `144` 热升级至 `g38`（PID `7456`）并实证物理 Console 防误踢拦截（保护 `Session 1` `Amamiya`）；`110` 热升级至 `g27`（PID `23992`）。
+  - 在 `110` 对零登录状态的 `yunchuan` 账号实测 `cua.ensureSession`：成功通过 `127.0.0.1:3389` NLA 冷启动拉起全新 `1600×900` 交互式桌面会话（`created: true`、`state: "Active"`），完成 `mspaint.exe` 启动、截图、拖拽与关闭，验证 `turn_ended` 自动切换 `suppressAfterTurn: true` 且状态文件零密码字段，最后执行 `disconnect` + `logoff` 完整回收测试会话（`daemonCnt = 0`，`Session 2` 与 `Session 5` 原样未动）。

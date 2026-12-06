@@ -136,6 +136,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         m.insert("hot_upgrade".to_string(), Value::Bool(true));
         m.insert("session_screenshot".to_string(), Value::Bool(true));
         m.insert("cua".to_string(), Value::Bool(true));
+        m.insert("rdp_bootstrap".to_string(), Value::Bool(true));
         m.insert("cua_overlay".to_string(), Value::Bool(true));
         m.insert("cua_repl_mcp".to_string(), Value::Bool(true));
         m.insert("cua_actions".to_string(), json!(["sessions", "state", "apps", "windows", "ax", "ax-shot", "focus", "maximize", "minimize", "restore", "close", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs"]));
@@ -179,7 +180,7 @@ Discover: `__dropbear_win_probe__`, `__dropbear_win_manifest__`, `__dropbear_win
    - MCP options: `module`, `script`, `std`, `include`, `env`, `memory_limit`, `stack_size`. See `tools/list` or `qjs --help`.\n\
 2. **Tier 2: `wsl-bridge` / `dropbear_wsl`** — Linux/POSIX tooling (`git`, `cargo`, pipelines). Check `wsl-bridge status`.\n\
 3. **Tier 3: `dropbear_exec` / Windows shell** — Windows-only COM/WMI/SCM and shell commands.\n\
-Built-ins & shims: `runas-user`, `bg`, `cua`, `screenshot` (`--format jpeg --include-overlay`), `--mcp`, `--cua-mcp`, `scp -z`.\n",
+Built-ins & shims: `runas-user`, `bg`, `rdp`, `cua`, `screenshot` (`--format jpeg --include-overlay`), `--mcp`, `--cua-mcp`, `scp -z`.\n",
         ver = SERVER_VERSION,
         ssh_user = ssh_user,
         win_user = sec.windows_user,

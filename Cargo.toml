@@ -1,6 +1,6 @@
 [package]
 name = "dropbear-win"
-version = "2026.98.0"
+version = "2026.99.0"
 edition = "2021"
 description = "DropbearWin — Native Windows SSH2/SFTP/SCP server with embedded QuickJS-NG, wsl-bridge, cross-session CUA + cua_repl MCP, and in-binary Skills"
 
@@ -23,6 +23,11 @@ flate2 = "1"
 rquickjs = { version = "0.15", features = ["loader"] }
 
 [target.'cfg(windows)'.dependencies]
+ironrdp-core = "0.3"
+ironrdp-pdu = "0.11"
+ironrdp-connector = "0.12"
+ironrdp-tokio = "0.12"
+ironrdp-tls = { version = "0.3", default-features = false, features = ["native-tls"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

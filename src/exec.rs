@@ -600,6 +600,20 @@ pub async fn run_exec(
         return;
     }
 
+    // 1a-rdp. Built-in headless loopback RDP session bootstrap
+    if crate::rdp::is_rdp_command(cand_str) {
+        let cmd_owned = builtin_cand.clone();
+        let res = tokio::task::spawn_blocking(move || crate::rdp::run_rdp_command_line(&cmd_owned))
+            .await
+            .unwrap_or_else(|_| crate::win_runas::RunasOutput {
+                stdout: Vec::new(),
+                stderr: b"rdp: worker panicked\n".to_vec(),
+                exit_code: 1,
+            });
+        send_builtin_output(channel_id, &handle, res.stdout, res.stderr, res.exit_code, builtin_redir).await;
+        return;
+    }
+
     // 1a-0. Built-in cua command (native cross-session desktop automation)
     if crate::cua::is_cua_command(cand_str) {
         let cmd_owned = builtin_cand.clone();

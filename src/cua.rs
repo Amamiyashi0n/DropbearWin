@@ -1414,6 +1414,7 @@ mod imp {
             }
         }
         let sid = current_session_id();
+        if !req.get("action").and_then(|v| v.as_str()).map(|a| a.contains("turn")).unwrap_or(false) { crate::rdp::notify_cua_activity(sid, true); }
         let action = req
             .get("action")
             .and_then(|v| v.as_str())
@@ -1859,6 +1860,7 @@ mod imp {
             "overlay" => {
                 if req.get("stop") == Some(&Value::Bool(true)) {
                     crate::cua_overlay::client::notify_stop(sid);
+                crate::rdp::notify_cua_activity(sid, false);
                 } else {
                     crate::cua_overlay::client::ensure_overlay(sid, hwnd_opt, req.get("title").and_then(|v| v.as_str()))?;
                 }
@@ -1866,6 +1868,7 @@ mod imp {
             }
             "turn-ended" | "turn_ended" | "end_turn" => {
                 crate::cua_overlay::client::notify_stop(sid);
+                crate::rdp::notify_cua_activity(sid, false);
                 Ok(json!({ "ok": true, "session_id": sid, "action": "turn_ended" }))
             }
             other => Err(format!("unknown cua action '{}'", other)),
@@ -1888,6 +1891,17 @@ mod imp {
                 "session_id": s.session_id, "domain": s.domain, "username": s.username, "state": s.state
             })).collect();
             return Ok(json!({ "ok": true, "sessions": arr }));
+        }
+        if matches!(action.to_ascii_lowercase().as_str(), "ensure_session" | "ensuresession" | "rdp_ensure" | "rdp") {
+            let mut sub = req.clone();
+            if let Some(obj) = sub.as_object_mut() {
+                if let Some(ra) = obj.remove("rdpAction") {
+                    obj.insert("action".to_string(), ra);
+                } else {
+                    obj.insert("action".to_string(), json!("ensure"));
+                }
+            }
+            return crate::rdp::dispatch_rdp_value(&sub);
         }
         if action.eq_ignore_ascii_case("launch") || action.eq_ignore_ascii_case("launch_app") {
             let raw_app = req.get("app").and_then(|v| v.as_str()).ok_or("missing app to launch")?;

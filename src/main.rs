@@ -11,6 +11,7 @@ mod mcp;
 mod qjs;
 mod qjs_io;
 mod qjs_net;
+mod rdp;
 mod scp;
 mod screenshot;
 mod server;
@@ -48,6 +49,8 @@ Options:\n\
   --cua-mcp [--session <id>]     Run dedicated cua_repl stdio MCP server (js / js_reset / js_add_node_module_dir / turn_ended)
   --cua-overlay-daemon           Run per-session pixel-exact CUA visual overlay daemon\n\
   --cua-repl <code>              Evaluate JS once in persistent CUA REPL\n\
+  --rdp <ensure|status|...>      Headless loopback RDP desktop login & session keepalive
+\
   --cua <action> [opts]          Native cross-session desktop automation (windows/focus/click/drag/scroll/type/key/launch)\n\
   --session-screenshot [opts]    Capture PNG or compact Baseline JPEG screenshot of target WTS session\n\
   --runas-user [opts] <cmd...>   Run command silently as logged-on WTS desktop user (--list / --active / --session)\n\
@@ -75,7 +78,7 @@ fn invoked_shim_stem() -> Option<String> {
     let lower = base.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     match stem {
-        "runas-user" | "bg" | "qjs" | "cua" | "cua-repl" | "screenshot" | "session-screenshot" => {
+        "runas-user" | "bg" | "qjs" | "cua" | "rdp" | "cua-repl" | "screenshot" | "session-screenshot" => {
             Some(stem.to_string())
         }
         _ => None,
@@ -90,6 +93,7 @@ fn main() {
             "bg" => win_runas::run_bg_cli_entry(&args, 1),
             "qjs" => qjs::run_qjs_cli(&args),
             "cua" => cua::run_cua_cli(&args),
+            "rdp" => rdp::run_rdp_cli(&args),
             "cua-repl" => mcp::run_cua_mcp_cli(&args),
             "screenshot" | "session-screenshot" => screenshot::run_screenshot_cli(&args),
             _ => 2,
@@ -140,6 +144,12 @@ fn main() {
             "--cua-overlay-daemon" => {
                 let code = cua_overlay::run_overlay_daemon_cli();
                 process::exit(code);
+            }
+            "--rdp-session-daemon" => {
+                process::exit(rdp::run_rdp_daemon_cli());
+            }
+            "--rdp" | "rdp" => {
+                process::exit(rdp::run_rdp_cli(&args[i + 1..]));
             }
             "--cua" => {
                 let code = cua::run_cua_cli(&args[i + 1..]);

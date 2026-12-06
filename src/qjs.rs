@@ -769,7 +769,7 @@ const BOOTSTRAP_JS: &str = r#"
   function _buildHelpText() {
     return [
       '## DropbearWin CUA / @oai/sky Quick Reference',
-      '- Target WTS session: `await cua.sessions()`, `cua.target()`, `cua.setTarget(sessionId | username | { session?, user? } | null)`.',
+      '- Target WTS session: `await cua.sessions()`, `cua.target()`, `cua.setTarget(...)`, `await cua.ensureSession({ user, password?, domain?, width?, height?, once?, force? })`.',
       '- Windows (`cua` & `@oai/sky`): `await cua.launchApp(app)`, `await cua.listWindows()`, `await cua.getApp(name | { windowId })`, `app.{getAXState,getScreenshot,getAXStateAndScreenshot,click,drag,scroll,paste,pressKey,typeText,setValue,performSecondaryAction,focus,maximize,minimize,restore,close}` (`{ emit: false }` suppresses MCP output; `format: "jpeg"|"png"`).',
       '- Browser (`CDP`): `await cua.listBrowsers()`, `await cua.listTabs()`, `await cua.createBrowserTab(id, url?)`, `await cua.getTab(id | { url } | { mention })`.',
     ].join('\n');
@@ -1080,6 +1080,17 @@ const BOOTSTRAP_JS: &str = r#"
     launchApp: _launchAndBindApp,
     target() { return { sessionId: (globalThis.__cuaTarget && globalThis.__cuaTarget.sessionId) ?? null, user: (globalThis.__cuaTarget && globalThis.__cuaTarget.user) ?? null }; },
     setTarget: _setCuaTarget,
+    async ensureSession(opts) {
+      if (!opts || typeof opts !== 'object') throw new Error('cua.ensureSession requires { user, password?, ... }');
+      const res = _cuaCall(Object.assign({}, opts, { action: 'ensure_session' }));
+      if (res && typeof res.session_id === 'number') _setCuaTarget(res.session_id);
+      return res;
+    },
+    async rdp(opts) {
+      const act = (opts && opts.action) ? String(opts.action) : 'status';
+      if (act === 'ensure') return await cuaObj.ensureSession(opts);
+      return _cuaCall(Object.assign({}, opts, { action: 'rdp', rdpAction: act }));
+    },
     async sessions(opts) {
       const list = (_cuaCall({ action: 'sessions' })).sessions || [];
       if (opts && opts.emit === true) _pushTextBlock(JSON.stringify(list, null, 2), true);
@@ -1180,6 +1191,7 @@ const BOOTSTRAP_JS: &str = r#"
     sessions: cuaObj.sessions,
     get_target: cuaObj.target,
     set_target: cuaObj.setTarget,
+    ensure_session: cuaObj.ensureSession,
     async list_windows() { return ((_cuaCall({ action: 'listWindows' })).windows || []).map(_toSkyWin); },
     async get_window(input) {
       const id = _skyWinId(input);
@@ -2639,6 +2651,7 @@ mod tests {
             const calls = [];
             globalThis.__cuaTransportOverride = (req) => {
                 calls.push(req);
+                if (req.action === 'ensure_session') { return { ok: true, created: true, session_id: 9, user: req.user, state: 'Active' }; }
                 if (req.action === 'sessions') {
                     return { ok: true, sessions: [{ session_id: 2, username: 'zcode', state: 'Active' }] };
                 }
@@ -2688,7 +2701,7 @@ mod tests {
             await app.paste("<b>x</b>", { format: "html" });
             await app.click(1, { key: "ctrl", durationMs: 60 });
             const tab = await cua.getTab({ url: "docs/b" }, { emit: false });
-            cua.setTarget(null);
+            const ens = await cua.ensureSession({ user: 'yunchuan', password: 'pw' }); const ensSid = cua.target().sessionId; cua.setTarget(null);
 
             nodeRepl.write("checks=" + [
                 sessList.length === 1 && sessList[0].session_id === 2,
@@ -2700,7 +2713,7 @@ mod tests {
                 calls.some(c => c.action === 'scroll' && c.elementIndex === 1 && c.pixels === 180),
                 calls.some(c => c.action === 'paste' && c.format === 'html'),
                 calls.some(c => c.action === 'click' && c.elementIndex === 1 && c.key === 'ctrl' && c.durationMs === 60),
-                tab.id === '9222:t2' && cua.target().sessionId === null,
+                tab.id === '9222:t2' && ens.created === true && ensSid === 9 && cua.target().sessionId === null,
                 typeof nodeRepl.env === 'object' && Object.isFrozen(nodeRepl.env)
             ].join(','));
 

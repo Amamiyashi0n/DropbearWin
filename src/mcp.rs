@@ -234,6 +234,26 @@ fn tools_schema() -> Value {
             }
         },
         {
+            "name": "dropbear_rdp",
+            "description": "Headless loopback RDP desktop login & session keepalive (127.0.0.1). Ensures an interactive WTS desktop session exists when no user is logged on, or queries/disconnects the managed loopback session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["ensure", "status", "suppress", "resume", "disconnect"], "default": "ensure" },
+                    "user": { "type": "string" },
+                    "password": { "type": "string" },
+                    "domain": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "once": { "type": "boolean" },
+                    "force": { "type": "boolean" },
+                    "timeout_ms": { "type": "integer" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "dropbear_cua",
             "description": "Native Rust cross-session Windows desktop automation (CUA): windows, focus, screenshot (full or window), move, click, drag, scroll, type (Unicode), key (hotkeys like ctrl+s/alt+f4), launch. Runs silently in the target logged-on WTS session.",
             "inputSchema": {
@@ -582,6 +602,10 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
                 Err(e) => tool_text(e, true),
             }
         }
+        "dropbear_rdp" => match crate::rdp::dispatch_rdp_value(args) {
+            Ok(val) => tool_text(val.to_string(), false),
+            Err(e) => tool_text(e, true),
+        },
         "dropbear_cua" => {
             let mut normalized = args.clone();
             if let Some(obj) = normalized.as_object_mut() {
@@ -942,10 +966,12 @@ fn call_cua_repl_tool(name: &str, args: &Value) -> Value {
             if let (Some(sid), _) = qjs::get_cua_repl_target() {
                 #[cfg(windows)]
                 crate::cua_overlay::client::notify_stop(sid);
+                crate::rdp::notify_cua_activity(sid, false);
                 #[cfg(not(windows))]
                 let _ = sid;
             } else {
                 crate::cua_overlay::notify_all_sessions_stop();
+                crate::rdp::notify_all_sessions_idle();
             }
             tool_text("ok".to_string(), false)
         }
