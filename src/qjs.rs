@@ -756,66 +756,39 @@ const BOOTSTRAP_JS: &str = r#"
     },
   };
 
-  // === Clean-room Full-Equivalent CUA JavaScript SDK (pure-Rust host bridge) ===
-  function _enabledSurfaces() {
-    const raw = (typeof globalThis.__cuaSurfacesOverride === 'string')
-      ? globalThis.__cuaSurfacesOverride
-      : (globalThis.env.get('CUA_REPL_ENABLED_SURFACES') || 'browser,computer');
-    const set = {};
-    for (const part of String(raw).split(',')) {
-      const k = part.trim().toLowerCase();
-      if (k) set[k] = true;
-    }
-    return set;
-  }
-  function _requireComputer() {
-    if (!_enabledSurfaces().computer) {
-      throw new Error('computer surface is disabled by CUA_REPL_ENABLED_SURFACES');
-    }
-  }
-  function _requireBrowser() {
-    if (!_enabledSurfaces().browser) {
-      throw new Error('browser surface is disabled by CUA_REPL_ENABLED_SURFACES');
-    }
-  }
-  function _buildInitialDocs() {
-    const s = _enabledSurfaces();
-    const sections = [];
-    const banner = globalThis.env.get('NODE_REPL_JS_BANNER');
-    if (banner) sections.push(banner);
-    sections.push('## CUA Persistent JavaScript REPL (Windows Pure-Rust)');
-    if (s.computer) {
-      sections.push(
-        '### Windows Desktop (`computer`)\n' +
-        '- Inventory & binding: `await cua.getState()`, `await cua.listApps()`, `await cua.listWindows()`, `await cua.getApp({ windowId })` or `await cua.getApp("App Name")`, `await cua.computer.launch_app({ app })`.\n' +
-        '- Observation: Windows always returns full AX trees via `await app.getAXState()`. `await app.getScreenshot()` returns `Uint8Array` for 1 region or `ScreenshotRegion[]` (`{ id, zIndex, bytes }`) when popups/menus are open (never pass `{ emit: false }` on Windows screenshots). `await app.getAXStateAndScreenshot()` returns `{ state, screenshot }` (1 region) or `{ state, screenshots }` (>1 regions).\n' +
-        '- Actions: `await app.click(idx | [x, y], { mouseButton?, clickCount?, screenshotId? })` (pass `screenshotId` when >1 screenshot regions are active), `await app.drag([x0, y0], [x1, y1], { screenshotId? })`, `await app.scroll([x, y], dir, { pixels, screenshotId? })`, `await app.paste(text, { format?: "text" })`, `await app.pressKey(xdotoolCombo)`, `await app.typeText(text, idx?)`, `await app.setValue(idx, value)`, `await app.performSecondaryAction(idx, exposedAction)` (`selectText` is unavailable on Windows native apps).'
-      );
-    }
-    if (s.browser) {
-      sections.push(
-        '### Browser (`browser`)\n' +
-        '- Discovery: `await cua.listBrowsers()`, `await cua.getBrowser({ id?, url? })` (aliases: `"cdp"`, `"chrome"`, `"edge"`, `"brave"`, `"iab"`, `"dot"`), `await cua.listTabs({ browser? })`, `await cua.createBrowserTab(browserId, url?)`, `await cua.getTab(tabId | { url } | { mention }, { browser })` (`{ url }` requires `browser` and exact 1 match).'
-      );
-    }
-    sections.push('- Utilities: `nodeRepl.env`, `nodeRepl.write(...)`, `await nodeRepl.emitImage(img)`, `await cua.rewriteDocumentation()`.');
-    return sections.join('\n\n');
-  }
+  // === Native CUA + @oai/sky JavaScript SDK (Win32/UIA/CDP + cross-WTS session routing) ===
+  globalThis.__cuaTarget = (() => {
+    const s = globalThis.env.get('CUA_SESSION');
+    const u = globalThis.env.get('CUA_USER');
+    const t = {};
+    if (s && /^\d+$/.test(s.trim())) t.sessionId = Number(s.trim());
+    else if (u && u.trim()) t.user = u.trim();
+    return t;
+  })();
 
-  globalThis.__ensureCuaReplBootstrap = function () {
-    if (!globalThis.__cuaBootstrapped) {
-      globalThis.__cuaBootstrapped = true;
-      const doc = _buildInitialDocs();
-      globalThis.__cuaShownDocs.push(doc);
-      _pushTextBlock(doc, false);
-    }
-  };
+  function _buildHelpText() {
+    return [
+      '## DropbearWin CUA / @oai/sky Quick Reference',
+      '- Target WTS session: `await cua.sessions()`, `cua.target()`, `cua.setTarget(sessionId | username | { session?, user? } | null)`.',
+      '- Windows (`cua` & `@oai/sky`): `await cua.launchApp(app)`, `await cua.listWindows()`, `await cua.getApp(name | { windowId })`, `app.{getAXState,getScreenshot,getAXStateAndScreenshot,click,drag,scroll,paste,pressKey,typeText,setValue,performSecondaryAction,focus,maximize,minimize,restore,close}` (`{ emit: false }` suppresses MCP output; `format: "jpeg"|"png"`).',
+      '- Browser (`CDP`): `await cua.listBrowsers()`, `await cua.listTabs()`, `await cua.createBrowserTab(id, url?)`, `await cua.getTab(id | { url } | { mention })`.',
+    ].join('\n');
+  }
 
   function _cuaCall(req) {
-    if (typeof globalThis.__cuaTransportOverride === 'function') {
-      return globalThis.__cuaTransportOverride(req);
+    const payload = Object.assign({}, req);
+    if (payload.session !== undefined && payload.sessionId === undefined) {
+      payload.sessionId = payload.session;
+      delete payload.session;
     }
-    const raw = __host_unwrap(__host_cua_json(JSON.stringify(req)));
+    if (payload.sessionId === undefined && payload.user === undefined && globalThis.__cuaTarget) {
+      if (typeof globalThis.__cuaTarget.sessionId === 'number') payload.sessionId = globalThis.__cuaTarget.sessionId;
+      else if (globalThis.__cuaTarget.user) payload.user = globalThis.__cuaTarget.user;
+    }
+    if (typeof globalThis.__cuaTransportOverride === 'function') {
+      return globalThis.__cuaTransportOverride(payload);
+    }
+    const raw = __host_unwrap(__host_cua_json(JSON.stringify(payload)));
     return JSON.parse(raw);
   }
 
@@ -828,7 +801,7 @@ const BOOTSTRAP_JS: &str = r#"
   function _normalizeSortedRegions(arr) {
     const copy = (arr || []).slice().sort((a, b) => Number(a.zIndex || 0) - Number(b.zIndex || 0));
     return copy.map((r) => {
-      const b64 = String(r.base64 || r.base64_png || r.base64_jpeg || '');
+      const b64 = String(r.base64 || r.base64_jpeg || r.base64_png || '');
       const mime = String(r.mime_type || (r.base64_jpeg ? 'image/jpeg' : 'image/png'));
       return {
         rawB64: b64,
@@ -850,7 +823,7 @@ const BOOTSTRAP_JS: &str = r#"
   function _emitWindowsRegions(mapped) {
     for (const item of mapped) {
       if (item.rawB64) {
-        _pushImageBlock(item.rawB64, item.mimeType || 'image/png', true);
+        _pushImageBlock(item.rawB64, item.mimeType || 'image/jpeg', true);
       }
       _pushTextBlock(
         'screenshotId: ' + item.region.id + ' (zIndex=' + item.region.zIndex +
@@ -867,7 +840,6 @@ const BOOTSTRAP_JS: &str = r#"
       app: meta.app,
       title: meta.title,
       async getAXState(opts) {
-        _requireComputer();
         const res = _cuaCall({ action: 'getAXState', windowId: winId, disableDiffing: true });
         if (!opts || opts.emit !== false) {
           _pushTextBlock(res.state, true);
@@ -876,101 +848,98 @@ const BOOTSTRAP_JS: &str = r#"
         return res.state;
       },
       async getScreenshot(opts) {
-        _requireComputer();
-        if (opts && opts.emit === false) {
-          throw new Error('Windows screenshot methods always display images and reject emit: false before capture');
-        }
-        const res = _cuaCall({ action: 'getScreenshot', windowId: winId, base64: true });
+        const req = { action: 'getScreenshot', windowId: winId, base64: true };
+        if (opts && opts.format) req.format = String(opts.format);
+        if (opts && typeof opts.quality === 'number') req.quality = opts.quality;
+        if (opts && typeof opts.maxWidth === 'number') req.maxWidth = opts.maxWidth;
+        const res = _cuaCall(req);
         const mapped = _normalizeSortedRegions(res.screenshots);
-        _emitWindowsRegions(mapped);
         const regs = mapped.map((m) => m.region);
-        const mainShot = regs.find((r) => r.zIndex === 0) || regs[0]; if (mainShot && mainShot.id) globalThis.__cuaLastShotByWin[winId] = mainShot.id;
-        _emitObs('screenshot', { windowId: winId, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, width: x.width, height: x.height, path: x.path })) });
+        const mainShot = regs.find((r) => r.zIndex === 0) || regs[0];
+        if (mainShot && mainShot.id) globalThis.__cuaLastShotByWin[winId] = mainShot.id;
+        if (!opts || opts.emit !== false) {
+          _emitWindowsRegions(mapped);
+          _emitObs('screenshot', { windowId: winId, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, width: x.width, height: x.height, path: x.path })) });
+        }
         return regs.length === 1 ? regs[0].bytes : regs;
       },
       async getAXStateAndScreenshot(opts) {
-        _requireComputer();
-        if (opts && opts.emit === false) {
-          throw new Error('Windows screenshot methods always display images and reject emit: false before capture');
-        }
-        const res = _cuaCall({ action: 'getAXStateAndScreenshot', windowId: winId, disableDiffing: true, base64: true });
-        _pushTextBlock(res.state, true);
+        const req = { action: 'getAXStateAndScreenshot', windowId: winId, disableDiffing: true, base64: true };
+        if (opts && opts.format) req.format = String(opts.format);
+        if (opts && typeof opts.quality === 'number') req.quality = opts.quality;
+        if (opts && typeof opts.maxWidth === 'number') req.maxWidth = opts.maxWidth;
+        const res = _cuaCall(req);
         const mapped = _normalizeSortedRegions(res.screenshots);
-        _emitWindowsRegions(mapped);
         const regs = mapped.map((m) => m.region);
-        const mainCombo = regs.find((r) => r.zIndex === 0) || regs[0]; if (mainCombo && mainCombo.id) globalThis.__cuaLastShotByWin[winId] = mainCombo.id;
-        _emitObs('ax_and_screenshot', { windowId: winId, state: res.state, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, path: x.path })) });
+        const mainCombo = regs.find((r) => r.zIndex === 0) || regs[0];
+        if (mainCombo && mainCombo.id) globalThis.__cuaLastShotByWin[winId] = mainCombo.id;
+        if (!opts || opts.emit !== false) {
+          _pushTextBlock(res.state, true);
+          _emitWindowsRegions(mapped);
+          _emitObs('ax_and_screenshot', { windowId: winId, state: res.state, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, path: x.path })) });
+        }
         return regs.length === 1
           ? { state: res.state, screenshot: regs[0].bytes }
           : { state: res.state, screenshots: regs };
       },
       async click(target, opts) {
-        _requireComputer();
-        if (opts && ('key' in opts || 'durationMs' in opts)) {
-          throw new Error('Windows native apps reject key and durationMs options');
-        }
+        const req = { action: 'click', windowId: winId, mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount };
+        if (opts && opts.key !== undefined) req.key = String(opts.key);
+        if (opts && typeof opts.durationMs === 'number') req.durationMs = opts.durationMs;
         if (typeof target === 'number') {
-          _cuaCall({ action: 'click', windowId: winId, elementIndex: target, mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount });
+          req.elementIndex = target;
         } else if (Array.isArray(target) && target.length === 2) {
-          const sid = (opts && opts.screenshotId) || globalThis.__cuaLastShotByWin[winId];
-          _cuaCall({ action: 'click', windowId: winId, x: target[0], y: target[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, screenshotId: sid });
+          req.x = target[0]; req.y = target[1];
+          req.screenshotId = (opts && opts.screenshotId) || globalThis.__cuaLastShotByWin[winId];
         } else { throw new Error('click target must be elementIndex (number) or [x, y]'); }
+        _cuaCall(req);
       },
       async drag(from, to, opts) {
-        _requireComputer();
         const sid = (opts && opts.screenshotId) || globalThis.__cuaLastShotByWin[winId];
         _cuaCall({ action: 'drag', windowId: winId, from, to, screenshotId: sid });
       },
       async scroll(target, direction, distance) {
-        _requireComputer();
-        if (!Array.isArray(target) || target.length !== 2 || typeof target[0] !== 'number' || typeof target[1] !== 'number') {
-          throw new Error('Windows native app.scroll requires [x, y] coordinate target, not elementIndex');
-        }
         const nd = distance === undefined ? { pixels: 120 } : (typeof distance === 'number' ? { pixels: distance } : distance);
-        if (!nd || typeof nd !== 'object' || typeof nd.pixels !== 'number' || !(nd.pixels > 0)) {
-          throw new Error('Windows native app.scroll requires { pixels: number } with pixels > 0');
-        }
-        const sid = nd.screenshotId || globalThis.__cuaLastShotByWin[winId];
-        _cuaCall({ action: 'scroll', windowId: winId, x: target[0], y: target[1], direction: String(direction), pixels: nd.pixels, screenshotId: sid });
+        const px = (nd && typeof nd.pixels === 'number') ? nd.pixels : 120;
+        if (!(px > 0)) throw new Error('scroll pixels must be > 0');
+        const req = { action: 'scroll', windowId: winId, direction: String(direction || 'down'), pixels: px };
+        if (typeof target === 'number') {
+          req.elementIndex = target;
+        } else if (Array.isArray(target) && target.length === 2) {
+          req.x = target[0]; req.y = target[1];
+          req.screenshotId = (nd && nd.screenshotId) || globalThis.__cuaLastShotByWin[winId];
+        } else { throw new Error('scroll target must be elementIndex (number) or [x, y]'); }
+        _cuaCall(req);
       },
       async paste(text, opts) {
-        _requireComputer();
-        const fmtOpt = (opts && opts.format !== undefined) ? String(opts.format) : 'text';
-        if (fmtOpt !== 'text') {
-          throw new Error("Windows native app.paste supports only format: 'text'");
+        const fmt = (opts && opts.format !== undefined) ? String(opts.format) : 'text';
+        if (fmt !== 'text' && fmt !== 'md' && fmt !== 'html') {
+          throw new Error("paste format must be 'text', 'md', or 'html'");
         }
-        _cuaCall({ action: 'paste', windowId: winId, text: String(text), format: 'text' });
+        _cuaCall({ action: 'paste', windowId: winId, text: String(text), format: fmt });
       },
       async pressKey(key, opts) {
-        _requireComputer();
-        if (opts && 'durationMs' in opts) {
-          throw new Error('Windows native apps reject durationMs option on pressKey');
-        }
-        _cuaCall({ action: 'pressKey', windowId: winId, key: String(key) });
+        const req = { action: 'pressKey', windowId: winId, key: String(key) };
+        if (opts && typeof opts.durationMs === 'number') req.durationMs = opts.durationMs;
+        _cuaCall(req);
       },
       async typeText(text, elementIndex) {
-        _requireComputer();
         const req = { action: 'typeText', windowId: winId, text: String(text) };
         if (typeof elementIndex === 'number') req.elementIndex = elementIndex;
         _cuaCall(req);
       },
-      async selectText() {
-        throw new Error('selectText is unavailable on Windows native apps');
-      },
       async setValue(elementIndex, value) {
-        _requireComputer();
         _cuaCall({ action: 'setValue', windowId: winId, elementIndex, value: String(value) });
       },
       async performSecondaryAction(elementIndex, action) {
-        _requireComputer();
         _cuaCall({ action: 'performSecondaryAction', windowId: winId, elementIndex, secondaryAction: String(action) });
       },
-      async focus() { _requireComputer(); return _cuaCall({ action: 'focus', windowId: winId }); },
-      async activate() { _requireComputer(); return _cuaCall({ action: 'focus', windowId: winId }); },
-      async maximize() { _requireComputer(); return _cuaCall({ action: 'maximize', windowId: winId }); },
-      async minimize() { _requireComputer(); return _cuaCall({ action: 'minimize', windowId: winId }); },
-      async restore() { _requireComputer(); return _cuaCall({ action: 'restore', windowId: winId }); },
-      async close() { _requireComputer(); return _cuaCall({ action: 'close', windowId: winId }); },
+      async focus() { return _cuaCall({ action: 'focus', windowId: winId }); },
+      async activate() { return _cuaCall({ action: 'focus', windowId: winId }); },
+      async maximize() { return _cuaCall({ action: 'maximize', windowId: winId }); },
+      async minimize() { return _cuaCall({ action: 'minimize', windowId: winId }); },
+      async restore() { return _cuaCall({ action: 'restore', windowId: winId }); },
+      async close() { return _cuaCall({ action: 'close', windowId: winId }); },
     };
   }
 
@@ -983,7 +952,6 @@ const BOOTSTRAP_JS: &str = r#"
       title: meta.title || '',
       url: meta.url || '',
       async getAXState(opts) {
-        _requireBrowser();
         const res = _cuaCall({ action: 'tabOp', op: 'ax', tabId: tid, browserId: bid, disableDiffing: !!(opts && opts.disableDiffing) });
         if (!opts || opts.emit !== false) {
           _pushTextBlock(res.state, true);
@@ -992,7 +960,6 @@ const BOOTSTRAP_JS: &str = r#"
         return res.state;
       },
       async getScreenshot(opts) {
-        _requireBrowser();
         const res = _cuaCall({ action: 'tabOp', op: 'screenshot', tabId: tid, browserId: bid, base64: true });
         const bytes = res.base64_png ? _b64ToBytes(res.base64_png) : new Uint8Array(0);
         if (!opts || opts.emit !== false) {
@@ -1002,7 +969,6 @@ const BOOTSTRAP_JS: &str = r#"
         return bytes;
       },
       async getAXStateAndScreenshot(opts) {
-        _requireBrowser();
         const res = _cuaCall({ action: 'tabOp', op: 'ax_and_screenshot', tabId: tid, browserId: bid, disableDiffing: !!(opts && opts.disableDiffing) });
         const bytes = res.base64_png ? _b64ToBytes(res.base64_png) : new Uint8Array(0);
         if (!opts || opts.emit !== false) {
@@ -1013,7 +979,6 @@ const BOOTSTRAP_JS: &str = r#"
         return { state: res.state, screenshot: bytes };
       },
       async click(target, opts) {
-        _requireBrowser();
         if (opts && opts.durationMs !== undefined) {
           const d = Number(opts.durationMs);
           if (!Number.isFinite(d) || d < 0 || d > 30000) {
@@ -1036,11 +1001,9 @@ const BOOTSTRAP_JS: &str = r#"
         _cuaCall(req);
       },
       async drag(from, to) {
-        _requireBrowser();
         _cuaCall({ action: 'tabOp', op: 'drag', tabId: tid, browserId: bid, fromX: from[0], fromY: from[1], toX: to[0], toY: to[1] });
       },
       async scroll(target, direction, pages) {
-        _requireBrowser();
         const pg = pages === undefined ? 1 : Number(pages);
         if (!Number.isFinite(pg) || pg <= 0) throw new Error('tab.scroll pages must be > 0');
         const req = { action: 'tabOp', op: 'scroll', tabId: tid, browserId: bid, direction: String(direction), pages: pg };
@@ -1049,23 +1012,18 @@ const BOOTSTRAP_JS: &str = r#"
         _cuaCall(req);
       },
       async paste(elementIndex, text, opts) {
-        _requireBrowser();
         _cuaCall({ action: 'tabOp', op: 'paste', tabId: tid, browserId: bid, elementIndex, text: String(text), format: (opts && opts.format) || 'text' });
       },
       async pressKey(elementIndex, key) {
-        _requireBrowser();
         _cuaCall({ action: 'tabOp', op: 'pressKey', tabId: tid, browserId: bid, elementIndex, key: String(key) });
       },
       async typeText(elementIndex, text) {
-        _requireBrowser();
         _cuaCall({ action: 'tabOp', op: 'type', tabId: tid, browserId: bid, elementIndex, text: String(text) });
       },
       async setValue(elementIndex, value) {
-        _requireBrowser();
         _cuaCall({ action: 'tabOp', op: 'setValue', tabId: tid, browserId: bid, elementIndex, value: String(value) });
       },
       async selectText(elementIndex, text, opts) {
-        _requireBrowser();
         _cuaCall({
           action: 'tabOp',
           op: 'selectText',
@@ -1079,21 +1037,19 @@ const BOOTSTRAP_JS: &str = r#"
         });
       },
       async performSecondaryAction(elementIndex, action) {
-        _requireBrowser();
         _cuaCall({ action: 'tabOp', op: 'secondaryAction', tabId: tid, browserId: bid, elementIndex, action: String(action) });
       },
-      async goto(url) { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'goto', tabId: tid, browserId: bid, url: String(url) }); },
-      async back() { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'back', tabId: tid, browserId: bid }); },
-      async forward() { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'forward', tabId: tid, browserId: bid }); },
-      async reload() { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'reload', tabId: tid, browserId: bid }); },
-      async close() { _requireBrowser(); _cuaCall({ action: 'tabOp', op: 'close', tabId: tid, browserId: bid }); },
+      async goto(url) { _cuaCall({ action: 'tabOp', op: 'goto', tabId: tid, browserId: bid, url: String(url) }); },
+      async back() { _cuaCall({ action: 'tabOp', op: 'back', tabId: tid, browserId: bid }); },
+      async forward() { _cuaCall({ action: 'tabOp', op: 'forward', tabId: tid, browserId: bid }); },
+      async reload() { _cuaCall({ action: 'tabOp', op: 'reload', tabId: tid, browserId: bid }); },
+      async close() { _cuaCall({ action: 'tabOp', op: 'close', tabId: tid, browserId: bid }); },
       async markDeliverable() { _emitObs('deliverable', { tabId: tid }); },
       async markHandoff() { _emitObs('handoff', { tabId: tid }); },
     };
   }
 
   async function _launchAndBindApp(input) {
-    _requireComputer();
     const appStr = typeof input === 'string' ? input : (input && input.app ? String(input.app) : '');
     if (!appStr) throw new Error('launch_app requires an app string or { app }');
     const res = _cuaCall({ action: 'launch_app', app: appStr }) || {};
@@ -1102,64 +1058,64 @@ const BOOTSTRAP_JS: &str = r#"
     }
     return res;
   }
+  function _setCuaTarget(input) {
+    if (input === null || input === undefined || input === 'active') {
+      globalThis.__cuaTarget = {};
+    } else if (typeof input === 'number') {
+      globalThis.__cuaTarget = { sessionId: input };
+    } else if (typeof input === 'string') {
+      const tr = input.trim();
+      globalThis.__cuaTarget = /^\d+$/.test(tr) ? { sessionId: Number(tr) } : (tr ? { user: tr } : {});
+    } else if (typeof input === 'object') {
+      const next = {};
+      const sid = input.sessionId !== undefined ? input.sessionId : input.session;
+      if (typeof sid === 'number') next.sessionId = sid;
+      if (typeof input.user === 'string' && input.user.trim()) next.user = input.user.trim();
+      globalThis.__cuaTarget = next;
+    }
+    return { sessionId: globalThis.__cuaTarget.sessionId ?? null, user: globalThis.__cuaTarget.user ?? null };
+  }
   const cuaObj = {
     computer: { target: 'windows', launch_app: _launchAndBindApp },
     launchApp: _launchAndBindApp,
-    async move(xy, opts) { _requireComputer(); if (!Array.isArray(xy) || xy.length !== 2) throw new Error('cua.move expects [x, y]'); return _cuaCall({ action: 'move', x: xy[0], y: xy[1], windowId: opts && opts.windowId, screenshotId: opts && opts.screenshotId }); },
-    async click(xy, opts) { _requireComputer(); if (!Array.isArray(xy) || xy.length !== 2) throw new Error('cua.click expects [x, y]'); return _cuaCall({ action: 'click', x: xy[0], y: xy[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, windowId: opts && opts.windowId, screenshotId: opts && opts.screenshotId }); },
-    async pressKey(combo, opts) { _requireComputer(); return _cuaCall({ action: 'pressKey', key: String(combo), windowId: opts && opts.windowId }); },
-    async initialize(opts) {
-      return await cuaObj.getState(opts);
+    target() { return { sessionId: (globalThis.__cuaTarget && globalThis.__cuaTarget.sessionId) ?? null, user: (globalThis.__cuaTarget && globalThis.__cuaTarget.user) ?? null }; },
+    setTarget: _setCuaTarget,
+    async sessions(opts) {
+      const list = (_cuaCall({ action: 'sessions' })).sessions || [];
+      if (opts && opts.emit === true) _pushTextBlock(JSON.stringify(list, null, 2), true);
+      return list;
     },
-    async rewriteDocumentation() {
-      if (globalThis.__cuaShownDocs.length === 0) {
-        const doc = _buildInitialDocs();
-        globalThis.__cuaBootstrapped = true;
-        globalThis.__cuaShownDocs.push(doc);
-      }
-      for (const d of globalThis.__cuaShownDocs) {
-        _pushTextBlock(d, true);
-      }
-      return globalThis.__cuaShownDocs.join('\n\n');
+    async move(xy, opts) { if (!Array.isArray(xy) || xy.length !== 2) throw new Error('cua.move expects [x, y]'); return _cuaCall({ action: 'move', x: xy[0], y: xy[1], windowId: opts && opts.windowId, screenshotId: opts && opts.screenshotId }); },
+    async click(xy, opts) { if (!Array.isArray(xy) || xy.length !== 2) throw new Error('cua.click expects [x, y]'); return _cuaCall({ action: 'click', x: xy[0], y: xy[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, key: opts && opts.key, durationMs: opts && opts.durationMs, windowId: opts && opts.windowId, screenshotId: opts && opts.screenshotId }); },
+    async pressKey(combo, opts) { return _cuaCall({ action: 'pressKey', key: String(combo), durationMs: opts && opts.durationMs, windowId: opts && opts.windowId }); },
+    async initialize(opts) { return await cuaObj.getState(opts); },
+    async help(opts) {
+      const doc = _buildHelpText();
+      if (!opts || opts.emit !== false) _pushTextBlock(doc, true);
+      return doc;
     },
+    async rewriteDocumentation(opts) { return await cuaObj.help(opts); },
     async getState(opts) {
-      const s = _enabledSurfaces();
       const res = _cuaCall({ action: 'getState' });
-      const out = {
-        apps: s.computer ? (res.apps || []) : [],
-        browsers: s.browser ? (res.browsers || []) : [],
-      };
-      if (!opts || opts.emit !== false) {
-        _pushTextBlock(JSON.stringify(out, null, 2), true);
-      }
+      const out = { apps: res.apps || [], browsers: res.browsers || [] };
+      if (!opts || opts.emit !== false) _pushTextBlock(JSON.stringify(out, null, 2), true);
       return out;
     },
     async listApps(opts) {
-      _requireComputer();
       const apps = (_cuaCall({ action: 'listApps' })).apps || [];
-      if (!opts || opts.emit !== false) {
-        _pushTextBlock(JSON.stringify(apps, null, 2), true);
-      }
+      if (!opts || opts.emit !== false) _pushTextBlock(JSON.stringify(apps, null, 2), true);
       return apps;
     },
     async listWindows(opts) {
-      _requireComputer();
       const wins = (_cuaCall({ action: 'listWindows' })).windows || [];
-      if (!opts || opts.emit !== false) {
-        _pushTextBlock(JSON.stringify(wins, null, 2), true);
-      }
+      if (!opts || opts.emit !== false) _pushTextBlock(JSON.stringify(wins, null, 2), true);
       return wins;
     },
     async getApp(target, opts) {
-      _requireComputer();
       let res;
-      if (typeof target === 'string') {
-        res = _cuaCall({ action: 'getApp', appTarget: target });
-      } else if (target && typeof target === 'object' && typeof target.windowId === 'number') {
-        res = _cuaCall({ action: 'getApp', windowId: target.windowId });
-      } else {
-        throw new Error('Pass { windowId: number } or an app/window name string to cua.getApp()');
-      }
+      if (typeof target === 'string') res = _cuaCall({ action: 'getApp', appTarget: target });
+      else if (target && typeof target === 'object' && typeof target.windowId === 'number') res = _cuaCall({ action: 'getApp', windowId: target.windowId });
+      else throw new Error('Pass { windowId: number } or an app/window name string to cua.getApp()');
       if (!opts || opts.emit !== false) {
         if (res.state) _pushTextBlock(res.state, true);
         _emitObs('initial_app_state', { windowId: res.windowId, title: res.title, state: res.state });
@@ -1167,21 +1123,12 @@ const BOOTSTRAP_JS: &str = r#"
       return _makeApp(res);
     },
     async listBrowsers(opts) {
-      _requireBrowser();
       const browsers = (_cuaCall({ action: 'listBrowsers' })).browsers || [];
-      if (!opts || opts.emit !== false) {
-        _pushTextBlock(JSON.stringify(browsers, null, 2), true);
-      }
+      if (!opts || opts.emit !== false) _pushTextBlock(JSON.stringify(browsers, null, 2), true);
       return browsers;
     },
     async getBrowser(opts) {
-      _requireBrowser();
       const res = _cuaCall({ action: 'getBrowser', id: opts && opts.id, url: opts && opts.url });
-      if (res.documentation && !globalThis.__cuaShownBrowserIds[res.browserId] && (!opts || opts.emit !== false)) {
-        globalThis.__cuaShownBrowserIds[res.browserId] = true;
-        globalThis.__cuaShownDocs.push(res.documentation);
-        _pushTextBlock(res.documentation, true);
-      }
       return {
         browserId: res.browserId,
         name: res.name,
@@ -1191,7 +1138,6 @@ const BOOTSTRAP_JS: &str = r#"
       };
     },
     async createBrowserTab(browserId, url, opts) {
-      _requireBrowser();
       const res = _cuaCall({ action: 'createBrowserTab', browserId: String(browserId), url: url ? String(url) : 'about:blank' });
       if (!opts || opts.emit !== false) {
         if (res.state) _pushTextBlock(res.state, true);
@@ -1200,10 +1146,6 @@ const BOOTSTRAP_JS: &str = r#"
       return _makeTab(res);
     },
     async getTab(reference, opts) {
-      _requireBrowser();
-      if (reference && typeof reference === 'object' && 'url' in reference && (!opts || !opts.browser)) {
-        throw new Error('cua.getTab({ url }, opts) requires opts.browser to be provided');
-      }
       const res = _cuaCall({ action: 'getTab', reference, browser: opts && opts.browser });
       if (!opts || opts.emit !== false) {
         if (res.state) _pushTextBlock(res.state, true);
@@ -1212,18 +1154,12 @@ const BOOTSTRAP_JS: &str = r#"
       return _makeTab(res);
     },
     async listTabs(opts) {
-      _requireBrowser();
       const tabs = (_cuaCall({ action: 'listTabs', browser: opts && opts.browser })).tabs || [];
-      if (!opts || opts.emit !== false) {
-        _pushTextBlock(JSON.stringify(tabs, null, 2), true);
-      }
+      if (!opts || opts.emit !== false) _pushTextBlock(JSON.stringify(tabs, null, 2), true);
       return tabs;
     },
   };
-  cuaObj.browsers = {
-    list: (opts) => cuaObj.listBrowsers(opts),
-    get: (opts) => cuaObj.getBrowser(opts),
-  };
+  cuaObj.browsers = { list: (opts) => cuaObj.listBrowsers(opts), get: (opts) => cuaObj.getBrowser(opts) };
   function _skyWinId(win) {
     if (typeof win === 'number') return win;
     if (win && typeof win === 'object') {
@@ -1241,16 +1177,19 @@ const BOOTSTRAP_JS: &str = r#"
   }
   const skyObj = {
     target: 'windows',
-    async list_windows() { _requireComputer(); return ((_cuaCall({ action: 'listWindows' })).windows || []).map(_toSkyWin); },
+    sessions: cuaObj.sessions,
+    get_target: cuaObj.target,
+    set_target: cuaObj.setTarget,
+    async list_windows() { return ((_cuaCall({ action: 'listWindows' })).windows || []).map(_toSkyWin); },
     async get_window(input) {
-      _requireComputer(); const id = _skyWinId(input);
+      const id = _skyWinId(input);
       const found = ((_cuaCall({ action: 'listWindows' })).windows || []).find((w) => w.hwnd === id || w.id === id || w.windowId === id);
       if (found) return _toSkyWin(found);
       const r = _cuaCall({ action: 'getApp', windowId: id });
       return { id: r.windowId, app: String((input && input.app) || r.app || ''), title: r.title || '' };
     },
     async list_apps() {
-      _requireComputer(); const byApp = new Map();
+      const byApp = new Map();
       for (const w of ((_cuaCall({ action: 'listWindows' })).windows || [])) {
         const k = String(w.app_path || w.app || 'unknown');
         if (!byApp.has(k)) byApp.set(k, { id: k, displayName: String(w.app || k), isRunning: true, windows: [] });
@@ -1263,32 +1202,32 @@ const BOOTSTRAP_JS: &str = r#"
       if (r && typeof r.windowId === 'number') return { id: r.windowId, app: String(r.matchedApp || r.app || ''), title: r.title || '' };
     },
     async get_window_state(input) {
-      _requireComputer(); if (!input || !input.window) throw new Error('get_window_state requires { window }');
-      const winId = _skyWinId(input.window), wantShot = input.include_screenshot !== false, wantText = Boolean(input.include_text);
+      if (!input || !input.window) throw new Error('get_window_state requires { window }');
+      const winId = _skyWinId(input.window), wantShot = input.include_screenshot !== false, wantText = Boolean(input.include_text), emit = input.emit !== false;
       let stateText = null, rawShots = [];
-      if (wantShot && wantText) { const r = _cuaCall({ action: 'getAXStateAndScreenshot', windowId: winId, disableDiffing: true, base64: true }); stateText = r.state || ''; rawShots = r.screenshots || []; }
-      else if (wantShot) { rawShots = (_cuaCall({ action: 'getScreenshot', windowId: winId, base64: true })).screenshots || []; }
+      if (wantShot && wantText) { const r = _cuaCall({ action: 'getAXStateAndScreenshot', windowId: winId, disableDiffing: true, base64: true, format: input.format, quality: input.quality }); stateText = r.state || ''; rawShots = r.screenshots || []; }
+      else if (wantShot) { rawShots = (_cuaCall({ action: 'getScreenshot', windowId: winId, base64: true, format: input.format, quality: input.quality })).screenshots || []; }
       else if (wantText) { stateText = (_cuaCall({ action: 'getAXState', windowId: winId, disableDiffing: true })).state || ''; }
-      if (wantText && stateText !== null) _pushTextBlock(stateText, true);
+      if (emit && wantText && stateText !== null) _pushTextBlock(stateText, true);
       const mapped = _normalizeSortedRegions(rawShots);
-      if (wantShot) _emitWindowsRegions(mapped);
+      if (emit && wantShot) _emitWindowsRegions(mapped);
       const m0 = mapped.find((m) => m.region.zIndex === 0) || mapped[0];
       if (m0 && m0.region.id) globalThis.__cuaLastShotByWin[winId] = m0.region.id;
-      const screenshots = mapped.map((m) => ({ id: m.region.id, zIndex: m.region.zIndex, width: m.region.width, height: m.region.height, originX: m.region.originX, originY: m.region.originY, url: 'data:' + (m.mimeType || 'image/png') + ';base64,' + (m.rawB64 || '') }));
+      const screenshots = mapped.map((m) => ({ id: m.region.id, zIndex: m.region.zIndex, width: m.region.width, height: m.region.height, originX: m.region.originX, originY: m.region.originY, url: 'data:' + (m.mimeType || 'image/jpeg') + ';base64,' + (m.rawB64 || '') }));
       return { window: typeof input.window === 'object' ? _toSkyWin(input.window) : { id: winId, app: '' }, accessibility: wantText ? { tree: stateText || '' } : null, screenshots };
     },
-    async click(i) { _requireComputer(); const w = _skyWinId(i && i.window); if (typeof i.element_index === 'number') _cuaCall({ action: 'click', windowId: w, elementIndex: i.element_index, mouseButton: i.mouse_button, clickCount: i.click_count }); else if (typeof i.x === 'number' && typeof i.y === 'number') _cuaCall({ action: 'click', windowId: w, x: i.x, y: i.y, mouseButton: i.mouse_button, clickCount: i.click_count, screenshotId: i.screenshotId || globalThis.__cuaLastShotByWin[w] }); else throw new Error('sky.click requires element_index or x and y'); },
-    async press_key(i) { _requireComputer(); _cuaCall({ action: 'pressKey', windowId: _skyWinId(i && i.window), key: String(i.key) }); },
-    async type_text(i) { _requireComputer(); const req = { action: 'typeText', windowId: _skyWinId(i && i.window), text: String(i.text ?? '') }; if (typeof i.element_index === 'number') req.elementIndex = i.element_index; _cuaCall(req); },
-    async scroll(i) { _requireComputer(); const w = _skyWinId(i && i.window), sid = i.screenshotId || globalThis.__cuaLastShotByWin[w], sx = Number(i.scrollX || 0), sy = Number(i.scrollY || 0); if (sy !== 0) _cuaCall({ action: 'scroll', windowId: w, x: i.x, y: i.y, direction: sy > 0 ? 'down' : 'up', pixels: Math.abs(sy), screenshotId: sid }); if (sx !== 0) _cuaCall({ action: 'scroll', windowId: w, x: i.x, y: i.y, direction: sx > 0 ? 'right' : 'left', pixels: Math.abs(sx), screenshotId: sid }); },
-    async set_value(i) { _requireComputer(); _cuaCall({ action: 'setValue', windowId: _skyWinId(i && i.window), elementIndex: i.element_index, value: String(i.value ?? '') }); },
-    async drag(i) { _requireComputer(); const w = _skyWinId(i && i.window); _cuaCall({ action: 'drag', windowId: w, from: [i.from_x, i.from_y], to: [i.to_x, i.to_y], screenshotId: i.screenshotId || globalThis.__cuaLastShotByWin[w] }); },
-    async perform_secondary_action(i) { _requireComputer(); _cuaCall({ action: 'performSecondaryAction', windowId: _skyWinId(i && i.window), elementIndex: i.element_index, secondaryAction: String(i.action) }); },
-    async activate_window(i) { _requireComputer(); _cuaCall({ action: 'focus', windowId: _skyWinId(i && i.window) }); },
-    async maximize_window(i) { _requireComputer(); _cuaCall({ action: 'maximize', windowId: _skyWinId(i && i.window) }); },
-    async minimize_window(i) { _requireComputer(); _cuaCall({ action: 'minimize', windowId: _skyWinId(i && i.window) }); },
-    async restore_window(i) { _requireComputer(); _cuaCall({ action: 'restore', windowId: _skyWinId(i && i.window) }); },
-    async close_window(i) { _requireComputer(); _cuaCall({ action: 'close', windowId: _skyWinId(i && i.window) }); },
+    async click(i) { const w = _skyWinId(i && i.window); if (typeof i.element_index === 'number') _cuaCall({ action: 'click', windowId: w, elementIndex: i.element_index, mouseButton: i.mouse_button, clickCount: i.click_count, key: i.key, durationMs: i.duration_ms }); else if (typeof i.x === 'number' && typeof i.y === 'number') _cuaCall({ action: 'click', windowId: w, x: i.x, y: i.y, mouseButton: i.mouse_button, clickCount: i.click_count, key: i.key, durationMs: i.duration_ms, screenshotId: i.screenshotId || globalThis.__cuaLastShotByWin[w] }); else throw new Error('sky.click requires element_index or x and y'); },
+    async press_key(i) { _cuaCall({ action: 'pressKey', windowId: _skyWinId(i && i.window), key: String(i.key), durationMs: i.duration_ms }); },
+    async type_text(i) { const req = { action: 'typeText', windowId: _skyWinId(i && i.window), text: String(i.text ?? '') }; if (typeof i.element_index === 'number') req.elementIndex = i.element_index; _cuaCall(req); },
+    async scroll(i) { const w = _skyWinId(i && i.window), sid = i.screenshotId || globalThis.__cuaLastShotByWin[w], sx = Number(i.scrollX || 0), sy = Number(i.scrollY || 0); const base = typeof i.element_index === 'number' ? { elementIndex: i.element_index } : { x: i.x, y: i.y, screenshotId: sid }; if (sy !== 0) _cuaCall(Object.assign({ action: 'scroll', windowId: w, direction: sy > 0 ? 'down' : 'up', pixels: Math.abs(sy) }, base)); if (sx !== 0) _cuaCall(Object.assign({ action: 'scroll', windowId: w, direction: sx > 0 ? 'right' : 'left', pixels: Math.abs(sx) }, base)); },
+    async set_value(i) { _cuaCall({ action: 'setValue', windowId: _skyWinId(i && i.window), elementIndex: i.element_index, value: String(i.value ?? '') }); },
+    async drag(i) { const w = _skyWinId(i && i.window); _cuaCall({ action: 'drag', windowId: w, from: [i.from_x, i.from_y], to: [i.to_x, i.to_y], screenshotId: i.screenshotId || globalThis.__cuaLastShotByWin[w] }); },
+    async perform_secondary_action(i) { _cuaCall({ action: 'performSecondaryAction', windowId: _skyWinId(i && i.window), elementIndex: i.element_index, secondaryAction: String(i.action) }); },
+    async activate_window(i) { _cuaCall({ action: 'focus', windowId: _skyWinId(i && i.window) }); },
+    async maximize_window(i) { _cuaCall({ action: 'maximize', windowId: _skyWinId(i && i.window) }); },
+    async minimize_window(i) { _cuaCall({ action: 'minimize', windowId: _skyWinId(i && i.window) }); },
+    async restore_window(i) { _cuaCall({ action: 'restore', windowId: _skyWinId(i && i.window) }); },
+    async close_window(i) { _cuaCall({ action: 'close', windowId: _skyWinId(i && i.window) }); },
   };
   globalThis.cua = cuaObj;
   globalThis.sky = skyObj;
@@ -2220,7 +2159,7 @@ fn eval_on_repl_context(ctx: &Context, out_b: &Arc<Mutex<Vec<u8>>>, err_b: &Arc<
     if let Ok(mut b) = err_b.lock() { b.clear(); }
     let (rewritten, return_cand) = rewrite_repl_code_candidates(code);
     let raw_res = ctx.with(|c| -> Result<String, String> {
-        c.eval::<(), _>("globalThis.__inCuaRepl = true; globalThis.__cuaEmittedBlocks = []; globalThis.__cuaObservations = []; globalThis.__cuaSuppressReturnEcho = false; globalThis.__cuaReplDone = false; globalThis.__cuaReplErr = null; globalThis.__cuaReplVal = undefined; __ensureCuaReplBootstrap();").catch(&c).map_err(|e| format!("{}", e))?;
+        c.eval::<(), _>("globalThis.__inCuaRepl = true; globalThis.__cuaEmittedBlocks = []; globalThis.__cuaObservations = []; globalThis.__cuaSuppressReturnEcho = false; globalThis.__cuaReplDone = false; globalThis.__cuaReplErr = null; globalThis.__cuaReplVal = undefined;").catch(&c).map_err(|e| format!("{}", e))?;
         let runner_fn: Function = if let Some(ref with_ret) = return_cand {
             match c.eval::<Function, _>(build_async_runner_script(with_ret).as_bytes()).catch(&c) {
                 Ok(f) => f,
@@ -2671,9 +2610,10 @@ mod tests {
         );
     }
     #[test]
-    fn test_cua_repl_full_parity_contracts() {
+    fn test_cua_repl_native_contracts() {
         let (_rt, ctx, out_b, err_b) = init_persistent_repl_runtime().unwrap();
 
+        // Turn 1 emits zero unrequested boilerplate documentation
         let t1 = eval_on_repl_context(
             &ctx,
             &out_b,
@@ -2682,128 +2622,108 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t1.value.as_deref(), Some("42"));
-        let ReplContentBlock::Text(ref first_txt) = t1.content[0] else {
-            panic!("expected initial text block");
-        };
-        assert!(first_txt.contains("CUA Persistent JavaScript REPL"), "missing first-use docs: {}", first_txt);
+        assert_eq!(t1.content, vec![ReplContentBlock::Text("42".to_string())]);
 
         let t2 = eval_on_repl_context(&ctx, &out_b, &err_b, "counter += 8; counter").unwrap();
-        let ReplContentBlock::Text(ref second_txt) = t2.content[0] else {
-            panic!("expected text");
-        };
-        assert_eq!(second_txt, "48");
+        assert_eq!(t2.content, vec![ReplContentBlock::Text("48".to_string())]);
 
-        let t_rewrite = eval_on_repl_context(&ctx, &out_b, &err_b, "await cua.rewriteDocumentation()").unwrap();
-        let ReplContentBlock::Text(ref rw_txt) = t_rewrite.content[0] else {
-            panic!("expected rewritten docs");
+        let t_help = eval_on_repl_context(&ctx, &out_b, &err_b, "await cua.help()").unwrap();
+        let ReplContentBlock::Text(ref help_txt) = t_help.content[0] else {
+            panic!("expected help text");
         };
-        assert!(rw_txt.contains("CUA Persistent JavaScript REPL"));
+        assert!(help_txt.contains("DropbearWin CUA / @oai/sky Quick Reference"));
 
         let setup_mock = r#"
+            const fakeJpg = base64.encode(new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0]));
             const fakePng = base64.encode(new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]));
+            const calls = [];
             globalThis.__cuaTransportOverride = (req) => {
+                calls.push(req);
+                if (req.action === 'sessions') {
+                    return { ok: true, sessions: [{ session_id: 2, username: 'zcode', state: 'Active' }] };
+                }
                 if (req.action === 'getApp') {
                     return { windowId: 777, app: req.appTarget || 'Calc', title: 'Calculator', state: 'Window hwnd=777 "Calculator"\n  [1] Button "Seven" actions=["Invoke"] (0,0,40x40)\n' };
+                }
+                if (req.action === 'getTab') {
+                    return { id: '9222:t2', browserId: 'cdp:9222', title: 'Docs', url: 'https://example.com/docs/b', state: 'Page "Docs"\n' };
                 }
                 if (req.action === 'getScreenshot') {
                     if (globalThis.__multiRegionMode) {
                         return {
                             screenshots: [
-                                { id: 'popup-888', zIndex: 1, base64_png: fakePng, width: 120, height: 200 },
-                                { id: 'win-777', zIndex: 0, base64_png: fakePng, width: 400, height: 500 }
+                                { id: 'popup-888', zIndex: 1, base64_jpeg: fakeJpg, mime_type: 'image/jpeg', width: 120, height: 200 },
+                                { id: 'win-777', zIndex: 0, base64_jpeg: fakeJpg, mime_type: 'image/jpeg', width: 400, height: 500 }
                             ]
                         };
                     }
-                    return { screenshots: [{ id: 'win-777', zIndex: 0, base64_png: fakePng, width: 400, height: 500 }] };
+                    return { screenshots: [{ id: 'win-777', zIndex: 0, base64_jpeg: fakeJpg, mime_type: 'image/jpeg', width: 400, height: 500 }] };
                 }
                 if (req.action === 'getAXStateAndScreenshot') {
                     if (globalThis.__multiRegionMode) {
                         return {
                             state: 'Window hwnd=777\n',
                             screenshots: [
-                                { id: 'win-777', zIndex: 0, base64_png: fakePng, width: 400, height: 500 },
-                                { id: 'popup-888', zIndex: 1, base64_png: fakePng, width: 120, height: 200 }
+                                { id: 'win-777', zIndex: 0, base64_jpeg: fakeJpg, mime_type: 'image/jpeg', width: 400, height: 500 },
+                                { id: 'popup-888', zIndex: 1, base64_jpeg: fakeJpg, mime_type: 'image/jpeg', width: 120, height: 200 }
                             ]
                         };
                     }
-                    return { state: 'Window hwnd=777\n', screenshots: [{ id: 'win-777', zIndex: 0, base64_png: fakePng, width: 400, height: 500 }] };
+                    return { state: 'Window hwnd=777\n', screenshots: [{ id: 'win-777', zIndex: 0, base64_png: fakePng, mime_type: 'image/png', width: 400, height: 500 }] };
                 }
                 return { ok: true };
             };
+            cua.setTarget(2);
+            const sessList = await cua.sessions();
             const app = await cua.getApp("Calculator");
             globalThis.__multiRegionMode = false;
             const singleShot = await app.getScreenshot();
-            const singleCombo = await app.getAXStateAndScreenshot();
+            const silentShot = await app.getScreenshot({ emit: false });
+            const singleCombo = await app.getAXStateAndScreenshot({ format: 'png' });
             globalThis.__multiRegionMode = true;
             const multiShot = await app.getScreenshot();
             const multiCombo = await app.getAXStateAndScreenshot();
 
-            let emitRejected = false;
-            try { await app.getScreenshot({ emit: false }); } catch (_) { emitRejected = true; }
-            let selectRejected = false;
-            try { await app.selectText(1, "Seven"); } catch (_) { selectRejected = true; }
-            let scrollElemRejected = false;
-            try { await app.scroll(1, "down", { pixels: 100 }); } catch (_) { scrollElemRejected = true; }
-            let pasteHtmlRejected = false;
-            try { await app.paste("<b>x</b>", { format: "html" }); } catch (_) { pasteHtmlRejected = true; }
+            await app.scroll(1, "down", 180);
+            await app.paste("<b>x</b>", { format: "html" });
+            await app.click(1, { key: "ctrl", durationMs: 60 });
+            const tab = await cua.getTab({ url: "docs/b" }, { emit: false });
+            cua.setTarget(null);
 
             nodeRepl.write("checks=" + [
-                singleShot instanceof Uint8Array,
+                sessList.length === 1 && sessList[0].session_id === 2,
+                singleShot instanceof Uint8Array && silentShot instanceof Uint8Array,
                 singleCombo.screenshot instanceof Uint8Array,
                 Array.isArray(multiShot) && multiShot.length === 2 && multiShot[0].id === 'win-777' && multiShot[1].id === 'popup-888',
                 Array.isArray(multiCombo.screenshots) && multiCombo.screenshots.length === 2,
-                emitRejected,
-                selectRejected,
-                scrollElemRejected,
-                pasteHtmlRejected,
+                calls.some(c => c.action === 'getApp' && c.sessionId === 2),
+                calls.some(c => c.action === 'scroll' && c.elementIndex === 1 && c.pixels === 180),
+                calls.some(c => c.action === 'paste' && c.format === 'html'),
+                calls.some(c => c.action === 'click' && c.elementIndex === 1 && c.key === 'ctrl' && c.durationMs === 60),
+                tab.id === '9222:t2' && cua.target().sessionId === null,
                 typeof nodeRepl.env === 'object' && Object.isFrozen(nodeRepl.env)
             ].join(','));
 
             await nodeRepl.emitImage(new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0]));
         "#;
         let t3 = eval_on_repl_context(&ctx, &out_b, &err_b, setup_mock).unwrap();
-        let t_ifelse = eval_on_repl_context(&ctx, &out_b, &err_b, "const wins = [1];\nconst w = wins.find(x => /1/.test(String(x)));\nif (!w) nodeRepl.write('NO');\nelse {\n  await new Promise(r => setTimeout(r, 10));\n  nodeRepl.write('YES_IF_ELSE');\n}").unwrap();
+        let t_ifelse = eval_on_repl_context(&ctx, &out_b, &err_b, "const wins = [1];
+const w = wins.find(x => /1/.test(String(x)));
+if (!w) nodeRepl.write('NO');
+else {
+  await new Promise(r => setTimeout(r, 10));
+  nodeRepl.write('YES_IF_ELSE');
+}").unwrap();
         assert!(t_ifelse.content.iter().any(|b| matches!(b, ReplContentBlock::Text(s) if s.contains("YES_IF_ELSE"))));
-        let all_text: String = t3
-            .content
-            .iter()
-            .filter_map(|b| match b {
-                ReplContentBlock::Text(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            all_text.contains("checks=true,true,true,true,true,true,true,true,true"),
-            "unexpected parity checks: {}",
-            all_text
-        );
-        let images: Vec<(&str, &str)> = t3
-            .content
-            .iter()
-            .filter_map(|b| match b {
-                ReplContentBlock::Image { data_b64, mime_type } => Some((data_b64.as_str(), mime_type.as_str())),
-                _ => None,
-            })
-            .collect();
+        let all_text: String = t3.content.iter().filter_map(|b| match b { ReplContentBlock::Text(s) => Some(s.as_str()), _ => None }).collect::<Vec<_>>().join("
+");
+        assert!(all_text.contains("checks=true,true,true,true,true,true,true,true,true,true,true"), "unexpected native checks: {}", all_text);
+        let images: Vec<(&str, &str)> = t3.content.iter().filter_map(|b| match b { ReplContentBlock::Image { data_b64, mime_type } => Some((data_b64.as_str(), mime_type.as_str())), _ => None }).collect();
+        // 1 (singleShot) + 0 (silentShot emit:false) + 1 (singleCombo) + 2 (multiShot) + 2 (multiCombo) + 1 (emitImage) = 7
         assert_eq!(images.len(), 7);
-        assert_eq!(images[0].1, "image/png");
+        assert_eq!(images[0].1, "image/jpeg");
+        assert_eq!(images[1].1, "image/png");
         assert_eq!(images[6].1, "image/jpeg");
-
-        let t_surf = eval_on_repl_context(
-            &ctx,
-            &out_b,
-            &err_b,
-            r#"
-            globalThis.__cuaSurfacesOverride = 'browser';
-            let blocked = false;
-            try { await cua.listWindows(); } catch (_) { blocked = true; }
-            globalThis.__cuaSurfacesOverride = undefined;
-            blocked
-            "#,
-        )
-        .unwrap();
-        assert_eq!(t_surf.value.as_deref(), Some("true"));
     }
 
     #[test]

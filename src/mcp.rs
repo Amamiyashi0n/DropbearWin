@@ -221,7 +221,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "dropbear_cua_repl",
-            "description": "Full-equivalent persistent JavaScript CUA REPL (cua_repl) powered by embedded QuickJS-NG + pure-Rust Win32/UIAutomation/CDP. Returns multimodal MCP text + image content blocks; supports top-level await, persistent let/const bindings, global nodeRepl.{env,write,emitImage}, and global cua.{initialize,rewriteDocumentation,getState,listApps,listWindows,getApp,listBrowsers,getBrowser,browsers,createBrowserTab,getTab,computer.launch_app}.",
+            "description": "Persistent JavaScript CUA REPL powered by embedded QuickJS-NG + Win32/UIAutomation/CDP. Exposes @oai/sky (global sky), @oai/cua (global cua with cross-WTS setTarget/sessions), and nodeRepl.{env,write,emitImage}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -873,7 +873,7 @@ fn cua_repl_tools_schema() -> Value {
     json!([
         {
             "name": "js",
-            "description": "Execute JavaScript in the persistent Windows CUA REPL. Top-level await, setTimeout, and bindings persist across calls; global cua controls Windows desktop apps (UIAutomation + multi-region screenshots) and CDP browsers, and global nodeRepl provides { env, write, emitImage }.",
+            "description": "Execute JavaScript in the persistent Windows CUA REPL. Top-level await and bindings persist; built-in @oai/sky (sky), @oai/cua (cua, including setTarget/sessions), and nodeRepl.{env,write,emitImage} are ready without external helpers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -964,7 +964,7 @@ pub fn handle_cua_repl_request(req: &Value) -> Option<Value> {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "cua_repl", "version": agent::SERVER_VERSION },
-                "instructions": "Persistent JavaScript CUA REPL for Windows desktop (`computer`) and CDP browsers (`browser`). Use `js` with top-level await and persistent bindings (`cua`, `nodeRepl`), `reset` to clear JS state without closing apps/tabs, and `turn_ended` when finishing a turn."
+                "instructions": "Persistent Windows CUA REPL (`sky`, `cua`, `nodeRepl`). Use `js` with top-level await, `js_reset` to clear JS bindings, and `turn_ended` on completion."
             }),
         ),
         "ping" => ok_rpc(id, json!({})),

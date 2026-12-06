@@ -1,4 +1,4 @@
-# DropbearWin — Pure-Rust 1:1 CUA Visual & Protocol Parity Specification
+# DropbearWin — CUA Visual Overlay & Native Control Specification
 
 ## 1. Visual Overlay Pixel-Exact Constants (`src/cua_overlay.rs`)
 
@@ -20,7 +20,7 @@ Reverse-engineered directly from `cua-amiya-helper.exe` `.rdata` (`0x14012c710..
    - Top-centered status card at `y = 56 * scale` on active monitor, `height = 48 * scale`, `corner_radius = 8 * scale`, `18 * scale` centered `#AFDEFF` Gaussian drop shadow (`sigma = 6 * scale`), `16px` horizontal padding, `"Segoe UI Variable"` / `"Segoe UI"` `16px` 2x2-supersampled grayscale AA text, `"Cua is using your computer"` `2.0s` 4-stop (`0.0:0, 0.4:1, 0.6:1, 1.0:0`) shimmer + `12px` gap + `4px` `0.8a` dot + `12px` gap + `"Esc to cancel"`.
    - Auto-hidden during `screenshot` capture; `leakedOverlayCount = 0` in `cua.listWindows()`; physical `VK_ESCAPE` aborts CUA while synthetic `Escape` is suppressed; `turn_ended` triggers smooth `240ms` fade-out.
 
-## 2. `cua_repl` MCP & AX Tree Parity Matrix (`v2026.96.0`)
+## 2. Native CUA / `@oai/sky` Architecture Matrix (`v2026.98.0`)
 
 | Area | Upstream Requirement (`MCP-INTERFACE.md` & `mcp-e2e-suite.mjs`) | Pure-Rust Implementation |
 |---|---|---|

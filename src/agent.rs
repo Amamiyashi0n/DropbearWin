@@ -138,7 +138,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         m.insert("cua".to_string(), Value::Bool(true));
         m.insert("cua_overlay".to_string(), Value::Bool(true));
         m.insert("cua_repl_mcp".to_string(), Value::Bool(true));
-        m.insert("cua_actions".to_string(), json!(["state", "apps", "windows", "ax", "ax-shot", "focus", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs"]));
+        m.insert("cua_actions".to_string(), json!(["sessions", "state", "apps", "windows", "ax", "ax-shot", "focus", "maximize", "minimize", "restore", "close", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs"]));
         m.insert("screenshot_command".to_string(), Value::String("screenshot [--active|--session <id>|--user <u>] [--out <file.png>] [--primary|--region x,y,w,h] [--max-width <px>] [--base64]".to_string()));
         if let Ok(sessions) = crate::win_runas::list_sessions() {
             let arr: Vec<Value> = sessions.into_iter().map(|s| json!({
@@ -175,7 +175,7 @@ Context: ssh_user=`{ssh_user}` | win_user=`{win_user}` | token=`{token}` (policy
 Discover: `__dropbear_win_probe__`, `__dropbear_win_manifest__`, `__dropbear_win_skill__`, `__dropbear_win_mcp__`\n\
 1. **Tier 1: `qjs` / `dropbear_qjs`** — in-process scripting. CLI `-e`, `-p`, file or stdin. `-m` / `.mjs`: ESM, dynamic `import()` and top-level `await`. CJS `require`: `path`, `child_process`, relative `.js`/`.json`, `node_modules`. Import `qjs:std`, `qjs:os`, `qjs:bjson` or expose them with `--std`.\n\
    - `fs`: atomic writes, raw bytes, `open/read/write/seek/fstat/fsync/close`, `walk`/`glob`. `proc`: `exec`, `spawn`, `sessions`, `pid`, `kill`. `env`: `get`, `set`, `unset`, `cwd`, `chdir`.\n\
-   - Concurrent `fetch` via WinHTTP, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `crypto`, `sleep`, timers. Also `net`, `http`, `hash`, `base64`, `cua`, `nodeRepl`.\n\
+   - Concurrent `fetch` via WinHTTP, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `crypto`, `sleep`, timers. Also `net`, `http`, `hash`, `base64`, `cua`, `sky` (`@oai/sky`), `nodeRepl`.\n\
    - MCP options: `module`, `script`, `std`, `include`, `env`, `memory_limit`, `stack_size`. See `tools/list` or `qjs --help`.\n\
 2. **Tier 2: `wsl-bridge` / `dropbear_wsl`** — Linux/POSIX tooling (`git`, `cargo`, pipelines). Check `wsl-bridge status`.\n\
 3. **Tier 3: `dropbear_exec` / Windows shell** — Windows-only COM/WMI/SCM and shell commands.\n\

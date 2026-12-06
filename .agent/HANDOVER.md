@@ -150,3 +150,16 @@
 - **双机旧 `node_repl` 彻底清理替换与 `110` `Session 2` 实机验证**：
   - 已从 `144` 与 `110` 的 `.codex/config.toml` 中彻底移除旧版 `cua_node\bin\node_repl.exe` 及全部 `[mcp_servers.node_repl.env]` 随机管道依赖，将 `[mcp_servers.node_repl]` 与 `[mcp_servers.cua_repl]`（连同 `.claude.json` 与 `144` `.dsh` `@local/cua-amiya`）统一指向 `DropbearWin --cua-mcp`。
   - 在 `110` `Session 2`（`zcode`）实机通过 `--cua-mcp --session 2` 连续跑通 `import("@oai/sky")`（`launch_app` -> `maximize_window` -> `get_window_state` -> `close_window`）与 `cua.launchApp`（`maximize` -> `close`）及 `turn_ended`，复核 `s2MspaintWindows = 0`。
+
+## 十、M9 面向跨会话架构的控制重构与冗余裁剪（`v2026.98.0`，2026-12-06）
+
+- **移除上游无效枷锁与废话输出**：
+  - `src/qjs.rs` / `src/cua.rs` / `src/cua_cdp.rs`：删除 `CUA_REPL_ENABLED_SURFACES` 表面拦截、首轮 `js` 自动注入的长篇说明与 `getBrowser` 自动文档推送（保留显式 `cua.help()`）；放开 `getScreenshot` / `getAXStateAndScreenshot` 的 `{ emit: false }` 静默采集；放开 `app.paste` 的 `text | md | html` 剪贴板写入、`app.scroll` 按 UIA `elementIndex` 或 `[x, y]` 滚动、`app.click` / `pressKey` 的修饰键保持与 `durationMs` 时长，以及免 `browser` 参数的 `cua.getTab({ url })`；删除废弃 `selectText` 抛错桩；精简 `SKILL.md`、`AGENTS.md`、`CLAUDE.md`、`mcp.rs`、`agent.rs` 冗余描述。
+- **贴合单 EXE 跨 WTS 会话架构的原生控制升级**：
+  - 新增 JS 侧动态跨会话切换：`await cua.sessions()`、`cua.target()`、`cua.setTarget(sessionId | user | null)`（同步暴露于 `sky.{sessions,get_target,set_target}`）。
+  - 窗口截图默认采用紧凑 Baseline JPEG（`quality = 78`，支持 `format: "png"` 覆盖）。
+  - 针对最小化 RDP / 无活动硬件输入汇的后台 WTS 会话（`SendInput` 返回 `0`），新增透明 Win32 窗口消息队列回退（`ChildWindowFromPointEx` + `ScreenToClient` + `AttachThreadInput/GetFocus` + `WM_PASTE`/`PostMessageW`），确保点击、拖拽、滚轮、剪贴板粘贴、按键与文本输入在后台会话同样可靠。
+- **双机清理、热升级与验证**：
+  - 宿主机单测 **65/65 通过**，`tests/e2e_native.py` **9/9 通过**；`dist/` 产物：`dropbear-win-x64.exe`（`8,009,728 B`，SHA-256 `D1FBE862AB509C255F5BDD7A84683A9717A0121F2728F7968880DC40E4E70705`）、`dropbear-win-x86.exe`（`7,985,152 B`，SHA-256 `921106B6E2BF3472A7DBC4C3F9FF513475B353EA0CADD3A4FA5B7DD4E0F2DFAF`）。
+  - 清理 `144` 与 `110` 安装目录残留 `{` 及旧 `.prev.*` 文件；在双机 `.codex/config.toml` 中禁用重复的 `unified-computer-use@openai-bundled` 并移除重复 `[mcp_servers.cua_repl]` 块，统一收敛至单一 `[mcp_servers.node_repl]`（`dropbear-win-x64.exe --cua-mcp`）；同步全部 `SKILL.md`（SHA-256 `b1a8364b669669e5fd27321012682bfe178729ce97b9931174e97e45c76247e5`）。
+  - `144` 热升级至 `g36`（PID `24328`），`110` 热升级至 `g25`（PID `8932`）；在 `110` `Session 2`（`zcode`）实机验证首轮零废话输出、`cua.setTarget(2)`、`{ emit: false }` 静默 JPEG、`paste({ format: "html" })`、`click` 修饰键长按、元素索引 `scroll`、`drag` 与 `close` 全部成功，残留 `mspaint = 0`、`overlay_daemon = 0`。

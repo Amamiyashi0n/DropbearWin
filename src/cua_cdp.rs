@@ -578,10 +578,7 @@ fn resolve_browser_port(browser_id_or_url: Option<&str>) -> Result<CdpEndpoint, 
 }
 
 pub fn browser_documentation_markdown(browser_id: &str, name: &str) -> String {
-    format!(
-        "### Browser `{}` ({})\n- Tabs: `await cua.listTabs({{ browser: {:?} }})`, `await cua.createBrowserTab({:?}, url?)`, `await cua.getTab(tabId | {{ url }} | {{ mention }}, {{ browser: {:?} }})` (`{{ url }}` requires `browser` and exact 1 match).\n- Observation: `await tab.getAXState({{ disableDiffing?, emit? }})` (diffed by default except after `getScreenshot()`), `await tab.getScreenshot({{ emit? }})`, `await tab.getAXStateAndScreenshot({{ disableDiffing?, emit? }})`.\n- Actions: `await tab.click(idx | [x, y], {{ mouseButton?, clickCount?, key?, durationMs? }})`, `await tab.drag([x0, y0], [x1, y1])`, `await tab.scroll(idx | [x, y], dir, pages)`, `await tab.paste(idx, text, {{ format?: 'text'|'md'|'html' }})`, `await tab.pressKey(idx, key)`, `await tab.typeText(idx, text)`, `await tab.setValue(idx, value)`, `await tab.selectText(idx, text, {{ prefix?, suffix?, selectionType? }})`, `await tab.goto(url)`, `back()`, `forward()`, `reload()`, `close()`.",
-        browser_id, name, browser_id, browser_id, browser_id
-    )
+    format!("Browser `{}` ({}): listTabs, createBrowserTab, getTab(id | {{ url }} | {{ mention }}).", browser_id, name)
 }
 
 pub fn get_browser_json(id_or_url: Option<&str>) -> Result<Value, String> {
@@ -638,7 +635,7 @@ pub fn list_tabs_raw(browser_id: Option<&str>) -> Result<Vec<Value>, String> {
 pub fn select_matching_tab(
     tabs: &[Value],
     tab_ref: &Value,
-    browser_id: Option<&str>,
+    _browser_id: Option<&str>,
 ) -> Result<Value, String> {
     if let Some(id_str) = tab_ref.as_str() {
         return tabs
@@ -651,9 +648,6 @@ pub fn select_matching_tab(
             .ok_or_else(|| format!("browser tab '{}' not found", id_str));
     }
     if let Some(url_sub) = tab_ref.get("url").and_then(|x| x.as_str()) {
-        if browser_id.map(|s| s.trim().is_empty()).unwrap_or(true) {
-            return Err("cua.getTab({ url }, opts) requires opts.browser to be provided".to_string());
-        }
         let low = url_sub.to_ascii_lowercase();
         let exact: Vec<&Value> = tabs
             .iter()
@@ -716,9 +710,6 @@ pub fn select_matching_tab(
 }
 
 fn resolve_tab_ws(tab_ref: &Value, browser_id: Option<&str>) -> Result<Value, String> {
-    if tab_ref.get("url").is_some() && browser_id.map(|s| s.trim().is_empty()).unwrap_or(true) {
-        return Err("cua.getTab({ url }, opts) requires opts.browser to be provided".to_string());
-    }
     let tabs = list_tabs_raw(browser_id)?;
     select_matching_tab(&tabs, tab_ref, browser_id)
 }
@@ -1227,7 +1218,7 @@ mod tests {
             json!({ "id": "9222:t1", "providerTabId": "t1", "title": "Docs One", "url": "https://example.com/docs/a" }),
             json!({ "id": "9222:t2", "providerTabId": "t2", "title": "Docs Two", "url": "https://example.com/docs/b" }),
         ];
-        assert!(select_matching_tab(&tabs, &json!({ "url": "docs/a" }), None).is_err());
+        assert_eq!(select_matching_tab(&tabs, &json!({ "url": "docs/a" }), None).unwrap()["id"], "9222:t1");
         assert!(select_matching_tab(&tabs, &json!({ "url": "example.com/docs" }), Some("cdp")).is_err());
         let got = select_matching_tab(&tabs, &json!({ "url": "docs/b" }), Some("cdp")).unwrap();
         assert_eq!(got["id"], "9222:t2");
