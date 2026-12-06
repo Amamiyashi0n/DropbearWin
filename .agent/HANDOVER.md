@@ -1,6 +1,6 @@
 # DropbearWin 阶段交接与进度台账（更新：2026-12-06）
 
-> 当前状态：**M3 已完成清理、原生回归及双机热升级**。现网版本与 SHA-256 见第四节，M2 的拖拽待补情况见第三节。尚未提交或推送。
+> 当前状态：**M2–M6 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.97.0`，二进制 SHA-256 见第六节，110 Session 2 真实鼠标拖拽与实时叠加层补验闭环见第七节）。
 
 ## 一、已完成并在线上生效的内容（Completed & Live）
 
@@ -66,7 +66,7 @@
 
 ### 110 Session 2 CUA（仅 `zcode`）
 
-已确认 WTS Session 2 属于 `zcode`，基线实测 `mspaint.exe = 0`、`CodexComputerUse* = 0`。临时启动 Paint（PID `7356`，HWND `27657604`），MCP 成功返回 1938×1048 的画布截图与 `screenshotId=win-27657604`。用同一 App 绑定重新观测后，拖拽通过截图 ID 校验，但系统返回 `SendInput(mouse) failed`。同会话只读 Win32 查询显示线程和输入桌面均为 `Default`，`GetForegroundWindow=0`。画布前后观测未见画笔痕迹，本项未通过，待恢复可交互的 Session 2 前台后新开临时窗口补验，不以窗口消息或替代输入冒充真实拖拽。
+已确认 WTS Session 2 属于 `zcode`，基线实测 `mspaint.exe = 0`、`CodexComputerUse* = 0`。临时启动 Paint（PID `7356`，HWND `27657604`），MCP 成功返回 1938×1048 的画布截图与 `screenshotId=win-27657604`。用同一 App 绑定重新观测后，拖拽通过截图 ID 校验，但系统返回 `SendInput(mouse) failed`。同会话只读 Win32 查询显示线程和输入桌面均为 `Default`，`GetForegroundWindow=0`。画布前后观测未见画笔痕迹，本项未通过，待恢复可交互的 Session 2 前台后新开临时窗口补验，不以窗口消息或替代输入冒充真实拖拽。（已于第七节 M6 在 Session 2 恢复交互式前台桌面后完成真实 `SendInput(mouse)` 拖拽补验闭环。）
 
 独立验证了 `--session-screenshot --session 2 --max-width 1280 --format jpeg --quality 70 --include-overlay`。产物 `dist/m2-s2-overlay.jpg` 为 JFIF 1.01 Baseline JPEG，`1280×720`（原始 `1920×1080`），`61,716 B`，SHA-256 `B3E783737253792B0BF3687608DB450E4ED28351656EACB354AECBFB3BA7D980`。模式为 `composited_windows`，肉眼确认状态条、边缘光晕和光标叠加可见，画布为空白。
 
@@ -101,3 +101,22 @@
 - **Skill 全套文件与文档对齐**：更新 `skills/dropbear-win/SKILL.md`（含顶部 frontmatter `description`、`proc.pid/kill` 及 MCP 参数）、`skills/dropbear-win/references/mcp.md`、`skills/dropbear-win/agents/openai.yaml` 及 `docs/agent-mcp.md`。
 - **内嵌二进制指南与 MCP 工具对称**：`src/mcp.rs` 中 `dropbear_qjs` Schema 与分发逻辑对称支持 `module`、`script`、`std`、`include`、`env`、`memory_limit`、`stack_size`（非法 `env` 执行前报错）；`src/agent.rs` 的 `guide_markdown`（`1,525 B < 2,200 B`）与内嵌 `EMBEDDED_SKILL_MD` 同步重编。宿主机单测 **64/64 通过**，Windows 原生 E2E **9/9 通过**。
 - **双机热升级与 6 处落盘 Skill 同步**：二进制（SHA-256 `F774A088F51666E82D3C1910DCF85F498BCF424826D8A2BA54912274CC42829B`）已零停机升级至 `192.168.30.144`（Worker `g31` PID `29984`）与 `192.168.30.110`（Worker `g20` PID `22924`）；三份 Skill 文件已通过 `writeAtomic` 同步至 144（`Amamiya` 的 `.codex/.claude`）和 110（`amamiya` 与 `zcode` 的 `.codex/.claude`）共 6 处目录，并与双机在线 `__dropbear_win_skill__` SHA-256（`1B413E897755C2624A990456B20BAC71F69CA4E17E7910BC1DDD8A55D644317B`）逐字节一致。
+
+## 七、M6 `192.168.30.110` `Session 2` 真实鼠标拖拽补验与实时叠加层闭环（2026-12-06）
+
+- **严格主机与会话隔离**：全程未在 `192.168.30.144` 执行任何 GUI/CUA 操作；所有操作严格限定于 `192.168.30.110` 的 WTS `Session 2`（`WIN10-NV4070\zcode`）。预检确认 `Session 2` 已处于交互式 `Active` 前台输入桌面（`chrome.exe` `hwnd=9111810` `focused=true`），基线 12 个用户窗口原样不动，`mspaint.exe = 0`、`CodexComputerUse* = 0`。
+- **真实 `SendInput(mouse)` 连续拖拽绘制（`DropbearWin-2026.97.0 --cua-mcp --session 2`）**：
+  - 通过 KnownFolder GUID `{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\mspaint.exe` 启动临时画图窗口（`windowId = 330370`，标题 `"无标题 - 画图"`）。
+  - 拖拽前画布观测：`screenshotId = "win-330370"`，PNG `58,861 B`，SHA-256 `0FE980AE21EE5829E3FC5E6D5F9977FBD924CFCDC5C8CCF5463ED3E1B3203EA1`。
+  - 携带 `{ screenshotId: "win-330370" }` 连续执行 4 次真实 `SendInput(mouse)` 拖拽（`isError: false`，零报错）：
+    1. 画笔交叉对角线（`X`）：`app.drag([240, 320], [520, 600])` 与 `app.drag([520, 320], [240, 600])`；
+    2. 点击 UIA 无障碍树索引 `61`（`五角星`）并拖拽 `app.drag([600, 300], [950, 630])`；
+    3. 点击 UIA 无障碍树索引 `53`（`菱形`）并拖拽 `app.drag([1020, 300], [1370, 630])`。
+  - 拖拽后画布观测：PNG `67,145 B`（净增 `+8,284 B`），SHA-256 `2140539443603CFDF3607FA7AC4E257C28126798B2C3E1C01196F923168FF131`（`canvasChanged = true`）。
+- **带实时叠加层紧凑 JPEG 抓取与视觉核验**：
+  - 执行 `--session-screenshot --session 2 --max-width 1280 --format jpeg --quality 62 --include-overlay`，命中交互桌面原生 `BitBlt` 路径（`mode: "virtual_desktop"`），直接捕获硬件合成的 `UpdateLayeredWindow` 分层透明叠加层。
+  - 产物规格：JFIF Baseline JPEG，`1280×720`（原始 `1920×1080`），`67,223 B`，SHA-256 `E0E5629941321993CABCEA397277F328C78276189E9FD478255B04BB0255D100`。
+  - 肉眼核验确认：画布左侧交叉斜线 `X`、中部五角星、右侧菱形（含 `351 × 331` 选区虚线框）清晰完整；屏幕四边 `96px` `#339CFF` 呼吸渐变、顶部 `y=56px` `#0073D2` 胶囊状态条（`"Codex is using your computer · Esc to cancel"`）及停驻在菱形右下拖拽控制点处的贝塞尔凹尾箭头 + 高斯雾化光晕光标全部准确同框。
+- **清理与无残留独立复核**：
+  - 实测记录：画布脏状态下发送 `Alt+F4` 会弹出独立保存确认模态框，继续向主窗口发送裸 `"n"` 不会触发模态框“不保存”（纯 UI 关闭需发送 `Alt+n` 或点击模态框 `不保存` 按钮，故本次 `gracefulClosed = false`，由限定 `SessionId -eq 2` 的受控回退回收该临时 `mspaint` 进程）；随后调用 `--session 2` 的 `turn_ended` 返回 `"ok"`，并删除临时截图文件。
+  - 经 `Session 2` 内独立 `Get-Process` 与 Win32 `EnumWindows` 复核确认：`mspaint_s2 = 0`、`CodexComputerUse* = 0`，用户全部原有工作窗口（`chrome.exe`、`explorer.exe`、`lceda-pro.exe`、`Adobe*`、`WindowsTerminal.exe` 等）完好无损。
