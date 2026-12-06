@@ -1,6 +1,6 @@
 # DropbearWin 阶段交接与进度台账（更新：2026-12-06）
 
-> 当前状态：**M2–M7 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.97.1`，二进制 SHA-256 见第八节，顶部胶囊状态条已统一调整为 `"Cua is using your computer · Esc to cancel"` 并在 110 Session 2 完成实机核验闭环）。
+> 当前状态：**M2–M8 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.97.2`，内存级原生内置 `@oai/sky` 与人性化 `cua` 增强，双机 `node_repl` / `cua_repl` 已彻底摆脱旧 Node+Swift 进程链直连单 EXE，详情见第八、九节）。
 
 ## 一、已完成并在线上生效的内容（Completed & Live）
 
@@ -135,3 +135,18 @@
   - 实时查询 `127.0.0.1:49722` UDP `"snapshot"` 返回 `active: true`、`using_text: "Cua is using your computer"`、`cancel_text: "Esc to cancel"`、`cur_x: 960`、`cur_y: 540`、`master_op: 1`。
   - 执行 `screenshot --session 2 --max-width 1280 --format jpeg --quality 65 --include-overlay`（`mode: "composited_windows"`），产物 `1280×720`（原始 `1920×1080`），`58,486 B`，SHA-256 `A43C782B0F110E33B83E9B0079A76E5F536BB79B0045DEC7C054A35766769F18`；肉眼核验确认顶部 `y=56px` `#0073D2` 胶囊卡片清晰呈现 **`"Cua is using your computer · Esc to cancel"`**，四边 `96px` `#339CFF` 呼吸渐变与中央贝塞尔雾化光标完整无遮挡。
   - 优雅关闭临时画板、执行 `cua --session 2 turn-ended` 返回 `ok` 并清理临时截图后复核确认：`mspaint=0`、`overlay_daemon=0`。
+
+## 九、M8 原生内置 `@oai/sky`、易用性增强与双机 `node_repl` 彻底替换（`v2026.97.2`，2026-12-06）
+
+- **内存级内置 `@oai/sky` 与人性化 `cua` 增强（不再照搬上游繁琐桎梏）**：
+  - `src/qjs_modules.rs` / `src/qjs_runtime.js` / `src/qjs.rs`：原生内置 `@oai/sky`（`import { sky } from "@oai/sky"`、`require("@oai/sky")`、`globalThis.sky` 完整 `window2` 接口）与 `@oai/cua`，零外部 Node.js 或 Swift helper 依赖。
+  - `src/cua.rs` / `src/qjs.rs`：`cua.launchApp("mspaint.exe")` / `cua.computer.launch_app` / `sky.launch_app` 直接返回已绑定的窗口句柄，无需二次 `getApp`；新增 `app.focus()`、`app.maximize()`、`app.minimize()`、`app.restore()`、`app.close()`（及 `sky.*_window`）；截图后自动按窗口记忆并续接最新 `screenshotId`；`app.scroll` 支持默认 `120px`；补齐 `Numpad_0..9`、`greater/less/colon` 等按键别名及 CLI `cua launch/focus/maximize/close/key/type` 位置参数简写。
+
+- **构建、单测与双机热升级（`DropbearWin-2026.97.2`）**：
+  - 宿主机单测 **65/65 通过**（含新增 `test_sky_module_and_ergonomic_cua_helpers`），Windows 原生 `tests/e2e_native.py` **9/9 通过**。
+  - 全架构产物（`dist/build-manifest.json`）：`dropbear-win-x64.exe`（`8,009,728 B`，SHA-256 `B42DD1759936F2B4339DFB8BEFCBC2285D67C52DECEF0505BFDBFBC991D9DC20`）、`dropbear-win-x86.exe`（`7,983,616 B`，SHA-256 `1F531A9893424D1489FD7C5CB1904937AB1387BA772DFE247C37ABF2AB896C8F`）、`wsl-bridge.exe`（`1,238,528 B`，SHA-256 `5F678106F28291FFCCEB14E631F1F72C13011C729971C4F6C687A2412CB41D13`）。
+  - 双机零停机热升级与 6 处 `SKILL.md` 同步：`192.168.30.144` 切换至 `g34`（PID `24052`），`192.168.30.110` 切换至 `g23`（PID `9076`）。
+
+- **双机旧 `node_repl` 彻底清理替换与 `110` `Session 2` 实机验证**：
+  - 已从 `144` 与 `110` 的 `.codex/config.toml` 中彻底移除旧版 `cua_node\bin\node_repl.exe` 及全部 `[mcp_servers.node_repl.env]` 随机管道依赖，将 `[mcp_servers.node_repl]` 与 `[mcp_servers.cua_repl]`（连同 `.claude.json` 与 `144` `.dsh` `@local/cua-amiya`）统一指向 `DropbearWin --cua-mcp`。
+  - 在 `110` `Session 2`（`zcode`）实机通过 `--cua-mcp --session 2` 连续跑通 `import("@oai/sky")`（`launch_app` -> `maximize_window` -> `get_window_state` -> `close_window`）与 `cua.launchApp`（`maximize` -> `close`）及 `turn_ended`，复核 `s2MspaintWindows = 0`。

@@ -12,6 +12,8 @@ fn builtin(name: &str) -> Option<&str> {
         "std" | "qjs:std" => "std",
         "os" | "qjs:os" => "os",
         "bjson" | "qjs:bjson" => "bjson",
+        "sky" | "@oai/sky" => "sky",
+        "cua" | "@oai/cua" => "cua",
         "https" => "http",
         "fs" | "path" | "proc" | "child_process" | "http" | "net"
         | "crypto" | "url" | "util" | "events" => name,

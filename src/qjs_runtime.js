@@ -586,8 +586,10 @@
   };
   const events = Object.assign(EventEmitter, {EventEmitter, once});
   const builtins = {fs, path, proc, child_process:child, http, https:http, net, crypto, url:{URL, URLSearchParams},
-    util:{format, inspect, promisify, TextEncoder, TextDecoder}, events, std, os, bjson};
-  const aliases = {'qjs:std':'std', 'qjs:os':'os', 'qjs:bjson':'bjson'};
+    util:{format, inspect, promisify, TextEncoder, TextDecoder}, events, std, os, bjson,
+    sky:{ get sky() { return globalThis.sky; }, get cua() { return globalThis.cua; } },
+    cua:{ get cua() { return globalThis.cua; }, get sky() { return globalThis.sky; } }};
+  const aliases = {'qjs:std':'std', 'qjs:os':'os', 'qjs:bjson':'bjson', '@oai/sky':'sky', '@oai/cua':'cua'};
   function builtin(id) {
     const clean = id.startsWith('node:') ? id.slice(5) : id;
     const name = Object.hasOwn(aliases, clean) ? aliases[clean] : clean;

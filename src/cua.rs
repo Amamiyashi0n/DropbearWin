@@ -179,8 +179,8 @@ pub fn parse_key_combo_to_vk(combo: &str) -> Result<Vec<u16>, String> {
             "ctrl" | "control" | "control_l" | "control_r" => 0x11,
             "alt" | "alt_l" | "alt_r" | "meta_l" | "meta_r" => 0x12,
             "shift" | "shift_l" | "shift_r" => 0x10,
-            "win" | "meta" | "super" | "super_l" | "cmd" => 0x5B,
-            "super_r" => 0x5C,
+            "win" | "lwin" | "meta" | "super" | "super_l" | "cmd" => 0x5B,
+            "rwin" | "super_r" => 0x5C,
             "apps" | "menu" | "menu_key" => 0x5D,
             "enter" | "return" | "kp_enter" => 0x0D,
             "tab" | "iso_left_tab" => 0x09,
@@ -202,28 +202,28 @@ pub fn parse_key_combo_to_vk(combo: &str) -> Result<Vec<u16>, String> {
             "scroll_lock" | "scrolllock" => 0x91,
             "print" | "printscreen" | "sys_req" => 0x2C,
             "pause" | "break" => 0x13,
-            "kp_0" => 0x60,
-            "kp_1" => 0x61,
-            "kp_2" => 0x62,
-            "kp_3" => 0x63,
-            "kp_4" => 0x64,
-            "kp_5" => 0x65,
-            "kp_6" => 0x66,
-            "kp_7" => 0x67,
-            "kp_8" => 0x68,
-            "kp_9" => 0x69,
+            "kp_0" | "numpad_0" => 0x60,
+            "kp_1" | "numpad_1" => 0x61,
+            "kp_2" | "numpad_2" => 0x62,
+            "kp_3" | "numpad_3" => 0x63,
+            "kp_4" | "numpad_4" => 0x64,
+            "kp_5" | "numpad_5" => 0x65,
+            "kp_6" | "numpad_6" => 0x66,
+            "kp_7" | "numpad_7" => 0x67,
+            "kp_8" | "numpad_8" => 0x68,
+            "kp_9" | "numpad_9" => 0x69,
             "kp_multiply" => 0x6A,
             "kp_add" => 0x6B,
             "kp_separator" => 0x6C,
             "kp_subtract" => 0x6D,
             "kp_decimal" => 0x6E,
             "kp_divide" => 0x6F,
-            "minus" | "-" => 0xBD,
+            "minus" | "underscore" | "-" | "_" => 0xBD,
             "equal" | "plus" | "=" | "+" => 0xBB,
-            "comma" | "," => 0xBC,
-            "period" | "." => 0xBE,
-            "slash" | "/" => 0xBF,
-            "semicolon" | ";" => 0xBA,
+            "comma" | "less" | "," | "<" => 0xBC,
+            "period" | "greater" | "." | ">" => 0xBE,
+            "slash" | "question" | "/" | "?" => 0xBF,
+            "semicolon" | "colon" | ";" | ":" => 0xBA,
             "apostrophe" | "quotedbl" | "'" => 0xDE,
             "bracketleft" | "[" => 0xDB,
             "bracketright" | "]" => 0xDD,
@@ -603,6 +603,15 @@ pub fn cli_tokens_to_request(tokens: &[String]) -> Result<Value, String> {
             "--no-diff" | "--disable-diffing" => { req.insert("disableDiffing".into(), Value::Bool(true)); }
             "--get" => { req.insert("get".into(), Value::Bool(true)); }
             "--stop" => { req.insert("stop".into(), Value::Bool(true)); }
+            other if !other.starts_with('-') => {
+                let act = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if (act == "launch" || act == "launch_app") && !req.contains_key("app") { req.insert("app".into(), json!(other)); }
+                else if matches!(act, "focus" | "maximize" | "minimize" | "restore" | "close") && !req.contains_key("hwnd") && !req.contains_key("title") {
+                    if let Ok(h) = parse_hwnd_str(other) { req.insert("hwnd".into(), json!(h)); } else { req.insert("title".into(), json!(other)); }
+                } else if matches!(act, "key" | "keys" | "presskey") && !req.contains_key("keys") { req.insert("keys".into(), json!(other)); }
+                else if act == "type" && !req.contains_key("text") { req.insert("text".into(), json!(other)); }
+                else { return Err(format!("unknown cua option '{}'", other)); }
+            }
             other => return Err(format!("unknown cua option '{}'", other)),
         }
         i += 1;
@@ -710,8 +719,9 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
         GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        SetForegroundWindow, SetProcessDPIAware, ShowWindow, GWL_STYLE, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WHEEL_DELTA,
+        PostMessageW, SetForegroundWindow, SetProcessDPIAware, ShowWindow, GWL_STYLE,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WHEEL_DELTA, WM_CLOSE,
         WS_POPUP,
     };
 
@@ -1419,7 +1429,21 @@ mod imp {
                     "state": ax,
                 }))
             }
-            "focus" => {
+            "maximize" | "minimize" | "restore" => {
+                let w = find_window_from_req(req)?;
+                let cmd = match action.as_str() { "maximize" => SW_MAXIMIZE, "minimize" => SW_MINIMIZE, _ => SW_RESTORE };
+                unsafe { ShowWindow(w.hwnd as HWND, cmd); }
+                thread::sleep(Duration::from_millis(80));
+                cua_ax::record_mutation(sid);
+                Ok(json!({ "ok": true, "session_id": sid, "action": action, "hwnd": w.hwnd, "title": w.title }))
+            }
+            "close" => {
+                let w = find_window_from_req(req)?;
+                let ok = unsafe { PostMessageW(w.hwnd as HWND, WM_CLOSE, 0, 0) != 0 };
+                cua_ax::record_mutation(sid);
+                Ok(json!({ "ok": ok, "session_id": sid, "action": "close", "hwnd": w.hwnd, "title": w.title }))
+            }
+            "focus" | "activate" => {
                 let w = find_window_from_req(req)?;
                 let f = activate_window(w.hwnd)?;
                 overlay_sync_win(sid, &f)?;
@@ -1821,8 +1845,8 @@ mod imp {
         if action.eq_ignore_ascii_case("launch") || action.eq_ignore_ascii_case("launch_app") {
             let raw_app = req.get("app").and_then(|v| v.as_str()).ok_or("missing app to launch")?;
             let (prog, extra_args, exe_hint) = resolve_windows_app_launch(raw_app)?;
-            let count_matching = |hint: &str| -> usize {
-                if hint.is_empty() { return 0; }
+            let query_matching = |hint: &str| -> Vec<Value> {
+                if hint.is_empty() { return Vec::new(); }
                 let mut q = serde_json::Map::new();
                 q.insert("action".into(), json!("listWindows"));
                 if let Some(sid) = req.get("sessionId") { q.insert("sessionId".into(), sid.clone()); }
@@ -1831,11 +1855,12 @@ mod imp {
                 dispatch_cua_win(&Value::Object(q))
                     .ok()
                     .and_then(|r| r.get("windows").and_then(|w| w.as_array()).map(|arr| {
-                        arr.iter().filter(|it| it.get("app").and_then(|a| a.as_str()).map(|a| a.to_ascii_lowercase().contains(&stem)).unwrap_or(false)).count()
+                        arr.iter().filter(|it| it.get("app").and_then(|a| a.as_str()).map(|a| a.to_ascii_lowercase().contains(&stem)).unwrap_or(false)).cloned().collect()
                     }))
-                    .unwrap_or(0)
+                    .unwrap_or_default()
             };
-            let before_count = count_matching(&exe_hint);
+            let before_wins = query_matching(&exe_hint);
+            let before_ids: Vec<i64> = before_wins.iter().filter_map(|w| w.get("hwnd").or_else(|| w.get("id")).and_then(|v| v.as_i64())).collect();
             let mut launch_args = Vec::new();
             if let Some(sid) = req.get("sessionId").and_then(|v| v.as_u64()) {
                 launch_args.push("--session".to_string());
@@ -1851,18 +1876,22 @@ mod imp {
             if code != 0 {
                 return Err(format!("launch '{}' (resolved '{}') failed (exit={})", raw_app, prog, code));
             }
+            let mut launched_win: Option<Value> = None;
             if !exe_hint.is_empty() {
                 let deadline = Instant::now() + Duration::from_millis(3200);
                 while Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(160));
-                    if count_matching(&exe_hint) > before_count {
-                        break;
-                    }
+                    let cur = query_matching(&exe_hint);
+                    if let Some(nw) = cur.iter().find(|w| w.get("hwnd").or_else(|| w.get("id")).and_then(|v| v.as_i64()).map(|id| !before_ids.contains(&id)).unwrap_or(false)).cloned().or_else(|| if cur.len() > before_wins.len() { cur.first().cloned() } else { None }) { launched_win = Some(nw); break; }
                 }
-            } else {
-                thread::sleep(Duration::from_millis(450));
+            } else { thread::sleep(Duration::from_millis(450)); }
+            let mut out = json!({ "ok": true, "action": "launch", "app": raw_app, "resolved": prog });
+            if let (Some(obj), Some(nw)) = (out.as_object_mut(), launched_win) {
+                if let Some(id) = nw.get("hwnd").or_else(|| nw.get("id")) { obj.insert("windowId".into(), id.clone()); }
+                if let Some(t) = nw.get("title") { obj.insert("title".into(), t.clone()); }
+                if let Some(a) = nw.get("app") { obj.insert("matchedApp".into(), a.clone()); }
             }
-            return Ok(json!({ "ok": true, "action": "launch", "app": raw_app, "resolved": prog }));
+            return Ok(out);
         }
 
         // Browser CDP commands operate over 127.0.0.1 TCP and can run directly if already in user session,

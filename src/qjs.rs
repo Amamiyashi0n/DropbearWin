@@ -460,6 +460,7 @@ const BOOTSTRAP_JS: &str = r#"
   globalThis.__cuaShownDocs = [];
   globalThis.__cuaShownBrowserIds = {};
   globalThis.__cuaNodeModuleDirs = [];
+  globalThis.__cuaLastShotByWin = {};
     function _pushTextBlock(text, isAutoObs) {
     if (Array.isArray(globalThis.__cuaEmittedBlocks)) {
       globalThis.__cuaEmittedBlocks.push({ type: 'text', text: String(text) });
@@ -883,6 +884,7 @@ const BOOTSTRAP_JS: &str = r#"
         const mapped = _normalizeSortedRegions(res.screenshots);
         _emitWindowsRegions(mapped);
         const regs = mapped.map((m) => m.region);
+        const mainShot = regs.find((r) => r.zIndex === 0) || regs[0]; if (mainShot && mainShot.id) globalThis.__cuaLastShotByWin[winId] = mainShot.id;
         _emitObs('screenshot', { windowId: winId, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, width: x.width, height: x.height, path: x.path })) });
         return regs.length === 1 ? regs[0].bytes : regs;
       },
@@ -896,6 +898,7 @@ const BOOTSTRAP_JS: &str = r#"
         const mapped = _normalizeSortedRegions(res.screenshots);
         _emitWindowsRegions(mapped);
         const regs = mapped.map((m) => m.region);
+        const mainCombo = regs.find((r) => r.zIndex === 0) || regs[0]; if (mainCombo && mainCombo.id) globalThis.__cuaLastShotByWin[winId] = mainCombo.id;
         _emitObs('ax_and_screenshot', { windowId: winId, state: res.state, regions: regs.map((x) => ({ id: x.id, zIndex: x.zIndex, path: x.path })) });
         return regs.length === 1
           ? { state: res.state, screenshot: regs[0].bytes }
@@ -909,32 +912,26 @@ const BOOTSTRAP_JS: &str = r#"
         if (typeof target === 'number') {
           _cuaCall({ action: 'click', windowId: winId, elementIndex: target, mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount });
         } else if (Array.isArray(target) && target.length === 2) {
-          _cuaCall({ action: 'click', windowId: winId, x: target[0], y: target[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, screenshotId: opts && opts.screenshotId });
-        } else {
-          throw new Error('click target must be elementIndex (number) or [x, y]');
-        }
+          const sid = (opts && opts.screenshotId) || globalThis.__cuaLastShotByWin[winId];
+          _cuaCall({ action: 'click', windowId: winId, x: target[0], y: target[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, screenshotId: sid });
+        } else { throw new Error('click target must be elementIndex (number) or [x, y]'); }
       },
       async drag(from, to, opts) {
         _requireComputer();
-        _cuaCall({ action: 'drag', windowId: winId, from, to, screenshotId: opts && opts.screenshotId });
+        const sid = (opts && opts.screenshotId) || globalThis.__cuaLastShotByWin[winId];
+        _cuaCall({ action: 'drag', windowId: winId, from, to, screenshotId: sid });
       },
       async scroll(target, direction, distance) {
         _requireComputer();
         if (!Array.isArray(target) || target.length !== 2 || typeof target[0] !== 'number' || typeof target[1] !== 'number') {
           throw new Error('Windows native app.scroll requires [x, y] coordinate target, not elementIndex');
         }
-        if (!distance || typeof distance !== 'object' || typeof distance.pixels !== 'number' || !(distance.pixels > 0)) {
+        const nd = distance === undefined ? { pixels: 120 } : (typeof distance === 'number' ? { pixels: distance } : distance);
+        if (!nd || typeof nd !== 'object' || typeof nd.pixels !== 'number' || !(nd.pixels > 0)) {
           throw new Error('Windows native app.scroll requires { pixels: number } with pixels > 0');
         }
-        _cuaCall({
-          action: 'scroll',
-          windowId: winId,
-          x: target[0],
-          y: target[1],
-          direction: String(direction),
-          pixels: distance.pixels,
-          screenshotId: distance.screenshotId,
-        });
+        const sid = nd.screenshotId || globalThis.__cuaLastShotByWin[winId];
+        _cuaCall({ action: 'scroll', windowId: winId, x: target[0], y: target[1], direction: String(direction), pixels: nd.pixels, screenshotId: sid });
       },
       async paste(text, opts) {
         _requireComputer();
@@ -968,6 +965,12 @@ const BOOTSTRAP_JS: &str = r#"
         _requireComputer();
         _cuaCall({ action: 'performSecondaryAction', windowId: winId, elementIndex, secondaryAction: String(action) });
       },
+      async focus() { _requireComputer(); return _cuaCall({ action: 'focus', windowId: winId }); },
+      async activate() { _requireComputer(); return _cuaCall({ action: 'focus', windowId: winId }); },
+      async maximize() { _requireComputer(); return _cuaCall({ action: 'maximize', windowId: winId }); },
+      async minimize() { _requireComputer(); return _cuaCall({ action: 'minimize', windowId: winId }); },
+      async restore() { _requireComputer(); return _cuaCall({ action: 'restore', windowId: winId }); },
+      async close() { _requireComputer(); return _cuaCall({ action: 'close', windowId: winId }); },
     };
   }
 
@@ -1089,15 +1092,22 @@ const BOOTSTRAP_JS: &str = r#"
     };
   }
 
+  async function _launchAndBindApp(input) {
+    _requireComputer();
+    const appStr = typeof input === 'string' ? input : (input && input.app ? String(input.app) : '');
+    if (!appStr) throw new Error('launch_app requires an app string or { app }');
+    const res = _cuaCall({ action: 'launch_app', app: appStr }) || {};
+    if (typeof res.windowId === 'number') {
+      return Object.assign(_makeApp({ windowId: res.windowId, app: res.matchedApp || appStr, title: res.title || '' }), res);
+    }
+    return res;
+  }
   const cuaObj = {
-    computer: {
-      target: 'windows',
-      async launch_app(input) {
-        _requireComputer();
-        if (!input || !input.app) throw new Error('launch_app requires { app }');
-        _cuaCall({ action: 'launch_app', app: String(input.app) });
-      },
-    },
+    computer: { target: 'windows', launch_app: _launchAndBindApp },
+    launchApp: _launchAndBindApp,
+    async move(xy, opts) { _requireComputer(); if (!Array.isArray(xy) || xy.length !== 2) throw new Error('cua.move expects [x, y]'); return _cuaCall({ action: 'move', x: xy[0], y: xy[1], windowId: opts && opts.windowId, screenshotId: opts && opts.screenshotId }); },
+    async click(xy, opts) { _requireComputer(); if (!Array.isArray(xy) || xy.length !== 2) throw new Error('cua.click expects [x, y]'); return _cuaCall({ action: 'click', x: xy[0], y: xy[1], mouseButton: opts && opts.mouseButton, clickCount: opts && opts.clickCount, windowId: opts && opts.windowId, screenshotId: opts && opts.screenshotId }); },
+    async pressKey(combo, opts) { _requireComputer(); return _cuaCall({ action: 'pressKey', key: String(combo), windowId: opts && opts.windowId }); },
     async initialize(opts) {
       return await cuaObj.getState(opts);
     },
@@ -1214,7 +1224,74 @@ const BOOTSTRAP_JS: &str = r#"
     list: (opts) => cuaObj.listBrowsers(opts),
     get: (opts) => cuaObj.getBrowser(opts),
   };
+  function _skyWinId(win) {
+    if (typeof win === 'number') return win;
+    if (win && typeof win === 'object') {
+      if (typeof win.id === 'number') return win.id;
+      if (typeof win.windowId === 'number') return win.windowId;
+      if (typeof win.hwnd === 'number') return win.hwnd;
+    }
+    throw new Error('sky requires a Window ({ id }) or numeric window id');
+  }
+  function _toSkyWin(w) {
+    const id = typeof w.id === 'number' ? w.id : (typeof w.windowId === 'number' ? w.windowId : Number(w.hwnd));
+    const out = { id, app: String(w.app || w.app_path || '') };
+    if (w.title !== undefined && w.title !== null) out.title = String(w.title);
+    return out;
+  }
+  const skyObj = {
+    target: 'windows',
+    async list_windows() { _requireComputer(); return ((_cuaCall({ action: 'listWindows' })).windows || []).map(_toSkyWin); },
+    async get_window(input) {
+      _requireComputer(); const id = _skyWinId(input);
+      const found = ((_cuaCall({ action: 'listWindows' })).windows || []).find((w) => w.hwnd === id || w.id === id || w.windowId === id);
+      if (found) return _toSkyWin(found);
+      const r = _cuaCall({ action: 'getApp', windowId: id });
+      return { id: r.windowId, app: String((input && input.app) || r.app || ''), title: r.title || '' };
+    },
+    async list_apps() {
+      _requireComputer(); const byApp = new Map();
+      for (const w of ((_cuaCall({ action: 'listWindows' })).windows || [])) {
+        const k = String(w.app_path || w.app || 'unknown');
+        if (!byApp.has(k)) byApp.set(k, { id: k, displayName: String(w.app || k), isRunning: true, windows: [] });
+        byApp.get(k).windows.push(_toSkyWin(w));
+      }
+      return Array.from(byApp.values());
+    },
+    async launch_app(input) {
+      const r = await _launchAndBindApp(input);
+      if (r && typeof r.windowId === 'number') return { id: r.windowId, app: String(r.matchedApp || r.app || ''), title: r.title || '' };
+    },
+    async get_window_state(input) {
+      _requireComputer(); if (!input || !input.window) throw new Error('get_window_state requires { window }');
+      const winId = _skyWinId(input.window), wantShot = input.include_screenshot !== false, wantText = Boolean(input.include_text);
+      let stateText = null, rawShots = [];
+      if (wantShot && wantText) { const r = _cuaCall({ action: 'getAXStateAndScreenshot', windowId: winId, disableDiffing: true, base64: true }); stateText = r.state || ''; rawShots = r.screenshots || []; }
+      else if (wantShot) { rawShots = (_cuaCall({ action: 'getScreenshot', windowId: winId, base64: true })).screenshots || []; }
+      else if (wantText) { stateText = (_cuaCall({ action: 'getAXState', windowId: winId, disableDiffing: true })).state || ''; }
+      if (wantText && stateText !== null) _pushTextBlock(stateText, true);
+      const mapped = _normalizeSortedRegions(rawShots);
+      if (wantShot) _emitWindowsRegions(mapped);
+      const m0 = mapped.find((m) => m.region.zIndex === 0) || mapped[0];
+      if (m0 && m0.region.id) globalThis.__cuaLastShotByWin[winId] = m0.region.id;
+      const screenshots = mapped.map((m) => ({ id: m.region.id, zIndex: m.region.zIndex, width: m.region.width, height: m.region.height, originX: m.region.originX, originY: m.region.originY, url: 'data:' + (m.mimeType || 'image/png') + ';base64,' + (m.rawB64 || '') }));
+      return { window: typeof input.window === 'object' ? _toSkyWin(input.window) : { id: winId, app: '' }, accessibility: wantText ? { tree: stateText || '' } : null, screenshots };
+    },
+    async click(i) { _requireComputer(); const w = _skyWinId(i && i.window); if (typeof i.element_index === 'number') _cuaCall({ action: 'click', windowId: w, elementIndex: i.element_index, mouseButton: i.mouse_button, clickCount: i.click_count }); else if (typeof i.x === 'number' && typeof i.y === 'number') _cuaCall({ action: 'click', windowId: w, x: i.x, y: i.y, mouseButton: i.mouse_button, clickCount: i.click_count, screenshotId: i.screenshotId || globalThis.__cuaLastShotByWin[w] }); else throw new Error('sky.click requires element_index or x and y'); },
+    async press_key(i) { _requireComputer(); _cuaCall({ action: 'pressKey', windowId: _skyWinId(i && i.window), key: String(i.key) }); },
+    async type_text(i) { _requireComputer(); const req = { action: 'typeText', windowId: _skyWinId(i && i.window), text: String(i.text ?? '') }; if (typeof i.element_index === 'number') req.elementIndex = i.element_index; _cuaCall(req); },
+    async scroll(i) { _requireComputer(); const w = _skyWinId(i && i.window), sid = i.screenshotId || globalThis.__cuaLastShotByWin[w], sx = Number(i.scrollX || 0), sy = Number(i.scrollY || 0); if (sy !== 0) _cuaCall({ action: 'scroll', windowId: w, x: i.x, y: i.y, direction: sy > 0 ? 'down' : 'up', pixels: Math.abs(sy), screenshotId: sid }); if (sx !== 0) _cuaCall({ action: 'scroll', windowId: w, x: i.x, y: i.y, direction: sx > 0 ? 'right' : 'left', pixels: Math.abs(sx), screenshotId: sid }); },
+    async set_value(i) { _requireComputer(); _cuaCall({ action: 'setValue', windowId: _skyWinId(i && i.window), elementIndex: i.element_index, value: String(i.value ?? '') }); },
+    async drag(i) { _requireComputer(); const w = _skyWinId(i && i.window); _cuaCall({ action: 'drag', windowId: w, from: [i.from_x, i.from_y], to: [i.to_x, i.to_y], screenshotId: i.screenshotId || globalThis.__cuaLastShotByWin[w] }); },
+    async perform_secondary_action(i) { _requireComputer(); _cuaCall({ action: 'performSecondaryAction', windowId: _skyWinId(i && i.window), elementIndex: i.element_index, secondaryAction: String(i.action) }); },
+    async activate_window(i) { _requireComputer(); _cuaCall({ action: 'focus', windowId: _skyWinId(i && i.window) }); },
+    async maximize_window(i) { _requireComputer(); _cuaCall({ action: 'maximize', windowId: _skyWinId(i && i.window) }); },
+    async minimize_window(i) { _requireComputer(); _cuaCall({ action: 'minimize', windowId: _skyWinId(i && i.window) }); },
+    async restore_window(i) { _requireComputer(); _cuaCall({ action: 'restore', windowId: _skyWinId(i && i.window) }); },
+    async close_window(i) { _requireComputer(); _cuaCall({ action: 'close', windowId: _skyWinId(i && i.window) }); },
+  };
   globalThis.cua = cuaObj;
+  globalThis.sky = skyObj;
   globalThis.__dropbear_fmt = fmt;
 })();
 "#;
@@ -2727,6 +2804,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t_surf.value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn test_sky_module_and_ergonomic_cua_helpers() {
+        let (_rt, ctx, out_b, err_b) = init_persistent_repl_runtime().unwrap();
+        let code = r#"
+            const { sky } = await import("@oai/sky");
+            const cjsSky = require("@oai/sky").sky;
+            const calls = [];
+            const fakePng = base64.encode(new Uint8Array([0x89, 0x50, 0x4E, 0x47]));
+            globalThis.__cuaTransportOverride = (req) => {
+                calls.push(req);
+                if (req.action === "launch_app") return { ok: true, windowId: 901, title: "Untitled - Paint", matchedApp: "mspaint.exe", resolved: "mspaint.exe" };
+                if (req.action === "listWindows") return { windows: [{ hwnd: 901, app: "mspaint.exe", app_path: "C:/Windows/System32/mspaint.exe", title: "Untitled - Paint" }] };
+                if (req.action === "getAXStateAndScreenshot" || req.action === "getScreenshot") {
+                    return { state: "Window hwnd=901\n  1 button Save", screenshots: [{ id: "win-901", zIndex: 0, base64_png: fakePng, width: 800, height: 600 }] };
+                }
+                return { ok: true };
+            };
+            const app = await cua.launchApp("mspaint.exe");
+            await app.maximize();
+            await app.getScreenshot();
+            await app.click([120, 140]);
+            await app.scroll([120, 140], "down");
+            await app.close();
+            const apps = await sky.list_apps();
+            const st = await sky.get_window_state({ window: apps[0].windows[0], include_screenshot: true, include_text: true });
+            await sky.click({ window: st.window, x: 50, y: 60 });
+            await sky.drag({ window: st.window, from_x: 10, from_y: 20, to_x: 30, to_y: 40 });
+            await sky.scroll({ window: st.window, x: 50, y: 60, scrollX: 0, scrollY: 120 });
+            nodeRepl.write("sky_ok=" + [
+                sky === cjsSky, sky.target === "windows", app.windowId === 901,
+                st.accessibility.tree.includes("button Save"), st.screenshots.length === 1 && st.screenshots[0].id === "win-901",
+                calls.some(c => c.action === "maximize" && c.windowId === 901), calls.some(c => c.action === "close" && c.windowId === 901),
+                calls.some(c => c.action === "click" && c.x === 120 && c.screenshotId === "win-901"),
+                calls.some(c => c.action === "click" && c.x === 50 && c.screenshotId === "win-901"),
+                calls.some(c => c.action === "drag" && c.screenshotId === "win-901"),
+            ].join(","));
+        "#;
+        let res = eval_on_repl_context(&ctx, &out_b, &err_b, code).unwrap();
+        let txt = res.content.iter().filter_map(|b| match b { ReplContentBlock::Text(s) => Some(s.as_str()), _ => None }).collect::<Vec<_>>().join("
+");
+        assert!(txt.contains("sky_ok=true,true,true,true,true,true,true,true,true,true"), "sky checks failed: {}", txt);
     }
 
     #[test]
