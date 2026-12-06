@@ -818,11 +818,8 @@ mod imp {
             return Ok(None);
         };
         let name = image.file_name().expect("Supervisor image name").to_string_lossy();
-        // The live Supervisor can already be running from the renamed image.
-        let installed_name = match name.split_once(".exe.prev.") {
-            Some((stem, _)) => format!("{}.exe", stem),
-            None => name.into_owned(),
-        };
+        // The live Supervisor can already be running from the renamed image (.exe.prev or .exe.prev.<rand>).
+        let installed_name = super::base_installed_name(&name);
         Ok(Some(dir.join(installed_name)))
     }
 
@@ -830,13 +827,31 @@ mod imp {
         dir.join(crate::service::INSTALLED_MARKER_FILE).is_file()
     }
 
+    fn sweep_unlocked_prev_binaries(install_dir: &Path) -> usize {
+        let mut removed = 0usize;
+        if let Ok(rd) = std::fs::read_dir(install_dir) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if fname.ends_with(".exe.prev") || fname.contains(".exe.prev.") {
+                    if std::fs::remove_file(entry.path()).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
     fn install_maintenance(installed: &Path) -> Value {
-        let shims = crate::service::ensure_cli_shims_in_dir(installed.parent().expect("installation directory"), installed);
+        let install_dir = installed.parent().expect("installation directory");
+        let shims = crate::service::ensure_cli_shims_in_dir(install_dir, installed);
+        let swept_prev = sweep_unlocked_prev_binaries(install_dir);
         let configs = crate::service::sanitize_all_codex_configs_on_host();
         let ok = shims.is_ok() && configs.iter().all(|r| r.get("error").is_none());
         json!({
             "ok": ok,
             "cli_shims_error": shims.err().map(|e| e.to_string()),
+            "swept_prev_binaries": swept_prev,
             "codex_configs_cleaned": configs,
         })
     }
@@ -1228,14 +1243,31 @@ mod imp {
                 "sync_installed": sync_installed,
             }),
         )?;
-        if sync_installed && resp["synced_installed"] == true
+        if sync_installed
+            && resp["ok"] == true
             && resp["new_version"] == agent::SERVER_VERSION
             && resp.get("install_maintenance").is_none()
         {
-            resp["install_maintenance"] = json!({
-                "status": "delegated_to_worker",
-                "details": "Legacy Supervisor cannot report the worker's maintenance outcome. Check service.log for the new worker PID.",
-            });
+            let inst_dir = crate::service::default_install_dir();
+            let inst_exe = inst_dir.join("dropbear-win-x64.exe");
+            if managed_install(&inst_dir) && inst_exe.exists() {
+                match sync_installed_executable(Path::new(clean_path), &inst_exe) {
+                    Ok(did_sync) => {
+                        if did_sync {
+                            resp["synced_installed"] = Value::Bool(true);
+                        }
+                        resp["install_maintenance"] = install_maintenance(&inst_exe);
+                    }
+                    Err(e) => {
+                        resp["sync_warning"] = Value::String(e);
+                    }
+                }
+            } else {
+                resp["install_maintenance"] = json!({
+                    "status": "delegated_to_worker",
+                    "details": "Legacy Supervisor cannot report the worker's maintenance outcome. Check service.log for the new worker PID.",
+                });
+            }
         }
         let pretty = serde_json::to_string_pretty(&resp).unwrap_or_else(|_| resp.to_string());
         if resp["ok"] != true {
@@ -1279,8 +1311,24 @@ mod imp {
     }
 }
 
+pub(crate) fn base_installed_name(name: &str) -> String {
+    if let Some((stem, _)) = name.split_once(".exe.prev.") {
+        format!("{}.exe", stem)
+    } else if let Some(stem) = name.strip_suffix(".exe.prev") {
+        format!("{}.exe", stem)
+    } else {
+        name.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_base_installed_name_strips_both_prev_forms() {
+        assert_eq!(super::base_installed_name("dropbear-win-x64.exe"), "dropbear-win-x64.exe");
+        assert_eq!(super::base_installed_name("dropbear-win-x64.exe.prev"), "dropbear-win-x64.exe");
+        assert_eq!(super::base_installed_name("dropbear-win-x64.exe.prev.1234.abcd"), "dropbear-win-x64.exe");
+    }
     use super::*;
 
     #[tokio::test]

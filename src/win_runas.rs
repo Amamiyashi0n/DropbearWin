@@ -987,11 +987,30 @@ fn desktop_launch_win(
         Some(0) => return Err("Session 0 is rejected for --desktop-launch".to_string()),
         Some(sid) => sid,
         None => {
-            let c = unsafe { WTSGetActiveConsoleSessionId() };
-            if c == 0 || c == 0xFFFF_FFFF {
-                return Err("no active console desktop session available".to_string());
+            if let Some(exp) = expect_user {
+                let matches_exp = |d: &str, u: &str| {
+                    u.eq_ignore_ascii_case(exp) || format!("{}\\{}", d, u).eq_ignore_ascii_case(exp)
+                };
+                sessions
+                    .iter()
+                    .find(|s| matches_exp(&s.domain, &s.username) && s.state == "Active")
+                    .or_else(|| sessions.iter().find(|s| matches_exp(&s.domain, &s.username)))
+                    .map(|s| s.session_id)
+                    .ok_or_else(|| format!("no logged-on session found for expected user '{}'", exp))?
+            } else {
+                let c = unsafe { WTSGetActiveConsoleSessionId() };
+                if c != 0 && c != 0xFFFF_FFFF && sessions.iter().any(|s| s.session_id == c && s.state == "Active") {
+                    c
+                } else {
+                    sessions
+                        .iter()
+                        .find(|s| s.state == "Active")
+                        .or_else(|| if c != 0 && c != 0xFFFF_FFFF { sessions.iter().find(|s| s.session_id == c) } else { None })
+                        .or_else(|| sessions.first())
+                        .map(|s| s.session_id)
+                        .ok_or_else(|| "no active desktop session available".to_string())?
+                }
             }
-            c
         }
     };
 

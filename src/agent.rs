@@ -109,7 +109,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         "path_refreshed": true,
         "desktop_launch": {
             "command": "--desktop-launch",
-            "target": "console-or-explicit-session",
+            "target": "active-or-explicit-session",
             "token": "selected-session-user",
             "arbitrary_session": true,
             "session_option": "--session",

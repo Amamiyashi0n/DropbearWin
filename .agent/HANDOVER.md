@@ -191,3 +191,14 @@
   - 宿主机单测 **66/66 通过**，Windows 原生 `tests/e2e_native.py` **9/9 通过**；全架构产物：`dropbear-win-x64.exe`（`12,390,912 B`，SHA-256 `6C833BF233A9E3BE6A7AC17BF46DBBF696D867A5335690A840FAACCEA70BD72C`）、`dropbear-win-x86.exe`（`12,119,040 B`，SHA-256 `BB35AD833C9D6BBB301964D8161E89BE99E577F4A6E9C88C8DC0C214514E271C`）。
   - 双机零停机热升级与 6 处 `SKILL.md` 同步：`192.168.30.144` 切换至 `g41`（PID `42952`，全程零 GUI/登录触发），`192.168.30.110` 切换至 `g30`（PID `31996`）。
   - 在 `110` 针对零会话状态下的 `yunchuan` 实测：密封 `profile.dpapi`（`310 B`，UTF-8/UTF-16LE 明文泄漏检查 `false`）后，直接以 `--cua-mcp --user yunchuan`（零明文密码、未调 `ensureSession`）运行标准 `@oai/sky`（`list_apps` -> `launch_app("mspaint.exe")` -> `get_window_state({ include_screenshot: true })` -> `close_window` -> `turn_ended`），`1.69s` 内自动拉起 `Session 9`（`1600×900` `Active`）、返回 `image/jpeg` 截图并自动切换 `suppress_output: true`；随后执行 `clear-profile` + `disconnect` + `logoff` 回收完毕（`rdpDaemons = 0`、`overlayDaemons = 0`，`Session 2` 与 `Session 5` 原样未动）。
+
+## 十三、M12 无控制台桌面启动回退、旧父进程原子同步与双机工程卫生收敛（`v2026.99.2`，2026-12-06）
+
+- **无物理控制台活跃会话回退与免会话号按用户启动（`src/win_runas.rs` / `src/agent.rs`）**：
+  - `run_desktop_launch_inner` 在未传 `--session` 时：若带 `--expect-user` 直接匹配目标用户的 `Active` 会话；否则优先使用已有登录活跃用户的物理 Console 会话，当无头主机物理 Console 处于锁屏无用户态而仅存在回环/远端 RDP `Active` 会话时，自动回退至首个 `Active` 会话，彻底打通零参 `--cua-mcp` 与 `--desktop-launch` 在纯 RDP 无头主机上的应用拉起。
+- **旧版 Supervisor 下 `Program Files` 原子发布与无锁 `.exe.prev*` 自动清扫（`src/hot_upgrade.rs`）**：
+  - 新增 `base_installed_name` 同时兼容 `.exe.prev` 与 `.exe.prev.<rand>` 两种重命名镜像格式；在 `cli_hot_upgrade` 对接旧版 Supervisor（如 `144` 上的 `2026.94.4`）时兜底调用 `sync_installed_executable` + `install_maintenance`，确保 `C:\Program Files\DropbearWin\dropbear-win-x64.exe` 与 `runas-user.exe / bg.exe / qjs.exe` 硬链接即使在旧 `.prev` 被 MCP 进程锁定时也能立即原子更新到最新版本，并自动清扫已解锁的历史 `.exe.prev*` 备份。
+- **双机目录卫生清理、客户端绑定优化与实机终验**：
+  - 宿主机单测 **67/67 通过**，Windows 原生 `tests/e2e_native.py` **9/9 通过**；产物：`dropbear-win-x64.exe`（`12,395,008 B`，SHA-256 `9E58B03967AA14F3194CE39F57C6F03722A3D582298C5A9B14EE4BAADAC1E2F8`）、`dropbear-win-x86.exe`（`12,124,672 B`，SHA-256 `F1C1529C24632ED4BFF09B4131657F48FFAB4E3C272286B81EB0B421A1A31F49`）。
+  - 清理 `144` `Program Files\DropbearWin\target` 及 `110` 安装目录 10 项历史残留/旧备份文件（释放约 36 MB），并将 `110` `.codex/config.toml` 中 `[mcp_servers.node_repl]` 由易漂移的 `--session 2` 升级为 `--user zcode`。
+  - `144` 热升级至 `g42`（PID `9372`，实证 `Program Files` 下主程序与三枚 EXE 垫片全部原子更新至 `12,395,008 B` `v2026.99.2`）；`110` 热升级至 `g31`（PID `27688`），实机跑通零参 `rdp ensure` + 免 `--session` 的 `--desktop-launch --expect-user yunchuan mspaint.exe` + `@oai/sky` 关闭回收（`daemons = 0`，`Session 2` 与 `Session 5` 原样未动）。

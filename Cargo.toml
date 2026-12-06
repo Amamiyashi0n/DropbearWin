@@ -1,6 +1,6 @@
 [package]
 name = "dropbear-win"
-version = "2026.99.1"
+version = "2026.99.2"
 edition = "2021"
 description = "DropbearWin — Native Windows SSH2/SFTP/SCP server with embedded QuickJS-NG, wsl-bridge, cross-session CUA + cua_repl MCP, and in-binary Skills"
 
