@@ -769,7 +769,7 @@ const BOOTSTRAP_JS: &str = r#"
   function _buildHelpText() {
     return [
       '## DropbearWin CUA / @oai/sky Quick Reference',
-      '- Target WTS session: `await cua.sessions()`, `cua.target()`, `cua.setTarget(...)`, `await cua.ensureSession({ user, password?, domain?, width?, height?, once?, force? })`.',
+      '- Target WTS session: `await cua.sessions()`, `cua.target()`, `cua.setTarget(...)`, `await cua.ensureSession(opts?)` (zero-arg uses DPAPI `rdp save-profile`; standard CUA/@oai/sky calls also auto-bootstrap when 0 active sessions exist).',
       '- Windows (`cua` & `@oai/sky`): `await cua.launchApp(app)`, `await cua.listWindows()`, `await cua.getApp(name | { windowId })`, `app.{getAXState,getScreenshot,getAXStateAndScreenshot,click,drag,scroll,paste,pressKey,typeText,setValue,performSecondaryAction,focus,maximize,minimize,restore,close}` (`{ emit: false }` suppresses MCP output; `format: "jpeg"|"png"`).',
       '- Browser (`CDP`): `await cua.listBrowsers()`, `await cua.listTabs()`, `await cua.createBrowserTab(id, url?)`, `await cua.getTab(id | { url } | { mention })`.',
     ].join('\n');
@@ -1081,8 +1081,8 @@ const BOOTSTRAP_JS: &str = r#"
     target() { return { sessionId: (globalThis.__cuaTarget && globalThis.__cuaTarget.sessionId) ?? null, user: (globalThis.__cuaTarget && globalThis.__cuaTarget.user) ?? null }; },
     setTarget: _setCuaTarget,
     async ensureSession(opts) {
-      if (!opts || typeof opts !== 'object') throw new Error('cua.ensureSession requires { user, password?, ... }');
-      const res = _cuaCall(Object.assign({}, opts, { action: 'ensure_session' }));
+      const o = (opts && typeof opts === 'object') ? opts : (typeof opts === 'string' ? { user: opts } : {});
+      const res = _cuaCall(Object.assign({}, o, { action: 'ensure_session' }));
       if (res && typeof res.session_id === 'number') _setCuaTarget(res.session_id);
       return res;
     },
@@ -2701,7 +2701,7 @@ mod tests {
             await app.paste("<b>x</b>", { format: "html" });
             await app.click(1, { key: "ctrl", durationMs: 60 });
             const tab = await cua.getTab({ url: "docs/b" }, { emit: false });
-            const ens = await cua.ensureSession({ user: 'yunchuan', password: 'pw' }); const ensSid = cua.target().sessionId; cua.setTarget(null);
+            const ens = await cua.ensureSession({ user: 'yunchuan', password: 'pw' }); const ensSid = cua.target().sessionId; const ensZero = await cua.ensureSession(); cua.setTarget(null); if (ensZero.session_id !== 9) throw new Error('zero-arg ensureSession failed');
 
             nodeRepl.write("checks=" + [
                 sessList.length === 1 && sessList[0].session_id === 2,

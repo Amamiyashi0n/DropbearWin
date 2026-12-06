@@ -22,7 +22,9 @@ pub fn zeroize_string(s: &mut String) {
 
 pub fn usage_text() -> &'static str {
     "Usage:\n\
-  rdp ensure --user <u> [--password <p> | --password-stdin] [--domain <d>] [--port <p>] [--size <WxH>] [--once] [--force]\n\
+  rdp ensure [--user <u>] [--password <p> | --password-stdin] [--domain <d>] [--port <p>] [--size <WxH>] [--once] [--force]\n\
+  rdp save-profile --user <u> [--password <p> | --password-stdin] [--domain <d>] [--size <WxH>]\n\
+  rdp get-profile | clear-profile\n\
   rdp status [--user <u>]\n\
   rdp suppress [--user <u>]     Pause display updates on managed session (0% idle encode CPU)\n\
   rdp resume [--user <u>]       Resume display updates on managed session\n\
@@ -176,11 +178,30 @@ pub fn cli_tokens_to_request(tokens: &[String], stdin_pass: Option<String>) -> R
     Ok(Value::Object(map))
 }
 
+pub fn win_clear_std_inherit() {
+    #[cfg(windows)]
+    win_rdp::clear_std_handle_inheritance();
+}
+
 pub fn notify_cua_activity(session_id: u32, active: bool) {
     #[cfg(windows)]
     win_rdp::notify_session_display_activity(Some(session_id), active);
     #[cfg(not(windows))]
     let _ = (session_id, active);
+}
+
+pub fn has_saved_profile() -> bool {
+    rdp_state_dir().join("profile.dpapi").is_file()
+}
+
+#[cfg(not(windows))]
+pub fn maybe_auto_bootstrap_session(_req_user: Option<&str>) -> Result<Option<u32>, String> {
+    Ok(None)
+}
+
+#[cfg(windows)]
+pub fn maybe_auto_bootstrap_session(req_user: Option<&str>) -> Result<Option<u32>, String> {
+    win_rdp::maybe_auto_bootstrap_session_win(req_user)
 }
 
 pub fn notify_all_sessions_idle() {
@@ -268,6 +289,219 @@ mod win_rdp {
         ) -> ConnectorResult<Vec<u8>> {
             Err(ironrdp_connector::general_err!("external KDC disabled for 127.0.0.1 loopback logon"))
         }
+    }
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            data_descr: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut std::ffi::c_void,
+            prompt_struct: *const std::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            data_descr: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut std::ffi::c_void,
+            prompt_struct: *const std::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GetStdHandle(nstdhandle: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(hobject: *mut std::ffi::c_void, dwmask: u32, dwflags: u32) -> i32;
+    }
+
+    pub fn clear_std_handle_inheritance() {
+        unsafe {
+            // STD_INPUT_HANDLE (-10), STD_OUTPUT_HANDLE (-11), STD_ERROR_HANDLE (-12); HANDLE_FLAG_INHERIT = 1
+            for id in [0xFFFF_FFF6u32, 0xFFFF_FFF5u32, 0xFFFF_FFF4u32] {
+                let h = GetStdHandle(id);
+                if !h.is_null() && (h as isize) != -1 {
+                    let _ = SetHandleInformation(h, 1, 0);
+                }
+            }
+        }
+    }
+
+    const DPAPI_ENTROPY: &[u8] = b"DropbearWin-RDP-AutoBootstrap-v1";
+
+    fn profile_dpapi_path() -> PathBuf {
+        rdp_state_dir().join("profile.dpapi")
+    }
+
+    fn dpapi_seal_local_machine(plain: &[u8]) -> Result<Vec<u8>, String> {
+        unsafe {
+            let mut in_copy = plain.to_vec();
+            let mut ent_copy = DPAPI_ENTROPY.to_vec();
+            let in_blob = DataBlob { cb_data: in_copy.len() as u32, pb_data: in_copy.as_mut_ptr() };
+            let ent_blob = DataBlob { cb_data: ent_copy.len() as u32, pb_data: ent_copy.as_mut_ptr() };
+            let mut out_blob = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+            // CRYPTPROTECT_UI_FORBIDDEN (0x1) | CRYPTPROTECT_LOCAL_MACHINE (0x4)
+            let ok = CryptProtectData(
+                &in_blob, std::ptr::null(), &ent_blob, std::ptr::null_mut(),
+                std::ptr::null(), 0x1 | 0x4, &mut out_blob,
+            );
+            for b in in_copy.iter_mut() { std::ptr::write_volatile(b, 0); }
+            if ok == 0 || out_blob.pb_data.is_null() {
+                return Err("DPAPI CryptProtectData failed".to_string());
+            }
+            let cipher = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec();
+            let _ = LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+            Ok(cipher)
+        }
+    }
+
+    fn dpapi_unseal_local_machine(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        unsafe {
+            let mut in_copy = cipher.to_vec();
+            let mut ent_copy = DPAPI_ENTROPY.to_vec();
+            let in_blob = DataBlob { cb_data: in_copy.len() as u32, pb_data: in_copy.as_mut_ptr() };
+            let ent_blob = DataBlob { cb_data: ent_copy.len() as u32, pb_data: ent_copy.as_mut_ptr() };
+            let mut out_blob = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+            let ok = CryptUnprotectData(
+                &in_blob, std::ptr::null_mut(), &ent_blob, std::ptr::null_mut(),
+                std::ptr::null(), 0x1, &mut out_blob,
+            );
+            if ok == 0 || out_blob.pb_data.is_null() {
+                return Err("DPAPI CryptUnprotectData failed".to_string());
+            }
+            let slice = std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize);
+            let plain = slice.to_vec();
+            for b in slice.iter_mut() { std::ptr::write_volatile(b, 0); }
+            let _ = LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+            Ok(plain)
+        }
+    }
+
+    struct SavedRdpProfile {
+        user: String,
+        domain: String,
+        password: String,
+        width: u16,
+        height: u16,
+    }
+
+    impl Drop for SavedRdpProfile {
+        fn drop(&mut self) {
+            zeroize_string(&mut self.password);
+        }
+    }
+
+    fn load_saved_profile() -> Result<Option<SavedRdpProfile>, String> {
+        let p = profile_dpapi_path();
+        if !p.is_file() {
+            return Ok(None);
+        }
+        let cipher = std::fs::read(&p).map_err(|e| format!("read profile.dpapi: {}", e))?;
+        let mut plain = dpapi_unseal_local_machine(&cipher)?;
+        let mut raw_str = String::from_utf8_lossy(&plain).into_owned();
+        for b in plain.iter_mut() { unsafe { std::ptr::write_volatile(b, 0); } }
+        let val: Value = serde_json::from_str(&raw_str).map_err(|e| { zeroize_string(&mut raw_str); format!("corrupt profile JSON: {}", e) })?;
+        zeroize_string(&mut raw_str);
+        Ok(Some(SavedRdpProfile {
+            user: val.get("user").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            domain: val.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            password: val.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            width: val.get("width").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_RDP_WIDTH as u64) as u16,
+            height: val.get("height").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_RDP_HEIGHT as u64) as u16,
+        }))
+    }
+
+    fn public_profile_summary() -> Value {
+        match load_saved_profile() {
+            Ok(Some(prof)) => json!({
+                "configured": true,
+                "user": prof.user,
+                "domain": prof.domain,
+                "width": prof.width,
+                "height": prof.height,
+            }),
+            _ => json!({ "configured": false }),
+        }
+    }
+
+    fn check_local_termservice_enabled() -> Result<(), String> {
+        unsafe {
+            let subkey: Vec<u16> = std::ffi::OsStr::new(r"SYSTEM\CurrentControlSet\Control\Terminal Server")
+                .encode_wide().chain(Some(0)).collect();
+            let val_name: Vec<u16> = std::ffi::OsStr::new("fDenyTSConnections").encode_wide().chain(Some(0)).collect();
+            let mut hkey = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+                let mut deny: u32 = 0;
+                let mut cb: u32 = 4;
+                let mut rtype: u32 = 0;
+                let st = RegQueryValueExW(hkey, val_name.as_ptr(), std::ptr::null(), &mut rtype, &mut deny as *mut u32 as *mut u8, &mut cb);
+                let _ = RegCloseKey(hkey);
+                if st == 0 && deny == 1 {
+                    return Err("local Remote Desktop is disabled (fDenyTSConnections=1); enable Remote Desktop first".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn maybe_auto_bootstrap_session_win(req_user: Option<&str>) -> Result<Option<u32>, String> {
+        let sessions = crate::win_runas::list_sessions().unwrap_or_default();
+        if let Some(raw_u) = req_user.map(str::trim).filter(|s| !s.is_empty()) {
+            let (_, bare_u) = split_domain_user(raw_u, None);
+            if sessions.iter().any(|s| s.username.eq_ignore_ascii_case(&bare_u) && s.state.eq_ignore_ascii_case("Active")) {
+                return Ok(None);
+            }
+            let Some(mut prof) = load_saved_profile()? else { return Ok(None); };
+            if !prof.user.eq_ignore_ascii_case(&bare_u) {
+                zeroize_string(&mut prof.password);
+                return Ok(None);
+            }
+            let mut req_val = json!({
+                "action": "ensure",
+                "user": prof.user,
+                "domain": prof.domain,
+                "password": prof.password,
+                "width": prof.width,
+                "height": prof.height,
+            });
+            zeroize_string(&mut prof.password);
+            let res = dispatch_rdp_win(&req_val);
+            if let Some(Some(Value::String(pw))) = req_val.as_object_mut().map(|o| o.get_mut("password")) {
+                zeroize_string(pw);
+            }
+            let res = res?;
+            return Ok(res.get("session_id").and_then(|v| v.as_u64()).map(|n| n as u32));
+        }
+        if sessions.iter().any(|s| s.state.eq_ignore_ascii_case("Active")) {
+            return Ok(None);
+        }
+        let Some(mut prof) = load_saved_profile()? else { return Ok(None); };
+        let mut req_val = json!({
+            "action": "ensure",
+            "user": prof.user,
+            "domain": prof.domain,
+            "password": prof.password,
+            "width": prof.width,
+            "height": prof.height,
+        });
+        zeroize_string(&mut prof.password);
+        let res = dispatch_rdp_win(&req_val);
+        if let Some(Some(Value::String(pw))) = req_val.as_object_mut().map(|o| o.get_mut("password")) {
+            zeroize_string(pw);
+        }
+        let res = res?;
+        Ok(res.get("session_id").and_then(|v| v.as_u64()).map(|n| n as u32))
     }
 
     fn detect_local_rdp_port() -> u16 {
@@ -392,7 +626,7 @@ mod win_rdp {
                 let wts_json: Vec<Value> = wts.into_iter().map(|s| json!({
                     "session_id": s.session_id, "domain": s.domain, "username": s.username, "state": s.state
                 })).collect();
-                Ok(json!({ "ok": true, "managed_daemons": managed, "wts_sessions": wts_json }))
+                Ok(json!({ "ok": true, "saved_profile": public_profile_summary(), "managed_daemons": managed, "wts_sessions": wts_json }))
             }
             "suppress" | "resume" | "disconnect" => {
                 let mut affected = Vec::new();
@@ -416,10 +650,43 @@ mod win_rdp {
                 }
                 Ok(json!({ "ok": true, "action": action, "affected": affected }))
             }
+            "save-profile" | "save_profile" | "set-profile" | "set_profile" => {
+                let raw_user = req.get("user").and_then(|v| v.as_str()).ok_or("rdp save-profile requires 'user'")?;
+                let (domain, user) = split_domain_user(raw_user, req.get("domain").and_then(|v| v.as_str()));
+                if user.is_empty() { return Err("rdp save-profile requires non-empty 'user'".to_string()); }
+                let mut password = req.get("password").and_then(|v| v.as_str()).ok_or("rdp save-profile requires 'password' (--password-stdin or RDP_PASS)")?.to_string();
+                let width = req.get("width").and_then(|v| v.as_u64()).map(|n| n.clamp(640, 4096) as u16).unwrap_or(DEFAULT_RDP_WIDTH);
+                let height = req.get("height").and_then(|v| v.as_u64()).map(|n| n.clamp(480, 2160) as u16).unwrap_or(DEFAULT_RDP_HEIGHT);
+                let mut blob_str = json!({
+                    "user": user,
+                    "domain": domain,
+                    "password": password,
+                    "width": width,
+                    "height": height,
+                }).to_string();
+                zeroize_string(&mut password);
+                let cipher = dpapi_seal_local_machine(blob_str.as_bytes());
+                zeroize_string(&mut blob_str);
+                let cipher = cipher?;
+                std::fs::write(profile_dpapi_path(), &cipher).map_err(|e| format!("write profile.dpapi: {}", e))?;
+                Ok(json!({ "ok": true, "saved_profile": { "configured": true, "user": user, "domain": domain, "width": width, "height": height, "cipher_bytes": cipher.len() } }))
+            }
+            "get-profile" | "get_profile" => Ok(json!({ "ok": true, "saved_profile": public_profile_summary() })),
+            "clear-profile" | "clear_profile" => {
+                let p = profile_dpapi_path();
+                let existed = p.is_file();
+                if existed { let _ = std::fs::remove_file(&p); }
+                Ok(json!({ "ok": true, "cleared": existed }))
+            }
             "ensure" | "ensure_session" | "ensuresession" | "login" | "rdp" => {
-                let raw_user = req.get("user").and_then(|v| v.as_str()).ok_or("rdp ensure requires 'user'")?;
-                let raw_dom = req.get("domain").and_then(|v| v.as_str());
-                let (domain, user) = split_domain_user(raw_user, raw_dom);
+                check_local_termservice_enabled()?;
+                let saved_opt = load_saved_profile().ok().flatten();
+                let raw_user_owned = req.get("user").and_then(|v| v.as_str()).map(String::from)
+                    .or_else(|| saved_opt.as_ref().map(|p| p.user.clone()))
+                    .ok_or("rdp ensure requires 'user' (or configure a default with 'rdp save-profile')")?;
+                let raw_dom = req.get("domain").and_then(|v| v.as_str())
+                    .or_else(|| saved_opt.as_ref().map(|p| p.domain.as_str()).filter(|s| !s.is_empty()));
+                let (domain, user) = split_domain_user(&raw_user_owned, raw_dom);
                 if user.is_empty() { return Err("rdp ensure requires non-empty 'user'".to_string()); }
 
                 let once = req.get("once").or_else(|| req.get("loginOnce")).and_then(|v| v.as_bool()).unwrap_or(false)
@@ -454,15 +721,19 @@ mod win_rdp {
                     }
                 }
 
+                let matched_saved = saved_opt.as_ref().filter(|p| p.user.eq_ignore_ascii_case(&user));
                 let mut password = req
                     .get("password")
                     .and_then(|v| v.as_str())
-                    .ok_or("no Active session for user and 'password' was not provided for RDP bootstrap")?
-                    .to_string();
+                    .map(String::from)
+                    .or_else(|| matched_saved.map(|p| p.password.clone()))
+                    .ok_or("no Active session for user and 'password' was not provided (pass password or configure 'rdp save-profile')")?;
 
                 let port = req.get("port").and_then(|v| v.as_u64()).map(|n| n as u16).unwrap_or_else(detect_local_rdp_port);
-                let width = req.get("width").and_then(|v| v.as_u64()).map(|n| n.clamp(640, 4096) as u16).unwrap_or(DEFAULT_RDP_WIDTH);
-                let height = req.get("height").and_then(|v| v.as_u64()).map(|n| n.clamp(480, 2160) as u16).unwrap_or(DEFAULT_RDP_HEIGHT);
+                let def_w = matched_saved.map(|p| p.width).unwrap_or(DEFAULT_RDP_WIDTH);
+                let def_h = matched_saved.map(|p| p.height).unwrap_or(DEFAULT_RDP_HEIGHT);
+                let width = req.get("width").and_then(|v| v.as_u64()).map(|n| n.clamp(640, 4096) as u16).unwrap_or(def_w);
+                let height = req.get("height").and_then(|v| v.as_u64()).map(|n| n.clamp(480, 2160) as u16).unwrap_or(def_h);
                 let timeout_ms = req.get("timeoutMs").or_else(|| req.get("timeout_ms")).and_then(|v| v.as_u64()).unwrap_or(22_000).clamp(3_000, 90_000);
 
                 let had_disconnected = sessions.iter().any(|s| s.username.eq_ignore_ascii_case(&user));
@@ -478,6 +749,7 @@ mod win_rdp {
                     let _ = std::fs::remove_file(&state_path);
                 }
 
+                clear_std_handle_inheritance();
                 let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
                 let mut child = Command::new(&exe)
                     .arg("--rdp-session-daemon")
@@ -898,6 +1170,26 @@ mod tests {
         assert_eq!(req["password"], "secret123");
 
         assert_eq!(sanitize_user_key("WIN10\\ZCode.User"), "zcode_user");
+
+        let save_toks: Vec<String> = vec![
+            "rdp", "save-profile", "--user", "yunchuan", "--size", "1600x900", "--password-stdin"
+        ].into_iter().map(String::from).collect();
+        let save_req = cli_tokens_to_request(&save_toks, Some("vaultpw
+".to_string())).unwrap();
+        assert_eq!(save_req["action"], "save-profile");
+        assert_eq!(save_req["user"], "yunchuan");
+        assert_eq!(save_req["width"], 1600);
+        assert_eq!(save_req["height"], 900);
+        assert_eq!(save_req["password"], "vaultpw");
+
+        let zero_toks: Vec<String> = vec!["rdp", "ensure"].into_iter().map(String::from).collect();
+        let zero_req = cli_tokens_to_request(&zero_toks, None).unwrap();
+        assert_eq!(zero_req["action"], "ensure");
+        assert!(zero_req.get("user").is_none());
+
+        let clr_toks: Vec<String> = vec!["rdp", "clear-profile"].into_iter().map(String::from).collect();
+        let clr_req = cli_tokens_to_request(&clr_toks, None).unwrap();
+        assert_eq!(clr_req["action"], "clear-profile");
 
         let mut s = String::from("SensitivePass!");
         zeroize_string(&mut s);

@@ -1138,10 +1138,17 @@ mod imp {
             return capture_desktop_here(args);
         }
 
+        let mut eff_sid = args.session_id;
+        if eff_sid.is_none() {
+            if let Some(bsid) = crate::rdp::maybe_auto_bootstrap_session(args.user.as_deref())? {
+                eff_sid = Some(bsid);
+            }
+        }
+
         // Delegate silently into the target interactive WTS session (winsta0\default) via win_runas.
         let exe = std::env::current_exe()
             .map_err(|e| format!("cannot resolve current_exe: {}", e))?;
-        let tag = if let Some(sid) = args.session_id {
+        let tag = if let Some(sid) = eff_sid {
             format!("s{}", sid)
         } else if let Some(ref u) = args.user {
             u.clone()
@@ -1186,7 +1193,7 @@ mod imp {
             child_cmd.push_str(" --include-overlay");
         }
 
-        let runas_line = if let Some(sid) = args.session_id {
+        let runas_line = if let Some(sid) = eff_sid {
             format!("runas-user --in-session --session {} {}", sid, child_cmd)
         } else if let Some(ref u) = args.user {
             format!("runas-user --in-session {} {}", quote_arg(u), child_cmd)

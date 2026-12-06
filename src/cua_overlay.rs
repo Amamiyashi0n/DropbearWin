@@ -831,6 +831,7 @@ pub mod client {
                     }
                 }
             }
+            crate::rdp::win_clear_std_inherit();
             let _ = Command::new(exe)
                 .arg("--cua-overlay-daemon")
                 .stdin(std::process::Stdio::null())

@@ -177,3 +177,17 @@
   - 宿主机单测 **66/66 通过**，双架构交叉编译零警告，Windows 原生 `tests/e2e_native.py` **9/9 通过**；`dist/dropbear-win-x64.exe`（`12,368,384 B`，SHA-256 `B165280EE921AAEAAE2F380C4B6D326642DA58FAA47FCA1344EBB7EFCD1A6F49`）、`dist/dropbear-win-x86.exe`（`12,095,488 B`，SHA-256 `F7441916A3F063FE257F60D3F6DE57C260CF307E2F801954CFD106274BC4CE38`）。
   - `144` 热升级至 `g38`（PID `7456`）并实证物理 Console 防误踢拦截（保护 `Session 1` `Amamiya`）；`110` 热升级至 `g27`（PID `23992`）。
   - 在 `110` 对零登录状态的 `yunchuan` 账号实测 `cua.ensureSession`：成功通过 `127.0.0.1:3389` NLA 冷启动拉起全新 `1600×900` 交互式桌面会话（`created: true`、`state: "Active"`），完成 `mspaint.exe` 启动、截图、拖拽与关闭，验证 `turn_ended` 自动切换 `suppressAfterTurn: true` 且状态文件零密码字段，最后执行 `disconnect` + `logoff` 完整回收测试会话（`daemonCnt = 0`，`Session 2` 与 `Session 5` 原样未动）。
+
+## 十二、M11 机器级 DPAPI 凭据保险库与零会话无感自愈闭环（`v2026.99.1`，2026-12-06）
+
+- **机器绑定 DPAPI 自动引导凭据库（`src/rdp.rs`）**：
+  - 新增 `rdp save-profile --user <u> --password-stdin [--domain <d>] [--size WxH]`、`rdp get-profile`、`rdp clear-profile`（同步暴露于 `dropbear_rdp` MCP 与零参 `rdp ensure` / `await cua.ensureSession()`）：调用系统 `crypt32.dll` `CryptProtectData` / `CryptUnprotectData`（`CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE` + 固定熵 `DropbearWin-RDP-AutoBootstrap-v1`）将引导凭据密封至 `C:\ProgramData\DropbearWin\rdp\profile.dpapi`，解密缓冲与 JSON 载荷在调用后立即 `write_volatile` 清零，避免在 AI 提示词或 `.codex/config.toml` 中暴露明文密码；新增 `fDenyTSConnections` 注册表前置探针。
+- **透明零会话自愈接线与两处跨会话关键修复**：
+  - `src/cua.rs` 与 `src/screenshot.rs`：在跨会话 CUA 派发、`launch_app` 及 `execute_screenshot_win` 入口接入 `maybe_auto_bootstrap_session`，当目标用户或整机无活跃 WTS 桌面且已配置 DPAPI 档案时，自动通过 `127.0.0.1` 回环 RDP 拉起交互式桌面会话后再执行原请求。
+  - 修复常驻守护进程标准流句柄继承（`src/rdp.rs` / `src/cua_overlay.rs`）：派生 `--rdp-session-daemon` 与 `--cua-overlay-daemon` 前调用 `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)` 剥离父进程 `STD_INPUT/OUTPUT/ERROR` 管道继承，彻底消除 `--cua-mcp` 退出后父宿主等待 `stdout` EOF 挂起。
+  - 修复非物理控制台会话按用户名 `launch_app` 路由（`src/cua.rs`）：当目标用户已在线而请求仅带 `user` 未带 `sessionId` 时，自动从 `list_sessions()` 解析活跃 `session_id` 传给 `--desktop-launch`，避免回退物理 Console 会话触发 `--expect-user` 断言失败。
+  - `src/service.rs` 与 `src/agent.rs`：注册 `rdp.cmd` CLI 垫片，并在探针新增 `rdp_autologon_configured` 状态位。
+- **构建、双机热升级与 110 免密冷启动全链路实证**：
+  - 宿主机单测 **66/66 通过**，Windows 原生 `tests/e2e_native.py` **9/9 通过**；全架构产物：`dropbear-win-x64.exe`（`12,390,912 B`，SHA-256 `6C833BF233A9E3BE6A7AC17BF46DBBF696D867A5335690A840FAACCEA70BD72C`）、`dropbear-win-x86.exe`（`12,119,040 B`，SHA-256 `BB35AD833C9D6BBB301964D8161E89BE99E577F4A6E9C88C8DC0C214514E271C`）。
+  - 双机零停机热升级与 6 处 `SKILL.md` 同步：`192.168.30.144` 切换至 `g41`（PID `42952`，全程零 GUI/登录触发），`192.168.30.110` 切换至 `g30`（PID `31996`）。
+  - 在 `110` 针对零会话状态下的 `yunchuan` 实测：密封 `profile.dpapi`（`310 B`，UTF-8/UTF-16LE 明文泄漏检查 `false`）后，直接以 `--cua-mcp --user yunchuan`（零明文密码、未调 `ensureSession`）运行标准 `@oai/sky`（`list_apps` -> `launch_app("mspaint.exe")` -> `get_window_state({ include_screenshot: true })` -> `close_window` -> `turn_ended`），`1.69s` 内自动拉起 `Session 9`（`1600×900` `Active`）、返回 `image/jpeg` 截图并自动切换 `suppress_output: true`；随后执行 `clear-profile` + `disconnect` + `logoff` 回收完毕（`rdpDaemons = 0`、`overlayDaemons = 0`，`Session 2` 与 `Session 5` 原样未动）。

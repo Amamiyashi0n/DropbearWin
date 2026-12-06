@@ -239,7 +239,7 @@ fn tools_schema() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["ensure", "status", "suppress", "resume", "disconnect"], "default": "ensure" },
+                    "action": { "type": "string", "enum": ["ensure", "status", "suppress", "resume", "disconnect", "save-profile", "get-profile", "clear-profile"], "default": "ensure" },
                     "user": { "type": "string" },
                     "password": { "type": "string" },
                     "domain": { "type": "string" },

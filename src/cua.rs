@@ -1906,12 +1906,26 @@ mod imp {
         if action.eq_ignore_ascii_case("launch") || action.eq_ignore_ascii_case("launch_app") {
             let raw_app = req.get("app").and_then(|v| v.as_str()).ok_or("missing app to launch")?;
             let (prog, extra_args, exe_hint) = resolve_windows_app_launch(raw_app)?;
+            let mut eff_launch_sid = req.get("sessionId").and_then(|v| v.as_u64()).map(|n| n as u32);
+            if eff_launch_sid.is_none() {
+                let want_u = req.get("user").and_then(|v| v.as_str());
+                if let Some(bsid) = crate::rdp::maybe_auto_bootstrap_session(want_u)? {
+                    eff_launch_sid = Some(bsid);
+                } else if let Some(raw_u) = want_u.map(str::trim).filter(|s| !s.is_empty()) {
+                    let bare_u = raw_u.rsplit_once(char::from(92)).map(|(_, u)| u).unwrap_or(raw_u);
+                    if let Ok(list) = crate::win_runas::list_sessions() {
+                        if let Some(found) = list.iter().find(|s| s.username.eq_ignore_ascii_case(bare_u) && s.state.eq_ignore_ascii_case("Active")).or_else(|| list.iter().find(|s| s.username.eq_ignore_ascii_case(bare_u))) {
+                            eff_launch_sid = Some(found.session_id);
+                        }
+                    }
+                }
+            }
             let query_matching = |hint: &str| -> Vec<Value> {
                 if hint.is_empty() { return Vec::new(); }
                 let mut q = serde_json::Map::new();
                 q.insert("action".into(), json!("listWindows"));
-                if let Some(sid) = req.get("sessionId") { q.insert("sessionId".into(), sid.clone()); }
-                if let Some(u) = req.get("user") { q.insert("user".into(), u.clone()); }
+                if let Some(sid) = eff_launch_sid { q.insert("sessionId".into(), json!(sid)); }
+                else if let Some(u) = req.get("user") { q.insert("user".into(), u.clone()); }
                 let stem = std::path::Path::new(hint).file_stem().and_then(|s| s.to_str()).unwrap_or(hint).to_ascii_lowercase();
                 dispatch_cua_win(&Value::Object(q))
                     .ok()
@@ -1923,7 +1937,7 @@ mod imp {
             let before_wins = query_matching(&exe_hint);
             let before_ids: Vec<i64> = before_wins.iter().filter_map(|w| w.get("hwnd").or_else(|| w.get("id")).and_then(|v| v.as_i64())).collect();
             let mut launch_args = Vec::new();
-            if let Some(sid) = req.get("sessionId").and_then(|v| v.as_u64()) {
+            if let Some(sid) = eff_launch_sid {
                 launch_args.push("--session".to_string());
                 launch_args.push(sid.to_string());
             }
@@ -1959,13 +1973,18 @@ mod imp {
         // or hop into user session so LOCALAPPDATA DevToolsActivePort matches the desktop user.
         let cur_sid = current_session_id();
         let in_here = req.get("inSessionHere").and_then(|v| v.as_bool()).unwrap_or(false);
-        let req_sid = req.get("sessionId").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let mut req_sid = req.get("sessionId").and_then(|v| v.as_u64()).map(|n| n as u32);
         let req_user = req.get("user").and_then(|v| v.as_str());
 
         let wants_current = in_here
             || (cur_sid != 0 && req_user.is_none() && req_sid.map(|s| s == cur_sid).unwrap_or(true));
         if wants_current {
             return execute_in_session(req);
+        }
+        if req_sid.is_none() {
+            if let Some(bsid) = crate::rdp::maybe_auto_bootstrap_session(req_user)? {
+                req_sid = Some(bsid);
+            }
         }
 
         // Hop from Session 0 (LocalSystem) into target interactive WTS session via --cua --json-b64

@@ -30,7 +30,7 @@ pub fn agent_banner() -> String {
     };
 
     format!(
-        "\r\n[{ver}] rust | SFTP/SCP(-z compressed-stage preferred, user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs(script-first) | mcp | runas-user | screenshot | cua | bg | dropbear-exec-v1{wsl_cap}\r\n\
+        "\r\n[{ver}] rust | SFTP/SCP(-z compressed-stage preferred, user Temp) | >7.5KB auto-stage(PS/Py/Node/wsl-bash) | qjs(script-first) | mcp | runas-user | screenshot | cua | rdp | bg | dropbear-exec-v1{wsl_cap}\r\n\
 Tools: {tools}\r\n\
 Probe: __dropbear_win_probe__ | __dropbear_win_guide__ | __dropbear_win_skill__ | __dropbear_win_manifest__ | sysinfo | toolsinfo{wsl_probe}\r\n",
         ver = SERVER_VERSION,
@@ -129,7 +129,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
             Err(e) => m.insert("default_token_policy_error".to_string(), Value::String(e)),
         };
         m.insert("system_override".to_string(), Value::String("--system <cmd>".to_string()));
-        m.insert("cli_shims".to_string(), json!(["runas-user.exe", "bg.exe", "qjs.exe", "runas-user.cmd", "bg.cmd", "qjs.cmd", "cua.cmd", "cua-repl.cmd", "screenshot.cmd"]));
+        m.insert("cli_shims".to_string(), json!(["runas-user.exe", "bg.exe", "qjs.exe", "runas-user.cmd", "bg.cmd", "qjs.cmd", "cua.cmd", "rdp.cmd", "cua-repl.cmd", "screenshot.cmd"]));
         m.insert("scp_compressed".to_string(), Value::Bool(true));
         m.insert("scp_compression".to_string(), Value::String("gzip-stage".to_string()));
         m.insert("transfer_preference".to_string(), Value::String("scp -z (compress-to-disk before transfer) / scp -O -C".to_string()));
@@ -137,6 +137,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         m.insert("session_screenshot".to_string(), Value::Bool(true));
         m.insert("cua".to_string(), Value::Bool(true));
         m.insert("rdp_bootstrap".to_string(), Value::Bool(true));
+        m.insert("rdp_autologon_configured".to_string(), Value::Bool(crate::rdp::has_saved_profile()));
         m.insert("cua_overlay".to_string(), Value::Bool(true));
         m.insert("cua_repl_mcp".to_string(), Value::Bool(true));
         m.insert("cua_actions".to_string(), json!(["sessions", "state", "apps", "windows", "ax", "ax-shot", "focus", "maximize", "minimize", "restore", "close", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs"]));

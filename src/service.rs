@@ -69,6 +69,7 @@ pub const CLI_SHIM_CMDS: &[(&str, &str)] = &[
     ("bg.cmd", "--bg"),
     ("qjs.cmd", "--qjs"),
     ("cua.cmd", "--cua"),
+    ("rdp.cmd", "--rdp"),
     ("cua-repl.cmd", "--cua-mcp"),
     ("screenshot.cmd", "--session-screenshot"),
 ];
