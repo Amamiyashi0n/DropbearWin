@@ -81,6 +81,12 @@ pub fn sanitize_user_key(user: &str) -> String {
 }
 
 pub fn rdp_state_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("DROPBEAR_RDP_STATE_DIR") {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() && std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
     #[cfg(windows)]
     {
         let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());

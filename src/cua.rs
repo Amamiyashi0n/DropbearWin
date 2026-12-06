@@ -103,7 +103,38 @@ pub fn resolve_windows_app_launch(app: &str) -> Result<(String, Vec<String>, Str
         return Ok((explorer, vec![format!(r"shell:AppsFolder\{}", trimmed)], String::new()));
     }
     let hint = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).to_string();
+    if std::path::Path::new(trimmed).exists() {
+        return Ok((trimmed.to_string(), Vec::new(), hint));
+    }
+    let toks = split_windows_cmdline(trimmed);
+    if let Some((prog, rest)) = toks.split_first() {
+        if !prog.is_empty() {
+            let h2 = prog.rsplit(['\\', '/']).next().unwrap_or(prog).to_string();
+            return Ok((prog.clone(), rest.to_vec(), h2));
+        }
+    }
     Ok((trimmed.to_string(), Vec::new(), hint))
+}
+
+pub fn split_windows_cmdline(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for c in s.chars() {
+        if c == '"' {
+            in_quotes = !in_quotes;
+        } else if c.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Build a valid Windows `HTML Format` (`CF_HTML` v0.9) UTF-8 byte payload with exact byte offsets.
@@ -1905,7 +1936,12 @@ mod imp {
         }
         if action.eq_ignore_ascii_case("launch") || action.eq_ignore_ascii_case("launch_app") {
             let raw_app = req.get("app").and_then(|v| v.as_str()).ok_or("missing app to launch")?;
-            let (prog, extra_args, exe_hint) = resolve_windows_app_launch(raw_app)?;
+            let (prog, mut extra_args, exe_hint) = resolve_windows_app_launch(raw_app)?;
+            if let Some(arr) = req.get("args").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() { extra_args.push(s.to_string()); }
+                }
+            }
             let mut eff_launch_sid = req.get("sessionId").and_then(|v| v.as_u64()).map(|n| n as u32);
             if eff_launch_sid.is_none() {
                 let want_u = req.get("user").and_then(|v| v.as_str());
@@ -2035,6 +2071,19 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolve_windows_app_launch_splits_cmdline_args() {
+        let (p1, a1, h1) = resolve_windows_app_launch("notepad.exe C:/Windows/Temp/note.txt").unwrap();
+        assert_eq!(p1, "notepad.exe");
+        assert_eq!(a1, vec!["C:/Windows/Temp/note.txt".to_string()]);
+        assert_eq!(h1, "notepad.exe");
+
+        let (p2, a2, h2) = resolve_windows_app_launch(r#""C:/Program Files/App/my app.exe" --flag "hello world""#).unwrap();
+        assert_eq!(p2, "C:/Program Files/App/my app.exe");
+        assert_eq!(a2, vec!["--flag".to_string(), "hello world".to_string()]);
+        assert_eq!(h2, "my app.exe");
+    }
 
     #[test]
     fn test_known_folder_aumid_resolution_and_roundtrip() {

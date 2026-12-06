@@ -202,3 +202,16 @@
   - 宿主机单测 **67/67 通过**，Windows 原生 `tests/e2e_native.py` **9/9 通过**；产物：`dropbear-win-x64.exe`（`12,395,008 B`，SHA-256 `9E58B03967AA14F3194CE39F57C6F03722A3D582298C5A9B14EE4BAADAC1E2F8`）、`dropbear-win-x86.exe`（`12,124,672 B`，SHA-256 `F1C1529C24632ED4BFF09B4131657F48FFAB4E3C272286B81EB0B421A1A31F49`）。
   - 清理 `144` `Program Files\DropbearWin\target` 及 `110` 安装目录 10 项历史残留/旧备份文件（释放约 36 MB），并将 `110` `.codex/config.toml` 中 `[mcp_servers.node_repl]` 由易漂移的 `--session 2` 升级为 `--user zcode`。
   - `144` 热升级至 `g42`（PID `9372`，实证 `Program Files` 下主程序与三枚 EXE 垫片全部原子更新至 `12,395,008 B` `v2026.99.2`）；`110` 热升级至 `g31`（PID `27688`），实机跑通零参 `rdp ensure` + 免 `--session` 的 `--desktop-launch --expect-user yunchuan mspaint.exe` + `@oai/sky` 关闭回收（`daemons = 0`，`Session 2` 与 `Session 5` 原样未动）。
+
+## 十四、M13 双层端到端回归体系扩充与三项真机驱动缺陷根治（`v2026.99.3`，2026-12-06）
+
+- **双层端到端测试架构落地（`tests/e2e_native.py` + `tests/e2e_cua_rdp_live.js`）**：
+  - **第一层零界面本地契约回归（`tests/e2e_native.py`，扩充至 11 项）**：为 `src/rdp.rs` 增加 `DROPBEAR_RDP_STATE_DIR` 沙盒目录覆盖，新增 `--dropbear-win-probe` / `rdp.exe` 垫片 / `dropbear_rdp` MCP 只读契约校验、沙盒化真实 Win32 DPAPI `save-profile -> 二进制密文零明文泄漏检查 -> get-profile -> clear-profile` 闭环校验，以及 `--cua-mcp` 下 `@oai/sky` 与 `@oai/cua` 会话路由、首轮零废话输出和异常消息正文保留契约校验。
+  - **第二层隔离测试机全链路真机交互回归（`tests/e2e_cua_rdp_live.js`，8 大场景）**：以 `RDP_E2E_PASS` 环境变量驱动零硬编码密钥测试，完整覆盖 ①冷启动 DPAPI 零会话免密自动引导、②回环幂等复用与 `Disconnected` 会话自动重挂恢复 `Active`、③记事本 UIAutomation + 中英统一码输入 + 剪贴板粘贴 + `Ctrl+S` 落盘字节校验、④画图窗口最大化 + 静默/回显 JPEG/PNG 格式魔数校验 + 画布拖拽绘制前后真实像素差分校验、⑤最小化窗口 Win32 HWND 消息回退粘贴与 `turn_ended` `SuppressOutput` 生命周期校验、⑥独立 `--session-screenshot` 跨会话等比缩放与 Baseline SOF0 头部校验、⑦Chrome CDP 浏览器发现/免 `browser` 参数 `getTab`/DOM 输入点击滚动更新标题与截图校验、⑧持久 `stdio` 毫秒级 EOF 退出及会话/守护进程零残留回收校验。
+- **端到端实测驱动修复的三项真实缺陷**：
+  - **应用启动命令行拆分（`src/cua.rs` / `src/qjs.rs`）**：`resolve_windows_app_launch` 新增带引号命令行拆分器 `split_windows_cmdline` 并支持 `{ app, args }` 显式参数数组，使 `cua.launchApp("notepad.exe C:\...\a.txt")` 等带参启动直接生效。
+  - **QuickJS 异步拒绝错误正文保留（`src/qjs.rs`）**：修复 `fmt(Error)` 与 `eval_on_repl_context` 异步拒绝出口在 QuickJS-NG 下仅输出栈帧漏掉 `Error: <message>` 正文的问题。
+  - **Chromium DevTools HTTP/1.1 长连接定界读取（`src/cua_cdp.rs`）**：修复 `http_request_local` 此前调用 `read_to_end` 在新版 Chrome 忽略 `Connection: close` 保持长连接时等待 `1.5s` 读超时报错被吞的问题，改为解析 `Content-Length` 与 `chunked` 终结符即时截断返回（响应耗时降至 `<1ms`）。
+- **构建、双机热升级与双层全绿实证**：
+  - 宿主机单测 **69/69 通过**，本地 `tests/e2e_native.py` **11/11 通过**，`192.168.30.110` 真机 `tests/e2e_cua_rdp_live.js` **8/8 一次全绿通过**（总耗时约 `22s`，收尾 `rdpDaemons = 0`、`overlayDaemons = 0`，`Session 2` 与 `Session 5` 原样未动）。
+  - 全架构产物：`dropbear-win-x64.exe`（`12,398,592 B`，SHA-256 `7DA911C33FA227833E8F265050871801D4249796BCBDBF722FA0D8955AB4403C`）、`dropbear-win-x86.exe`（`12,128,768 B`，SHA-256 `234E3FAC0758FEDAD2B54DAAD7FFBD0AB6D9EC70586920CB6A0A454272402F3E`）；`144` 运行于 `g47`（PID `28552`），`110` 运行于 `g35`（PID `28892`）。

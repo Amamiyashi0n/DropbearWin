@@ -338,18 +338,108 @@ def check_mcp(exe, version, work):
     assert failure["isError"] is True
 
 
+def check_probe_and_rdp_readonly(ssh, exe, version, root):
+    probe = json.loads(subprocess.check_output([exe, "--dropbear-win-probe"], timeout=TIMEOUT))
+    assert probe["agent_discovery"]["server_version"] == version
+    assert probe["rdp_bootstrap"] is True and isinstance(probe["rdp_autologon_configured"], bool)
+    assert "rdp.cmd" in probe["cli_shims"] and "cua.cmd" in probe["cli_shims"]
+    assert probe["desktop_launch"]["target"] == "active-or-explicit-session"
+
+    rdp_shim = root / "rdp.exe"
+    if not rdp_shim.exists():
+        os.link(exe, rdp_shim)
+    shim_status = json.loads(subprocess.check_output([rdp_shim, "status"], timeout=TIMEOUT))
+    assert shim_status["ok"] is True and "wts_sessions" in shim_status
+
+    out = ssh_ok(ssh, command="rdp status").decode("utf-8")
+    assert json.loads(out)["ok"] is True, out
+    out = ssh_ok(ssh, command="rdp get-profile").decode("utf-8")
+    assert "password" not in out.lower(), out
+
+    tools, rdp_st = rpc_batch(exe, "--mcp", version, [
+        ("tools/list", {}),
+        tool_call("dropbear_rdp", action="status"),
+    ])
+    rdp_schema = next(t for t in tools["tools"] if t["name"] == "dropbear_rdp")
+    assert set(rdp_schema["inputSchema"]["properties"]["action"]["enum"]) >= {
+        "ensure", "status", "suppress", "resume", "disconnect",
+        "save-profile", "get-profile", "clear-profile",
+    }
+    assert json.loads(tool_text(rdp_st))["ok"] is True
+
+
+def check_dpapi_vault_sandboxed(exe, root):
+    vault_dir = root / "rdp_vault_e2e"
+    vault_env = {**os.environ, "DROPBEAR_RDP_STATE_DIR": str(vault_dir)}
+    secret = "DpapiSecret!" + secrets.token_hex(8)
+    saved = subprocess.run(
+        [exe, "--rdp", "save-profile", "--user", r"WIN10\e2e_bot", "--size", "1440x900", "--password-stdin"],
+        input=(secret + chr(10)).encode("utf-8"),
+        env=vault_env, check=True, capture_output=True, timeout=TIMEOUT,
+    )
+    saved_json = json.loads(saved.stdout.decode("utf-8"))
+    assert saved_json["ok"] is True and saved_json["saved_profile"]["configured"] is True
+    assert saved_json["saved_profile"]["user"] == "e2e_bot"
+    assert saved_json["saved_profile"]["domain"] == "WIN10"
+    assert saved_json["saved_profile"]["width"] == 1440 and saved_json["saved_profile"]["height"] == 900
+
+    blob = (vault_dir / "profile.dpapi").read_bytes()
+    assert len(blob) > 64
+    assert secret.encode("utf-8") not in blob and secret.encode("utf-16le") not in blob
+
+    got = json.loads(subprocess.check_output([exe, "--rdp", "get-profile"], env=vault_env, timeout=TIMEOUT))
+    assert got["saved_profile"]["configured"] is True and "password" not in json.dumps(got).lower()
+    probe = json.loads(subprocess.check_output([exe, "--dropbear-win-probe"], env=vault_env, timeout=TIMEOUT))
+    assert probe["rdp_autologon_configured"] is True
+
+    cleared = json.loads(subprocess.check_output([exe, "--rdp", "clear-profile"], env=vault_env, timeout=TIMEOUT))
+    assert cleared["ok"] is True and cleared.get("cleared") is True
+    assert not (vault_dir / "profile.dpapi").exists()
+
+
 def check_cua_mcp(exe, version):
     # No desktop API, browser API, or overlay hook is invoked by this test.
-    tools, _, value, _, reset = rpc_batch(exe, "--cua-mcp", version, [
-        ("tools/list", {}), tool_call("js", code="let value = 6;"),
+    sdk_code = (
+        'const { sky } = await import("@oai/sky"); '
+        'const { cua: cuaMod } = await import("@oai/cua"); '
+        'const sess = await cua.sessions(); '
+        'cua.setTarget("e2e_user"); const t1 = cua.target(); '
+        'sky.set_target(7); const t2 = sky.get_target(); '
+        'cua.setTarget(null); const t3 = cua.target(); '
+        'const h = await cua.help({ emit: false }); '
+        'console.log(JSON.stringify({ '
+        '  sameRef: cua === cuaMod, isArr: Array.isArray(sess), '
+        '  t1, t2, t3, hasRef: h.includes("Quick Reference") '
+        '}));'
+    )
+    tools, turn1, value, sdk_res, reset, ended = rpc_batch(exe, "--cua-mcp", version, [
+        ("tools/list", {}),
+        tool_call("js", code="let value = 6;"),
         tool_call("js", code='nodeRepl.write("e2e-cua:" + (value * 7));'),
-        tool_call("js_reset"), tool_call("js", code='nodeRepl.write("e2e-reset:" + typeof value);'),
+        tool_call("js", code=sdk_code),
+        tool_call("js_reset"),
+        tool_call("turn_ended"),
     ])
     assert {t["name"] for t in tools["tools"]} == {
         "js", "js_reset", "js_add_node_module_dir", "turn_ended",
     }
+    # Turn-1 zero-chatter guarantee: no auto-injected documentation spam.
+    assert tool_text(turn1).strip() in ("", "6", "undefined") and "Quick Reference" not in tool_text(turn1), tool_text(turn1)
     assert "e2e-cua:42" in tool_text(value).splitlines()
-    assert "e2e-reset:undefined" in tool_text(reset).splitlines()
+    parsed = json.loads(tool_text(sdk_res).strip())
+    assert parsed["sameRef"] is True and parsed["isArr"] is True and parsed["hasRef"] is True
+    assert parsed["t1"] == {"sessionId": None, "user": "e2e_user"}
+    assert parsed["t2"] == {"sessionId": 7, "user": None}
+    assert parsed["t3"] == {"sessionId": None, "user": None}
+    assert not ended.get("isError")
+
+    _, err_res = rpc_batch(exe, "--cua-mcp", version, [
+        ("tools/list", {}),
+        tool_call("js", code='throw new Error("cua_err_msg_preserved_99");'),
+    ])
+    assert err_res.get("isError") is True
+    err_txt = chr(10).join(c.get("text", "") for c in err_res.get("content", []))
+    assert "cua_err_msg_preserved_99" in err_txt, err_txt
 
 
 def main(artifact):
@@ -401,7 +491,9 @@ def main(artifact):
                         ("DBX1 subsystem", lambda: check_dbx(ssh, work, 1)),
                         ("DBX2 subsystem", lambda: check_dbx(ssh, work, 2)),
                         ("Native --mcp stdio", lambda: check_mcp(exe, version, work)),
-                        ("Native --cua-mcp stdio (no desktop actions)", lambda: check_cua_mcp(exe, version)),
+                        ("Probe, rdp.exe shim & dropbear_rdp readonly contracts", lambda: check_probe_and_rdp_readonly(ssh, exe, version, root)),
+                        ("Sandboxed Win32 DPAPI vault roundtrip & zero-plaintext check", lambda: check_dpapi_vault_sandboxed(exe, root)),
+                        ("Native --cua-mcp @oai/sky & @oai/cua SDK contracts (no GUI)", lambda: check_cua_mcp(exe, version)),
                     ]
                     for name, check in checks:
                         print(f"  {name}: ", end="", flush=True)

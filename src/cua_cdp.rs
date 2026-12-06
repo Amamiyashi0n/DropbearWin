@@ -166,17 +166,77 @@ pub fn http_request_local(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1500))));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(timeout_ms.max(1500))));
 
+    let cl_hdr = if method.eq_ignore_ascii_case("PUT") || method.eq_ignore_ascii_case("POST") {
+        "Content-Length: 0\r\n"
+    } else {
+        ""
+    };
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-        method, path, port
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{}\r\n",
+        method, path, port, cl_hdr
     );
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("http write error: {}", e))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("http read error: {}", e))?;
+    read_http_response_framed(&mut stream)
+}
+
+
+fn read_http_response_framed(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 8192];
+    let mut hdr_end: Option<usize> = None;
+    let mut expected_body_len: Option<usize> = None;
+    let mut is_chunked = false;
+
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if hdr_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        hdr_end = Some(end);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        for line in head.lines() {
+                            let low = line.to_ascii_lowercase();
+                            if let Some(rest) = low.strip_prefix("content-length:") {
+                                if let Ok(cl) = rest.trim().parse::<usize>() {
+                                    expected_body_len = Some(cl);
+                                }
+                            } else if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+                                is_chunked = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = hdr_end {
+                    if let Some(cl) = expected_body_len {
+                        if raw.len() >= end + cl {
+                            raw.truncate(end + cl);
+                            break;
+                        }
+                    } else if is_chunked && raw[end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if hdr_end.is_some() {
+                    break;
+                }
+                return Err(format!("http read timeout: {}", e));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if hdr_end.is_some() {
+                    break;
+                }
+                return Err(format!("http read error: {}", e));
+            }
+        }
+    }
     parse_http_response(&raw)
 }
 
@@ -1213,6 +1273,33 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn test_http_request_local_handles_keepalive_server_without_eof() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let body = br#"[{"id":"T1","type":"page","url":"http://127.0.0.1/cua-e2e"}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.write_all(body).unwrap();
+            sock.flush().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let t0 = std::time::Instant::now();
+        let (code, body) = http_request_local(port, "GET", "/json/list", 200).unwrap();
+        assert_eq!(code, 200);
+        assert!(t0.elapsed() < Duration::from_millis(800));
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed[0]["id"], "T1");
+        drop(handle);
+    }
+
     fn test_strict_get_tab_selection_and_newtab_guard() {
         let tabs = vec![
             json!({ "id": "9222:t1", "providerTabId": "t1", "title": "Docs One", "url": "https://example.com/docs/a" }),

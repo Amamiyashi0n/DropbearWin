@@ -401,7 +401,7 @@ const BOOTSTRAP_JS: &str = r#"
     if (v === null) return 'null';
     if (v === undefined) return 'undefined';
     if (v instanceof Uint8Array) return 'Uint8Array(' + v.length + ')';
-    if (v instanceof Error) return v.stack ? String(v.stack) : String(v);
+    if (v instanceof Error) { const h = String(v); const st = v.stack ? String(v.stack) : ''; return st ? (st.includes(h) ? st : (h + '\n' + st)) : h; }
     if (typeof v === 'object') {
       try { return JSON.stringify(v); } catch (_) { return String(v); }
     }
@@ -1052,7 +1052,8 @@ const BOOTSTRAP_JS: &str = r#"
   async function _launchAndBindApp(input) {
     const appStr = typeof input === 'string' ? input : (input && input.app ? String(input.app) : '');
     if (!appStr) throw new Error('launch_app requires an app string or { app }');
-    const res = _cuaCall({ action: 'launch_app', app: appStr }) || {};
+    const extra = (input && Array.isArray(input.args)) ? input.args.map(String) : undefined;
+    const res = _cuaCall({ action: 'launch_app', app: appStr, args: extra }) || {};
     if (typeof res.windowId === 'number') {
       return Object.assign(_makeApp({ windowId: res.windowId, app: res.matchedApp || appStr, title: res.title || '' }), res);
     }
@@ -2181,7 +2182,7 @@ fn eval_on_repl_context(ctx: &Context, out_b: &Arc<Mutex<Vec<u8>>>, err_b: &Arc<
             c.eval::<Function, _>(build_async_runner_script(&rewritten).as_bytes()).catch(&c).map_err(|e| format!("{}", e))?
         };
         let _ = c.globals().set("__cuaActiveRunner", runner_fn);
-        c.eval::<(), _>("(globalThis.__cuaActiveRunner)().then((v) => { globalThis.__cuaReplVal = v; globalThis.__cuaReplDone = true; }, (e) => { globalThis.__cuaReplErr = (e && e.stack) ? String(e.stack) : String(e); globalThis.__cuaReplDone = true; }); delete globalThis.__cuaActiveRunner;").catch(&c).map_err(|e| format!("{}", e))?;
+        c.eval::<(), _>("(globalThis.__cuaActiveRunner)().then((v) => { globalThis.__cuaReplVal = v; globalThis.__cuaReplDone = true; }, (e) => { globalThis.__cuaReplErr = __dropbear_fmt(e); globalThis.__cuaReplDone = true; }); delete globalThis.__cuaActiveRunner;").catch(&c).map_err(|e| format!("{}", e))?;
         let done = || c.globals().get::<_, bool>("__cuaReplDone").expect("REPL completion flag");
         pump_events(&c, done)?;
         if !done() { return Err("unsettled REPL promise with no pending jobs or timers".to_string()); }
