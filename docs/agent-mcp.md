@@ -5,7 +5,7 @@
 | 服务 | Windows 本地进程 | SSH stdio 命令 |
 | --- | --- | --- |
 | 通用 MCP | `dropbear-win-x64.exe --mcp` | `ssh -T user@windows-host __dropbear_win_mcp_serve__` |
-| 专用 CUA | `dropbear-win-x64.exe --cua-mcp --session 2` | `ssh -T user@windows-host "__dropbear_win_cua_mcp_serve__ --session 2"` |
+| 专用 CUA | `dropbear-win-x64.exe --cua-mcp [--user <name>\|--session <id>]` | `ssh -T user@windows-host "__dropbear_win_cua_mcp_serve__ --user <name>"` |
 
 支持 `mcpServers` 的客户端可参考以下配置。先核实并登记 SSH 主机密钥，使用客户端已有的认证配置。stdio 不要分配 PTY，也不要关闭 stdin。
 
@@ -38,7 +38,8 @@ SSH 用户名只是认证标签。本地 MCP 继承启动进程的 Windows 身�
 | Linux/POSIX 工具链 | `dropbear_wsl`，例如 `{"args":["exec","--","git","status"]}` |
 | 专用 Windows Shell 命令 | `dropbear_exec`，传 `command`、可选 `cwd` 和 `shell`（`cmd` 或 `powershell`） |
 | 系统、会话和后台进程 | `dropbear_context`、`dropbear_sysinfo`、`dropbear_runas_user`、`dropbear_bg_start`。后两者的 `args` 为内置命令的参数串 |
-| Windows 桌面操作 | `dropbear_cua`、`dropbear_cua_repl` 或专用 `cua_repl` |
+| 无头 RDP 登录与自愈 | `dropbear_rdp`（`ensure`、`status`、`disconnect`、`save-profile`、`get-profile`、`clear-profile`），支持机器级 DPAPI 零会话冷启动自动登录 |
+| Windows 桌面与浏览器操作 | `dropbear_cua`、`dropbear_cua_repl`（内置 `@oai/sky`、`@oai/cua`、`nodeRepl`）或专用 `cua_repl` |
 | 会话截图 | `dropbear_session_screenshot`，可指定 `session_id`、`format`、`quality`、`max_width`、`include_overlay`、`return_image` |
 
 ## `dropbear_qjs` 参数

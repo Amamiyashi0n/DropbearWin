@@ -7,7 +7,9 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+#[cfg(windows)]
 pub const DEFAULT_RDP_WIDTH: u16 = 1920;
+#[cfg(windows)]
 pub const DEFAULT_RDP_HEIGHT: u16 = 1080;
 
 #[inline]
@@ -165,8 +167,10 @@ pub fn cli_tokens_to_request(tokens: &[String], stdin_pass: Option<String>) -> R
 
     if !map.contains_key("password") {
         if want_stdin_pw {
-            if let Some(pw) = stdin_pass {
-                map.insert("password".to_string(), Value::String(pw.trim_end_matches(&['\r', '\n'][..]).to_string()));
+            if let Some(mut pw) = stdin_pass {
+                let trimmed = pw.trim_end_matches(&['\r', '\n'][..]).to_string();
+                zeroize_string(&mut pw);
+                map.insert("password".to_string(), Value::String(trimmed));
             } else {
                 use std::io::Read;
                 let mut buf = String::new();
@@ -184,8 +188,8 @@ pub fn cli_tokens_to_request(tokens: &[String], stdin_pass: Option<String>) -> R
     Ok(Value::Object(map))
 }
 
+#[cfg(windows)]
 pub fn win_clear_std_inherit() {
-    #[cfg(windows)]
     win_rdp::clear_std_handle_inheritance();
 }
 
@@ -200,7 +204,7 @@ pub fn has_saved_profile() -> bool {
     rdp_state_dir().join("profile.dpapi").is_file()
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 pub fn maybe_auto_bootstrap_session(_req_user: Option<&str>) -> Result<Option<u32>, String> {
     Ok(None)
 }
@@ -236,16 +240,32 @@ pub fn run_rdp_daemon_cli() -> i32 {
     win_rdp::run_daemon_entry()
 }
 
+fn zeroize_req_password(req: &mut Value) {
+    if let Some(Value::String(pw)) = req.as_object_mut().and_then(|m| m.get_mut("password")) {
+        zeroize_string(pw);
+    }
+}
+
 pub fn run_rdp_cli(args: &[String]) -> i32 {
-    match cli_tokens_to_request(args, None).and_then(|r| dispatch_rdp_value(&r)) {
+    let res = cli_tokens_to_request(args, None).and_then(|mut r| {
+        let out = dispatch_rdp_value(&r);
+        zeroize_req_password(&mut r);
+        out
+    });
+    match res {
         Ok(val) => { println!("{}", val); 0 }
         Err(e) => { eprintln!("{}", e); 1 }
     }
 }
 
-pub fn run_rdp_command_line(line: &str) -> crate::win_runas::RunasOutput {
+pub fn run_rdp_command_line_with_stdin(line: &str, stdin_pass: Option<String>) -> crate::win_runas::RunasOutput {
     let toks = split_cli_tokens(line);
-    match cli_tokens_to_request(&toks, None).and_then(|r| dispatch_rdp_value(&r)) {
+    let res = cli_tokens_to_request(&toks, stdin_pass).and_then(|mut r| {
+        let out = dispatch_rdp_value(&r);
+        zeroize_req_password(&mut r);
+        out
+    });
+    match res {
         Ok(val) => crate::win_runas::RunasOutput {
             stdout: format!("{}\n", val).into_bytes(),
             stderr: Vec::new(),
@@ -546,11 +566,33 @@ mod win_rdp {
         if pid == 0 { return false; }
         unsafe {
             use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-            use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+            use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() { return false; }
             let mut code: u32 = 0;
-            let ok = GetExitCodeProcess(h, &mut code) != 0 && code == (STILL_ACTIVE as u32);
+            let mut ok = GetExitCodeProcess(h, &mut code) != 0 && code == (STILL_ACTIVE as u32);
+            if ok {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+                    let full = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                    let base = full.rsplit(['\\', '/']).next().unwrap_or(full.as_str());
+                    ok = base.contains("dropbear") || base.contains("rdp");
+                }
+            }
+            let _ = CloseHandle(h);
+            ok
+        }
+    }
+
+    fn terminate_daemon_pid(pid: u32) -> bool {
+        if !is_pid_alive(pid) { return false; }
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() { return false; }
+            let ok = TerminateProcess(h, 0) != 0;
             let _ = CloseHandle(h);
             ok
         }
@@ -567,9 +609,13 @@ mod win_rdp {
             let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue; };
             let pid = val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let st = val.get("state").and_then(|v| v.as_str()).unwrap_or("");
-            if st != "error" && !is_pid_alive(pid) {
-                let _ = std::fs::remove_file(&p);
-                continue;
+            let alive = is_pid_alive(pid);
+            if !alive {
+                let stale_err = st == "error" && p.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 60).unwrap_or(true);
+                if st != "error" || stale_err {
+                    let _ = std::fs::remove_file(&p);
+                    continue;
+                }
             }
             out.push((p, val));
         }
@@ -642,8 +688,11 @@ mod win_rdp {
                             continue;
                         }
                     }
+                    let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    let mut got_reply = false;
                     if let Some(port) = v.get("udp_port").and_then(|x| x.as_u64()) {
                         let reply = send_daemon_udp(port as u16, &action);
+                        got_reply = reply.is_some();
                         affected.push(json!({
                             "user": v.get("user"),
                             "session_id": v.get("session_id"),
@@ -651,6 +700,12 @@ mod win_rdp {
                         }));
                     }
                     if action == "disconnect" {
+                        if !got_reply && pid != 0 {
+                            let killed = terminate_daemon_pid(pid);
+                            if affected.is_empty() {
+                                affected.push(json!({ "user": v.get("user"), "session_id": v.get("session_id"), "terminated": killed }));
+                            }
+                        }
                         let _ = std::fs::remove_file(&path);
                     }
                 }
@@ -748,8 +803,10 @@ mod win_rdp {
                 let state_path = rdp_state_dir().join(format!("session-{}.json", sanitize_user_key(&user)));
                 if let Ok(old_txt) = std::fs::read_to_string(&state_path) {
                     if let Ok(old_v) = serde_json::from_str::<Value>(&old_txt) {
-                        if let Some(up) = old_v.get("udp_port").and_then(|x| x.as_u64()) {
-                            let _ = send_daemon_udp(up as u16, "disconnect");
+                        let old_pid = old_v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        let ack = old_v.get("udp_port").and_then(|x| x.as_u64()).and_then(|up| send_daemon_udp(up as u16, "disconnect")).is_some();
+                        if !ack && old_pid != 0 {
+                            let _ = terminate_daemon_pid(old_pid);
                         }
                     }
                     let _ = std::fs::remove_file(&state_path);
@@ -1200,5 +1257,9 @@ mod tests {
         let mut s = String::from("SensitivePass!");
         zeroize_string(&mut s);
         assert!(s.is_empty());
+
+        let err_out = run_rdp_command_line_with_stdin("rdp unknown-sub --password-stdin", Some("TopSecret\n".to_string()));
+        assert_eq!(err_out.exit_code, 1);
+        assert!(!String::from_utf8_lossy(&err_out.stderr).contains("TopSecret"));
     }
 }

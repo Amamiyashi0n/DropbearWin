@@ -1781,7 +1781,10 @@ mod imp {
                     return Err(format!("unsupported paste format '{}' (expected 'text', 'md', or 'html')", fmt));
                 }
                 if let Some(h) = hwnd_opt {
-                    let _ = activate_window(h)?;
+                    let f = activate_window(h)?;
+                    overlay_sync_win(sid, &f)?;
+                } else {
+                    crate::cua_overlay::client::ensure_overlay(sid, None, None)?;
                 }
                 write_clipboard(text, fmt)?;
                 thread::sleep(Duration::from_millis(20));
@@ -1803,16 +1806,21 @@ mod imp {
             "type" | "type-text" | "typetext" => {
                 let text = req.get("text").and_then(|v| v.as_str()).ok_or("missing text")?;
                 if let Some(h) = hwnd_opt {
-                    let _ = activate_window(h)?;
+                    let f = activate_window(h)?;
+                    overlay_sync_win(sid, &f)?;
                     if let Some(el_idx) = req.get("elementIndex").and_then(|v| v.as_u64()) {
                         let el = lookup_cached_element(sid, h, el_idx as u32)?;
                         let cx = el.x + el.width / 2;
                         let cy = el.y + el.height / 2;
+                        overlay_glide_to(sid, cx, cy, Some(h))?;
+                        crate::cua_overlay::client::notify_ripple(sid, cx, cy);
                         send_mouse_event(cx, cy, MOUSEEVENTF_MOVE, 0)?;
                         send_mouse_event(cx, cy, MOUSEEVENTF_LEFTDOWN, 0)?;
                         send_mouse_event(cx, cy, MOUSEEVENTF_LEFTUP, 0)?;
                         thread::sleep(Duration::from_millis(30));
                     }
+                } else {
+                    crate::cua_overlay::client::ensure_overlay(sid, None, None)?;
                 }
                 let chars = send_unicode_text(text)?;
                 cua_ax::record_mutation(sid);
@@ -2084,7 +2092,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn test_cua_cli_post_action_session_and_user_flags() {
         let t1: Vec<String> = ["cua", "windows", "--session", "5"].iter().map(|s| s.to_string()).collect();
         let r1 = cli_tokens_to_request(&t1).unwrap();
@@ -2095,6 +2102,7 @@ mod tests {
         assert_eq!(r2["user"], "zcode");
     }
 
+    #[test]
     fn test_resolve_windows_app_launch_splits_cmdline_args() {
         let (p1, a1, h1) = resolve_windows_app_launch("notepad.exe C:/Windows/Temp/note.txt").unwrap();
         assert_eq!(p1, "notepad.exe");

@@ -140,7 +140,8 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
         m.insert("rdp_autologon_configured".to_string(), Value::Bool(crate::rdp::has_saved_profile()));
         m.insert("cua_overlay".to_string(), Value::Bool(true));
         m.insert("cua_repl_mcp".to_string(), Value::Bool(true));
-        m.insert("cua_actions".to_string(), json!(["sessions", "state", "apps", "windows", "ax", "ax-shot", "focus", "maximize", "minimize", "restore", "close", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs"]));
+        m.insert("cua_actions".to_string(), json!(["sessions", "state", "apps", "windows", "ax", "ax-shot", "focus", "maximize", "minimize", "restore", "close", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs", "new-tab", "turn-ended"]));
+        m.insert("rdp_command".to_string(), Value::String("rdp [status|ensure|suppress|resume|disconnect|save-profile|get-profile|clear-profile] [--user <u>] [--password-stdin] [--size <WxH>]".to_string()));
         m.insert("screenshot_command".to_string(), Value::String("screenshot [--active|--session <id>|--user <u>] [--out <file.png>] [--primary|--region x,y,w,h] [--max-width <px>] [--base64]".to_string()));
         if let Ok(sessions) = crate::win_runas::list_sessions() {
             let arr: Vec<Value> = sessions.into_iter().map(|s| json!({

@@ -602,8 +602,29 @@ pub async fn run_exec(
 
     // 1a-rdp. Built-in headless loopback RDP session bootstrap
     if crate::rdp::is_rdp_command(cand_str) {
+        let mut stdin_pw: Option<String> = None;
+        if cand_str.contains("--password-stdin") {
+            let mut buf = Vec::new();
+            let mut rx = stdin_rx;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    StdinEvent::Data(b) => {
+                        if buf.len().saturating_add(b.len()) > 64 * 1024 {
+                            buf.fill(0);
+                            send_builtin_output(channel_id, &handle, Vec::new(), b"rdp: password stdin exceeds 64 KiB\n".to_vec(), 1, builtin_redir).await;
+                            return;
+                        }
+                        buf.extend_from_slice(&b);
+                    }
+                    StdinEvent::Eof => break,
+                }
+            }
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            buf.fill(0);
+            stdin_pw = Some(s);
+        }
         let cmd_owned = builtin_cand.clone();
-        let res = tokio::task::spawn_blocking(move || crate::rdp::run_rdp_command_line(&cmd_owned))
+        let res = tokio::task::spawn_blocking(move || crate::rdp::run_rdp_command_line_with_stdin(&cmd_owned, stdin_pw))
             .await
             .unwrap_or_else(|_| crate::win_runas::RunasOutput {
                 stdout: Vec::new(),
@@ -1578,6 +1599,11 @@ mod tests {
         let (clean3, r3) = strip_trailing_builtin_redirs("runas-user --list 2>nul");
         assert_eq!(clean3, "runas-user --list");
         assert_eq!(apply_builtin_redirs(vec![], b"err".to_vec(), r3), (vec![], vec![]));
+
+        let (clean4, r4) = strip_trailing_builtin_redirs("rdp status 2>/dev/null");
+        assert_eq!(clean4, "rdp status");
+        assert!(crate::rdp::is_rdp_command(&clean4));
+        assert_eq!(apply_builtin_redirs(vec![], b"err".to_vec(), r4), (vec![], vec![]));
 
         for (line, expected_stdout) in [
             ("sysinfo >nul 2>&1", b"".as_slice()),

@@ -3,11 +3,11 @@
 DropbearWin is a single-binary native Windows SSH2 / SFTP v3 / SCP server written in Rust (`russh` + `tokio` + `windows-sys`):
 - **Embedded QuickJS-NG (`qjs`)**: ESM (`-m`/`.mjs`, top-level `await`), CJS `require`, `fs` (streaming + ACL-preserving `writeAtomic`), `proc` (exact-argv cross-session exec/spawn), `fetch`, `crypto`, `net`, `http`, `env`, `hash`, `sky` (`@oai/sky`), `cua` (`@oai/cua`), and `nodeRepl`.
 - **Native Cross-Session CUA & `--cua-mcp`**:
-  - Serves `[mcp_servers.node_repl]` / `cua_repl` directly from `dropbear-win-x64.exe --cua-mcp [--session <id>]` (`js`, `js_reset`, `js_add_node_module_dir`, `turn_ended`) with zero Node.js or external helper binaries and zero unrequested banner output.
+  - Serves `[mcp_servers.node_repl]` / `cua_repl` directly from `dropbear-win-x64.exe --cua-mcp [--session <id>] [--user <name>]` (`js`, `js_reset`, `js_add_node_module_dir`, `turn_ended`) with zero Node.js or external helper binaries and zero unrequested banner output.
   - Dynamic WTS session targeting & cold-boot loopback RDP login (`cua.ensureSession(opts?)`, DPAPI `rdp save-profile|get-profile|clear-profile` zero-session auto-bootstrap, CLI `rdp ensure|status|disconnect`, `cua.setTarget`), 18-level UIAutomation AX trees, compact Baseline JPEG (`quality=78`) multi-region window capture (`{ emit: false }` & `format: "png"` supported), HTML/Markdown/text clipboard paste, CDP browser control, and layered visual overlay (`"Cua is using your computer · Esc to cancel"`).
 - **Embedded MCP & Skills**: `--mcp` or `ssh HOST __dropbear_win_mcp_serve__` (`manifest.storage == "in-binary"`).
 - **Rolling Hot-Upgrade**: Supervisor + Named-Pipe Worker (`--hot-upgrade <exe>`, `--hot-reload`, `--hot-status`).
-- **Built-ins & `wsl-bridge`**: `runas-user`, `bg`, `screenshot`, `cua`, `--desktop-launch`, `scp -z`, `dropbear-exec-v1` (DBX1/DBX2), and embedded `wsl-bridge`.
+- **Built-ins & `wsl-bridge`**: `runas-user`, `bg`, `rdp`, `cua`, `screenshot`, `--desktop-launch`, `scp -z`, `dropbear-exec-v1` (DBX1/DBX2), and embedded `wsl-bridge`.
 
 > Handover, operations, and CUA specs live in `.agent/` (`HANDOVER.md`, `OPERATIONS.md`, `CUA-PARITY.md`).
 

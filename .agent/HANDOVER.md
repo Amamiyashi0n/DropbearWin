@@ -1,6 +1,6 @@
 # DropbearWin 阶段交接与进度台账（更新：2026-12-06）
 
-> 当前状态：**M2–M8 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.97.2`，内存级原生内置 `@oai/sky` 与人性化 `cua` 增强，双机 `node_repl` / `cua_repl` 已彻底摆脱旧 Node+Swift 进程链直连单 EXE，详情见第八、九节）。
+> 当前状态：**M2–M15 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.99.5`，内置跨会话 CUA + `@oai/sky`/`@oai/cua`、`127.0.0.1` 无头回环 RDP 登录保活与 DPAPI 零会话冷启动自愈、物理 `Esc` 2.5s 急停闩锁及 `13 + 13` 双层 E2E 全绿闭环，详情见第十一至十六节）。
 
 ## 一、已完成并在线上生效的内容（Completed & Live）
 
@@ -228,3 +228,17 @@
 - **构建、双机热升级与全绿终验**：
   - 宿主机单测 **70/70 通过**，本地 `tests/e2e_native.py` **12/12 通过**，`192.168.30.110` 真机 `tests/e2e_cua_rdp_live.js` **12/12 一次全绿通过**（收尾零守护进程残留，`Session 2` 与 `Session 5` 零扰动）。
   - 全架构产物：`dropbear-win-x64.exe`（`12,407,808 B`，SHA-256 `A6C6E3847F3F910013C6B422C4B1EED9C55D595277A0267F39D669AA138AB1B0`）、`dropbear-win-x86.exe`（`12,137,472 B`，SHA-256 `D0A6722AF5E6D3894898E44167932DA2F9B6F5ED73E3591D8376FFC7F5085A16`）；`144` 运行于 `g50`（PID `30864`），`110` 运行于 `g38`（PID `27644`）。
+
+## 十六、M15 全模块缺口深度审计与七项安全/协议/运行态闭环（`v2026.99.5`，2026-12-06）
+
+- **深度全栈审计识别并闭环的七项真实缺口**：
+  1. **物理 `Esc` 急停 2.5 秒闩锁提前丢失与 `paste`/`type` 漏检（`src/cua_overlay.rs`、`src/cua.rs`）**：修复 `--cua-overlay-daemon` 在 `240ms` 淡出动画结束时直接 `break` 退出进程、导致内存中 `2500ms` `escaped_until` 急停闩锁随之失效并在后续动作中重建空白守护进程绕过用户取消的漏洞（改为 `240ms` 后 `SW_HIDE` 隐藏全部分层窗口保持零渲染开销 UDP 监听，直至阻断期满或收到 `turn_ended` `stop` 信号）；同时为 `cua.rs` 的 `paste` 与 `type` 补齐前置 `ensure_overlay` 校验与元素点击光标动画，确保全部输入动作 100% 响应物理 `Esc` 急停。
+  2. **SSH 内建 `rdp --password-stdin` 通道流式透传与缓冲零化（`src/exec.rs`、`src/rdp.rs`）**：修复 SSH 通道直调 `rdp save-profile / ensure --password-stdin` 时此前读取守护进程空 `stdin` 而忽略 SSH `stdin_rx` 的缺口；新增 64 KiB 上限流式汇聚与字节即时清零，并在请求派发后自动对 `req["password"]` 执行 `write_volatile` 清零。
+  3. **通用 MCP Schema 漂移与 `dropbear_cua` 字段归一化断层（`src/mcp.rs`、`src/agent-mcp.json`、`src/agent.rs`）**：在 `agent-mcp.json` 补齐漏列的 `dropbear_rdp` 并新增编译期单测永久锁定 `agent-mcp.json == tools_schema()`；在 `dropbear_cua_repl` `inputSchema`（`additionalProperties: false`）放行 `session_id` 与 `user`；将 `dropbear_cua` 扩充至完整 27 项动作枚举，新增 `normalize_cua_mcp_args` 将 `max_width`、`button`、`count`、`include_overlay`、`element_index`、`screenshot_id`、`duration_ms`、`secondary_action`、`browser_id` 映射至底层 camelCase 键，并自动将 `"x,y"` 字符串坐标解析为 `[x, y]` 数组。
+  4. **无头 RDP 守护进程 PID 复用防误杀与失联兜底回收（`src/rdp.rs`）**：`is_pid_alive` 新增 `QueryFullProcessImageNameW` 映像基名校验（确认属于 `dropbear`/`rdp` 进程），防止操作系统重启或 PID 回绕后误认其他系统/用户进程；在 `rdp disconnect` 与旧守护替换时若 UDP 超时无响应，对经映像校验通过的守护 PID 执行 `TerminateProcess` 兜底回收，并自动清理超 60 秒的陈旧错误墓碑文件。
+  5. **旧版 Supervisor 跨版本 `--hot-upgrade` 客户端补偿同步（`src/hot_upgrade.rs`）**：移除 `cli_hot_upgrade` 中要求 `resp["new_version"] == agent::SERVER_VERSION` 才触发补偿同步的限制，并在补偿发布安装镜像成功后自动清除遗留 `sync_warning`、跨版本时交由新代际 Worker 执行垫片维护，使直接运行已安装旧版 EXE 发起热升级同样零报错返回 `exitCode = 0`。
+  6. **单元测试去重激活与发行版零警告（`src/cua.rs`、`src/cua_cdp.rs`、`src/rdp.rs`）**：清理两处重复 `#[test]` 属性，补回 `test_resolve_windows_app_launch_splits_cmdline_args` 漏挂的 `#[test]` 使其真正参与回归，消除 Windows x64/x86 Release 交叉编译全部警告。
+  7. **全套内嵌 Skill 与仓库文档同步（`README.md`、`docs/agent-mcp.md`、`skills/dropbear-win/SKILL.md`、`skills/dropbear-win/references/mcp.md`、`AGENTS.md`、`CLAUDE.md`）**：补全无头回环 RDP、DPAPI 零会话冷启动自愈、`--cua-mcp --user`、`dropbear_rdp`、架构模块表与双层 E2E 运行指南，并原子同步双机全部 6 处落盘 `SKILL.md`（SHA-256 `966499878A1C0EE0576048E1E73AE24BFA271B93D084A27F53705EAF37329B08`）。
+- **双层 `13 + 13` 端到端全绿终验与双机部署**：
+  - 宿主机去重真实单测 **69/69 通过**，本地零界面 `tests/e2e_native.py` **13/13 通过**（新增 SSH `rdp save-profile --password-stdin` 密文往返与在线 MCP Schema 一致性测试），`192.168.30.110` 隔离会话真机 `tests/e2e_cua_rdp_live.js` **13/13 全绿通过**（新增真实 `VK_ESCAPE` 注入触发 `type`/`paste`/`click` 三连阻断及冷却后恢复测试，收尾 `managed_daemons = []`、`Session 2` 与 `Session 5` 零扰动）。
+  - 全架构产物：`dropbear-win-x64.exe`（`12,430,336 B`，SHA-256 `477C79FB05C42BF95791E500A33DE4DD5800DA65A1BEE394F429F728ED81CBE9`）、`dropbear-win-x86.exe`（`12,158,976 B`，SHA-256 `687AF717F65EB29B7EF68BC266F31DD7D46215BAA9C07E55EBEDDCD5044E4496`）、`wsl-bridge.exe`（`1,238,528 B`，SHA-256 `9188C4A9425878502BB45525B6F97323916846EA64C431FB979C9BF16AB922B7`）；`144` 运行于 `g53`（PID `36240`），`110` 运行于 `g41`。

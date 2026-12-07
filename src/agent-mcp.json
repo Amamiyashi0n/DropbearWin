@@ -18,6 +18,7 @@
     "dropbear_qjs",
     "dropbear_wsl",
     "dropbear_cua_repl",
+    "dropbear_rdp",
     "dropbear_cua",
     "dropbear_session_screenshot",
     "dropbear_runas_user",

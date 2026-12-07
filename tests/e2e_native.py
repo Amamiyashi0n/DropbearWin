@@ -455,6 +455,39 @@ def check_repl_hoisting_contracts(exe, version):
     assert hoisted == {"sum": 40, "k1": "ok", "k2": 42, "krest": [8, 9]}, hoisted
 
 
+def check_ssh_rdp_stdin_and_mcp_parity(ssh, root):
+    rdp_dir = root / "rdp_state"
+    pw_secret = "SshStdinVault_995!"
+    save_out = json.loads(ssh_ok(
+        ssh,
+        command="rdp save-profile --user ssh_stdin_user --size 1440x900 --password-stdin",
+        stdin=(pw_secret + "\r\n").encode("utf-8"),
+    ))
+    assert save_out["ok"] is True, save_out
+    sp = save_out["saved_profile"]
+    assert (sp["configured"], sp["user"], sp["width"], sp["height"]) == (True, "ssh_stdin_user", 1440, 900), sp
+    assert pw_secret not in json.dumps(save_out)
+    dpapi_path = rdp_dir / "profile.dpapi"
+    assert dpapi_path.is_file(), f"expected {dpapi_path}"
+    assert pw_secret.encode("utf-8") not in dpapi_path.read_bytes()
+    get_out = json.loads(ssh_ok(ssh, command="rdp get-profile 2>/dev/null"))
+    assert get_out["saved_profile"]["configured"] is True and get_out["saved_profile"]["user"] == "ssh_stdin_user"
+    clr_out = json.loads(ssh_ok(ssh, command="rdp clear-profile"))
+    assert clr_out == {"ok": True, "cleared": True}, clr_out
+    assert not dpapi_path.exists()
+    embedded_mcp = json.loads(ssh_ok(ssh, command="__dropbear_win_mcp__"))
+    mcp_reqs = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    ]) + "\n"
+    mcp_lines = [json.loads(l) for l in ssh_ok(ssh, command="__dropbear_win_mcp_serve__", stdin=mcp_reqs.encode("utf-8")).decode("utf-8").splitlines() if l.strip()]
+    live_tools = mcp_lines[1]["result"]["tools"]
+    assert [t["name"] for t in live_tools] == embedded_mcp["tools"]
+    cua_schema = next(t["inputSchema"] for t in live_tools if t["name"] == "dropbear_cua")
+    assert "paste" in cua_schema["properties"]["action"]["enum"] and "set-value" in cua_schema["properties"]["action"]["enum"]
+    assert "element_index" in cua_schema["properties"] and "oneOf" in cua_schema["properties"]["from"]
+
+
 def main(artifact):
     if os.name != "nt":
         raise SystemExit("Run this test with Windows Python.")
@@ -480,7 +513,7 @@ def main(artifact):
                 [exe, "--data-dir", data, "-b", LOOPBACK, "-p", str(port),
                  "--default-user-session", "match-ssh-user"],
                 cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                env={**os.environ, "DROPBEAR_WIN_SHELL": "cmd"},
+                env={**os.environ, "DROPBEAR_WIN_SHELL": "cmd", "DROPBEAR_RDP_STATE_DIR": str(root / "rdp_state")},
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             try:
@@ -508,6 +541,7 @@ def main(artifact):
                         ("Sandboxed Win32 DPAPI vault roundtrip & zero-plaintext check", lambda: check_dpapi_vault_sandboxed(exe, root)),
                         ("Native --cua-mcp @oai/sky & @oai/cua SDK contracts (no GUI)", lambda: check_cua_mcp(exe, version)),
                         ("Persistent REPL multi-declarator & destructuring hoisting", lambda: check_repl_hoisting_contracts(exe, version)),
+                        ("SSH rdp --password-stdin forwarding & MCP schema parity", lambda: check_ssh_rdp_stdin_and_mcp_parity(ssh, root)),
                     ]
                     for name, check in checks:
                         print(f"  {name}: ", end="", flush=True)

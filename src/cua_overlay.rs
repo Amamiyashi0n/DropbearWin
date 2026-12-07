@@ -1932,10 +1932,23 @@ mod win {
 
                     match cmd {
                         "ping" => {
-                            last_activity = now;
                             let is_esc = escaped_until.map(|u| now < u).unwrap_or(false);
                             if !is_esc {
-                                exiting_since = None;
+                                last_activity = now;
+                                if exiting_since.is_some() {
+                                    exiting_since = None;
+                                    escaped_until = None;
+                                    if !capture_hidden {
+                                        unsafe {
+                                            for h in all_hwnds {
+                                                if !h.is_null() {
+                                                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                                                }
+                                            }
+                                        }
+                                        last_edge_alpha = 0;
+                                    }
+                                }
                             }
                             if expect_reply {
                                 let rep = json!({ "ok": true, "escaped": is_esc }).to_string();
@@ -1943,6 +1956,9 @@ mod win {
                             }
                         }
                         "move" => {
+                            if escaped_until.map(|u| now < u).unwrap_or(false) {
+                                continue;
+                            }
                             last_activity = now;
                             exiting_since = None;
                             let tx = v
@@ -2103,6 +2119,7 @@ mod win {
                             }
                         }
                         "stop" => {
+                            escaped_until = None;
                             if exiting_since.is_none() {
                                 exiting_since = Some(now);
                             }
@@ -2134,6 +2151,17 @@ mod win {
             let exit_op = if let Some(ex) = exiting_since {
                 let d = now.duration_since(ex).as_secs_f32();
                 if d >= 0.24 {
+                    if escaped_until.map(|u| now < u).unwrap_or(false) {
+                        unsafe {
+                            for h in all_hwnds {
+                                if !h.is_null() {
+                                    let _ = ShowWindow(h, SW_HIDE);
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(16));
+                        continue;
+                    }
                     break;
                 }
                 (1.0 - d / 0.24).clamp(0.0, 1.0)

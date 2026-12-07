@@ -145,6 +145,54 @@ fn repl_outcome_to_mcp(outcome: qjs::CuaReplOutcome) -> Value {
     })
 }
 
+fn dropbear_cua_tool_schema() -> Value {
+    json!({
+            "name": "dropbear_cua",
+            "description": "Native Rust cross-session Windows desktop & CDP automation (CUA): sessions, state, apps, windows, focus, maximize, minimize, restore, close, ax, ax-shot, screenshot, move, click, drag, scroll, paste, clipboard, type, key, set-value, secondary, launch, browsers, tabs, new-tab, turn-ended. Auto-bootstraps via DPAPI RDP profile when zero interactive sessions exist.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["sessions", "state", "apps", "windows", "focus", "maximize", "minimize", "restore", "close", "ax", "ax-shot", "screenshot", "move", "click", "drag", "scroll", "paste", "clipboard", "type", "key", "set-value", "secondary", "launch", "browsers", "tabs", "new-tab", "turn-ended"] },
+                    "session_id": { "type": "integer" },
+                    "user": { "type": "string" },
+                    "hwnd": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "element_index": { "type": "integer" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "from": { "description": "x,y or [x,y]", "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }] },
+                    "to": { "description": "x,y or [x,y]", "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }] },
+                    "steps": { "type": "integer" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "count": { "type": "integer" },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "amount": { "type": "integer" },
+                    "pixels": { "type": "integer" },
+                    "duration_ms": { "type": "integer" },
+                    "screenshot_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "value": { "type": "string" },
+                    "secondary_action": { "type": "string" },
+                    "get": { "type": "boolean" },
+                    "keys": { "type": "string" },
+                    "app": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "browser": { "type": "string" },
+                    "browser_id": { "type": "string" },
+                    "url": { "type": "string" },
+                    "out": { "type": "string" },
+                    "max_width": { "type": "integer" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "text", "md", "html"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "include_overlay": { "type": "boolean" },
+                    "base64": { "type": "boolean" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        })
+}
+
 fn tools_schema() -> Value {
     json!([
         {
@@ -221,11 +269,13 @@ fn tools_schema() -> Value {
         },
         {
             "name": "dropbear_cua_repl",
-            "description": "Persistent JavaScript CUA REPL powered by embedded QuickJS-NG + Win32/UIAutomation/CDP. Exposes @oai/sky (global sky), @oai/cua (global cua with cross-WTS setTarget/sessions), and nodeRepl.{env,write,emitImage}.",
+            "description": "Persistent JavaScript CUA REPL powered by embedded QuickJS-NG + Win32/UIAutomation/CDP. Exposes @oai/sky (global sky), @oai/cua (global cua with cross-WTS setTarget/sessions/ensureSession), and nodeRepl.{env,write,emitImage}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "code": { "type": "string", "description": "JavaScript code with top-level await using global cua / nodeRepl" },
+                    "code": { "type": "string", "description": "JavaScript code with top-level await using global sky / cua / nodeRepl" },
+                    "session_id": { "type": "integer" },
+                    "user": { "type": "string" },
                     "title": { "type": "string", "description": "Optional short step summary" },
                     "timeout_ms": { "type": "integer" },
                     "reset": { "type": "boolean", "default": false }
@@ -253,40 +303,7 @@ fn tools_schema() -> Value {
                 "additionalProperties": false
             }
         },
-        {
-            "name": "dropbear_cua",
-            "description": "Native Rust cross-session Windows desktop automation (CUA): windows, focus, screenshot (full or window), move, click, drag, scroll, type (Unicode), key (hotkeys like ctrl+s/alt+f4), launch. Runs silently in the target logged-on WTS session.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["windows", "focus", "screenshot", "move", "click", "drag", "scroll", "type", "key", "launch"] },
-                    "session_id": { "type": "integer" },
-                    "user": { "type": "string" },
-                    "hwnd": { "type": "integer" },
-                    "title": { "type": "string" },
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" },
-                    "from": { "type": "string", "description": "x,y" },
-                    "to": { "type": "string", "description": "x,y" },
-                    "steps": { "type": "integer" },
-                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
-                    "count": { "type": "integer" },
-                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                    "amount": { "type": "integer" },
-                    "text": { "type": "string" },
-                    "keys": { "type": "string" },
-                    "app": { "type": "string" },
-                    "out": { "type": "string" },
-                    "max_width": { "type": "integer" },
-                    "format": { "type": "string", "enum": ["png", "jpeg"] },
-                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "include_overlay": { "type": "boolean" },
-                    "base64": { "type": "boolean" }
-                },
-                "required": ["action"],
-                "additionalProperties": false
-            }
-        },
+        dropbear_cua_tool_schema(),
         {
             "name": "dropbear_session_screenshot",
             "description": "Capture a PNG or compact Baseline JPEG screenshot of a Windows interactive WTS session (active console/RDP, specific session_id, or user). Supports full virtual desktop, primary monitor, region (x,y,w,h), max_width downscaling, format ('png'|'jpeg'), quality (1-100), include_overlay (for visual CUA inspection), and native MCP image content block return.",
@@ -467,6 +484,48 @@ fn call_qjs_tool(args: &Value) -> Value {
     tool_text(result.to_string(), out.exit_code != 0)
 }
 
+fn parse_xy_pair(s: &str, field: &str) -> Result<Value, String> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 2 {
+        return Err(format!("invalid {} '{}': expected 'x,y' or [x, y]", field, s));
+    }
+    let x: i64 = parts[0].parse().map_err(|_| format!("invalid {} x '{}'", field, parts[0]))?;
+    let y: i64 = parts[1].parse().map_err(|_| format!("invalid {} y '{}'", field, parts[1]))?;
+    Ok(json!([x, y]))
+}
+
+pub(crate) fn normalize_cua_mcp_args(args: &Value) -> Result<Value, String> {
+    let mut out = args.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return Err("dropbear_cua arguments must be an object".to_string());
+    };
+    for (snake, camel) in [
+        ("session_id", "sessionId"),
+        ("max_width", "maxWidth"),
+        ("button", "mouseButton"),
+        ("count", "clickCount"),
+        ("include_overlay", "includeOverlay"),
+        ("element_index", "elementIndex"),
+        ("screenshot_id", "screenshotId"),
+        ("duration_ms", "durationMs"),
+        ("secondary_action", "secondaryAction"),
+        ("browser_id", "browserId"),
+    ] {
+        if !obj.contains_key(camel) {
+            if let Some(v) = obj.get(snake).cloned() {
+                obj.insert(camel.to_string(), v);
+            }
+        }
+    }
+    for coord_key in ["from", "to"] {
+        if let Some(s) = obj.get(coord_key).and_then(|v| v.as_str()).map(String::from) {
+            let arr = parse_xy_pair(&s, coord_key)?;
+            obj.insert(coord_key.to_string(), arr);
+        }
+    }
+    Ok(out)
+}
+
 fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
     match name {
         "dropbear_context" => {
@@ -606,20 +665,10 @@ fn call_tool(name: &str, args: &Value, ssh_user: &str, port: u16) -> Value {
             Ok(val) => tool_text(val.to_string(), false),
             Err(e) => tool_text(e, true),
         },
-        "dropbear_cua" => {
-            let mut normalized = args.clone();
-            if let Some(obj) = normalized.as_object_mut() {
-                if !obj.contains_key("sessionId") {
-                    if let Some(sid) = obj.get("session_id").cloned() {
-                        obj.insert("sessionId".to_string(), sid);
-                    }
-                }
-            }
-            match crate::cua::dispatch_cua_value(&normalized) {
-                Ok(val) => tool_text(val.to_string(), false),
-                Err(e) => tool_text(e, true),
-            }
-        }
+        "dropbear_cua" => match normalize_cua_mcp_args(args).and_then(|n| crate::cua::dispatch_cua_value(&n)) {
+            Ok(val) => tool_text(val.to_string(), false),
+            Err(e) => tool_text(e, true),
+        },
                 "dropbear_session_screenshot" => {
             let mut tokens: Vec<String> = Vec::new();
             if let Some(sid) = args.get("session_id").and_then(|v| v.as_u64()) {
@@ -1106,6 +1155,41 @@ mod tests {
             .contains("dropbear_qjs"));
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
         assert!(tools.len() >= 9);
+        let embedded: Value = serde_json::from_str(agent::EMBEDDED_MCP_JSON).unwrap();
+        let embedded_names: Vec<&str> = embedded["tools"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let schema_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(schema_names, embedded_names, "agent-mcp.json tools must match mcp.rs tools_schema()");
+        assert!(schema_names.contains(&"dropbear_rdp"));
+        let repl_tool = tools.iter().find(|t| t["name"] == "dropbear_cua_repl").unwrap();
+        assert_eq!(repl_tool["inputSchema"]["properties"]["session_id"]["type"], "integer");
+        assert_eq!(repl_tool["inputSchema"]["properties"]["user"]["type"], "string");
+        let norm = normalize_cua_mcp_args(&json!({
+            "action": "drag",
+            "session_id": 2,
+            "max_width": 960,
+            "button": "right",
+            "count": 2,
+            "include_overlay": true,
+            "element_index": 7,
+            "screenshot_id": "s1",
+            "duration_ms": 150,
+            "secondary_action": "Expand",
+            "browser_id": "chrome-1",
+            "from": "120, 240",
+            "to": "-10,80"
+        })).unwrap();
+        assert_eq!(norm["sessionId"], 2);
+        assert_eq!(norm["maxWidth"], 960);
+        assert_eq!(norm["mouseButton"], "right");
+        assert_eq!(norm["clickCount"], 2);
+        assert_eq!(norm["includeOverlay"], true);
+        assert_eq!(norm["elementIndex"], 7);
+        assert_eq!(norm["screenshotId"], "s1");
+        assert_eq!(norm["durationMs"], 150);
+        assert_eq!(norm["secondaryAction"], "Expand");
+        assert_eq!(norm["browserId"], "chrome-1");
+        assert_eq!(norm["from"], json!([120, 240]));
+        assert_eq!(norm["to"], json!([-10, 80]));
         let qjs_idx = tools.iter().position(|t| t["name"] == "dropbear_qjs").unwrap();
         let exec_idx = tools.iter().position(|t| t["name"] == "dropbear_exec").unwrap();
         assert!(qjs_idx < exec_idx, "dropbear_qjs should be listed before dropbear_exec");

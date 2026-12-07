@@ -5,7 +5,7 @@ DropbearWin serves both MCP endpoints directly from the Windows executable. No s
 | Endpoint | Local stdio | Remote stdio over authenticated SSH |
 | --- | --- | --- |
 | `dropbear-win` | `dropbear-win-x64.exe --mcp` | `ssh -T user@host __dropbear_win_mcp_serve__` |
-| `cua_repl` | `dropbear-win-x64.exe --cua-mcp --session 2` | `ssh -T user@host "__dropbear_win_cua_mcp_serve__ --session 2"` |
+| `cua_repl` | `dropbear-win-x64.exe --cua-mcp [--user <name>\|--session <id>]` | `ssh -T user@host "__dropbear_win_cua_mcp_serve__ --user <name>"` |
 
 Use OpenSSH host-key verification and normal SSH credentials. Keep stdin and stdout connected to the MCP client and do not allocate a PTY. See [the deployment guide](../../../docs/agent-mcp.md) for a client configuration example.
 
@@ -55,6 +55,6 @@ Successful calls return `exit_code`, `stdout`, and `stderr` as JSON inside a tex
 
 ## Desktop
 
-Use `dropbear_cua` for native actions or `dropbear_cua_repl` for persistent JavaScript via the general endpoint. The dedicated endpoint provides `js`, `js_reset`, `js_add_node_module_dir`, and `turn_ended`. Scope it to the intended WTS session and verify the session owner. For coordinate actions, use the current screenshot from the same App binding and pass its `screenshotId`.
+Use `dropbear_cua` for native actions, `dropbear_rdp` for headless `127.0.0.1` loopback RDP desktop bootstrap and DPAPI profile management (`ensure`, `status`, `disconnect`, `save-profile`, `get-profile`, `clear-profile`), or `dropbear_cua_repl` for persistent JavaScript (`sky` / `@oai/sky`, `cua` / `@oai/cua`, `nodeRepl`) via the general endpoint. The dedicated `--cua-mcp` endpoint provides `js`, `js_reset`, `js_add_node_module_dir`, and `turn_ended`. Scope it to the intended WTS user (`--user <name>`) or session (`--session <id>`). When a DPAPI profile is sealed once via `rdp save-profile --user <name> --password-stdin`, zero-session cold boots self-heal automatically. For coordinate actions, use the current screenshot from the same App binding and pass its `screenshotId`.
 
 `dropbear_session_screenshot` can return a PNG or baseline JPEG. For compact native image content, pass `{"session_id":2,"format":"jpeg","quality":70,"max_width":1280,"include_overlay":true,"return_image":true}`.

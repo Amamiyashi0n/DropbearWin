@@ -1245,24 +1245,33 @@ mod imp {
         )?;
         if sync_installed
             && resp["ok"] == true
-            && resp["new_version"] == agent::SERVER_VERSION
-            && resp.get("install_maintenance").is_none()
+            && (resp.get("install_maintenance").is_none() || resp["synced_installed"] != true)
         {
             let inst_dir = crate::service::default_install_dir();
             let inst_exe = inst_dir.join("dropbear-win-x64.exe");
             if managed_install(&inst_dir) && inst_exe.exists() {
                 match sync_installed_executable(Path::new(clean_path), &inst_exe) {
                     Ok(did_sync) => {
-                        if did_sync {
+                        if let Some(m) = resp.as_object_mut() {
+                            m.remove("sync_warning");
+                        }
+                        if did_sync || resp["synced_installed"] == true {
                             resp["synced_installed"] = Value::Bool(true);
                         }
-                        resp["install_maintenance"] = install_maintenance(&inst_exe);
+                        if resp["new_version"] == agent::SERVER_VERSION {
+                            resp["install_maintenance"] = install_maintenance(&inst_exe);
+                        } else {
+                            resp["install_maintenance"] = json!({
+                                "ok": true,
+                                "status": "delegated_to_worker",
+                            });
+                        }
                     }
                     Err(e) => {
                         resp["sync_warning"] = Value::String(e);
                     }
                 }
-            } else {
+            } else if resp.get("install_maintenance").is_none() {
                 resp["install_maintenance"] = json!({
                     "status": "delegated_to_worker",
                     "details": "Legacy Supervisor cannot report the worker's maintenance outcome. Check service.log for the new worker PID.",
