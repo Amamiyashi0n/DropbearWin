@@ -16,8 +16,9 @@ DropbearWin is a single-binary native Windows SSH2 / SFTP v3 / SCP server writte
 2. **Tier 1 (`qjs`)**: `ssh HOST qjs -` or `dropbear_qjs` for file edits, JSON/TOML, HTTP, and exact-argv process control.
 3. **Tier 2 (`wsl-bridge`)**: `ssh HOST wsl-bash -lc "..."` or `dropbear_wsl` for `git`, `cargo`, and POSIX pipelines.
 
-## Build & Test
+## Build & Test (Single Unified Cache: `~/.cache/dropbear-win/target`)
+Always build and test via `scripts/build-cross.sh` (or `scripts/build-via-wsl.ps1`) so host unit tests, `wsl-bridge`, `x64`, and `x86` share one Cargo target directory without creating duplicate NTFS `./target` caches:
 ```bash
-cargo test --bins
-./scripts/build-cross.sh
+./scripts/build-cross.sh --test-only   # Host unit tests only
+./scripts/build-cross.sh --test        # Host unit tests + full x64/x86/wsl-bridge release build
 ```

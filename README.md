@@ -125,18 +125,27 @@ sudo apt-get update && sudo apt-get install -y python3 file gcc-mingw-w64-x86-64
 rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-musl
 ```
 
-### 一键交叉编译
+### 统一单缓存测试与交叉编译
+
+所有宿主机单元测试、`vendor/wsl-bridge` 以及 `dropbear-win`（`x64` / `x86`）统一共享**唯一** Cargo 编译缓存 `${DROPBEAR_BUILD_ROOT:-~/.cache/dropbear-win}/target`（自动清扫意外残留的 `./target`、`wsl-bridge-target`、`test-target` 并修剪过期构建哈希，避免多份缓存膨胀）：
 
 ```bash
+# 仅运行宿主机单元测试（复用同一缓存）
+./scripts/build-cross.sh --test-only
+
+# 运行单元测试 + 全架构交叉编译（输出至 dist/）
+./scripts/build-cross.sh --test
+
+# 仅快速编译 x64 架构
 ./scripts/build-cross.sh --architecture x64
 ```
 
-脚本按 3 步完成构建并输出到 `dist/`：
+构建流水线依次完成并输出到 `dist/`：
 1. `rustc --target x86_64-unknown-linux-musl` 编译静态 Linux Broker（`vendor/wsl-bridge/src/broker-linux.bin`）。
-2. `cargo build --release --target x86_64-pc-windows-gnu` 编译配套 `dist/wsl-bridge.exe`。
-3. `cargo build --release --target x86_64-pc-windows-gnu` 编译 `dist/dropbear-win-x64.exe`，校验 PE 导入表并生成 `dist/build-manifest.json`（`buildPipeline: "rust-cross-mingw"`）。
+2. 共享同一 `CARGO_TARGET_DIR` 编译配套 `dist/wsl-bridge.exe`（`x86_64-pc-windows-gnu`）。
+3. 共享同一 `CARGO_TARGET_DIR` 编译 `dist/dropbear-win-x64.exe` 与 `dist/dropbear-win-x86.exe`，校验 PE 导入表（仅系统原生 DLL）并生成 `dist/build-manifest.json`。
 
-Windows 侧也可通过 `scripts/build-via-wsl.ps1` 委托 WSL 执行构建；推送 `v*` Tag 会触发 `.github/workflows/release.yml` 在 `debian:trixie` 容器中自动构建并发布 GitHub Release。
+Windows 侧可通过 `powershell -ExecutionPolicy Bypass -File scripts/build-via-wsl.ps1 -TestOnly` 或 `powershell -ExecutionPolicy Bypass -File scripts/build-via-wsl.ps1 -Test -Deploy` 委托 `wsl-bridge.exe` 执行同一单缓存流水线；推送 `v*` Tag 会触发 `.github/workflows/release.yml` 在 `debian:trixie` 容器中自动构建并发布 GitHub Release。
 
 ---
 
@@ -158,7 +167,7 @@ set RDP_E2E_PASS=<secret> && node tests\e2e_cua_rdp_live.js --user <isolated_use
 
 | 路径 | 说明 |
 | --- | --- |
-| `Cargo.toml` / `Cargo.lock` | 纯 Rust 工程配置与锁文件 |
+| `Cargo.toml` / `Cargo.lock` / `.cargo/config.toml` | 纯 Rust 工程配置、锁文件与主/子工程共享 MinGW 交叉链接器配置 |
 | `src/main.rs` | CLI 参数解析与运行入口 |
 | `src/server.rs` | 基于 `russh` 的 SSH2 服务端与子系统分发 |
 | `src/account.rs` | PBKDF2-HMAC-SHA256 `account.conf`、`authorized_keys` 与 Ed25519 主机密钥 |

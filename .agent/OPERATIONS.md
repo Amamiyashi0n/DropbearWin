@@ -1,44 +1,52 @@
 # DropbearWin — Operations, Build & Dual-Host Verification Runbook
 
-## 1. Execution Stack Priority (`v2026.97.0` Design Baseline)
+## 1. Execution Stack Priority
 
 1. **`[TIER 1 — PRIMARY]` Built-in `qjs` (`dropbear_qjs` / `qjs -`)**:
-   - Default first-choice engine for file I/O (`fs.readFile`, `fs.writeFile`, `fs.writeAtomic`, `fs.appendFile`, `fs.readdir`, `fs.stat`, `fs.mkdir`, `fs.remove`), JSON/Base64/SHA-256, TCP/UDP/HTTP, and exact-argv user-session process orchestration (`proc.exec`, `proc.spawn`, `proc.sessions`).
+   - Primary engine for file I/O (`fs.readFile`, `fs.writeFile`, `fs.writeAtomic`), JSON/TOML/Base64/SHA-256, TCP/UDP/WinHTTP `fetch`, and exact-argv cross-session process orchestration (`proc.exec`, `proc.spawn`, `proc.sessions`).
 2. **`[TIER 2 — SECONDARY]` `wsl-bridge` (`dropbear_wsl` / `wsl-bash`)**:
-   - Second-choice channel for Linux/POSIX toolchains (`git`, `cargo`, `x86_64-w64-mingw32-gcc`, `sshpass`, POSIX pipelines).
+   - Linux/POSIX toolchains (`git`, `cargo`, `x86_64-w64-mingw32-gcc`, `i686-w64-mingw32-gcc`, `sshpass`, POSIX pipelines).
 3. **`[TIER 3 — FALLBACK ONLY]` Windows Shell (`dropbear_exec` / `cmd.exe` / `powershell.exe`)**:
    - Last-resort fallback strictly for Windows-proprietary COM/WMI/SCM tools.
 
-## 2. Build & Unit Test Pipeline (`192.168.30.144`)
+## 2. Single-Cache Build & Unit Test Pipeline (`192.168.30.144`)
 
-All compilation uses the WSL `x86_64-pc-windows-gnu` toolchain on `192.168.30.144` (`C:\Users\Amamiya\Dev-ws\repos\DropbearWin`):
+All host unit tests (`cargo test --bins`), `vendor/wsl-bridge`, and `dropbear-win` (`x64` + `x86`) share **one unified Cargo cache** at `${DROPBEAR_BUILD_ROOT:-~/.cache/dropbear-win}/target`.
+- Never run bare `cargo test` / `cargo build` directly on the NTFS repo path without `scripts/build-cross.sh`, which prevents multi-GB duplicate `./target` caches on `/mnt/c`.
+- `scripts/build-cross.sh` automatically sweeps any stray duplicate cache directories (`./target`, `vendor/wsl-bridge/target`, legacy `wsl-bridge-target` / `test-target`) and prunes superseded crate build hashes.
 
 ```bash
-# Inside WSL (via wsl-bridge bash -lc): run host unit tests + stripped x64 cross-build
-cd /mnt/c/Users/Amamiya/Dev-ws/repos/DropbearWin
-bash scripts/build-cross.sh --architecture x64 --jobs 6 --test --no-wsl-bridge
+# WSL: host unit tests only (reuses unified ~/.cache/dropbear-win/target)
+./scripts/build-cross.sh --test-only
+
+# WSL: host unit tests + full release cross-build (wsl-bridge + x64 + x86 -> dist/)
+./scripts/build-cross.sh --test
+
+# Fast x64-only incremental build without rebuilding wsl-bridge
+./scripts/build-cross.sh --architecture x64 --no-wsl-bridge
 ```
 
-## 3. Zero-Downtime Hot-Upgrade & Maintenance Commands
+```powershell
+# Windows PowerShell wrapper (delegates to scripts/build-cross.sh via wsl-bridge.exe)
+powershell -ExecutionPolicy Bypass -File scripts/build-via-wsl.ps1 -TestOnly
+powershell -ExecutionPolicy Bypass -File scripts/build-via-wsl.ps1 -Test -Architecture all -Deploy
+```
+
+## 3. Zero-Downtime Hot-Upgrade & CLI Shims
 
 Both `192.168.30.144` and `192.168.30.110` run `DropbearWin` in `Supervisor + Worker` mode:
 
 ```cmd
-"C:\Program Files\DropbearWin\dropbear-win-x64.exe" --hot-upgrade C:\path\to\dropbear-win-x64.exe
+"C:\Program Files\DropbearWin\dropbear-win-x64.exe" --hot-upgrade dist\dropbear-win-x64.exe
 "C:\Program Files\DropbearWin\dropbear-win-x64.exe" --hot-status
-"C:\Program Files\DropbearWin\dropbear-win-x64.exe" --cleanup-codex-config
 ```
 
-- `--hot-upgrade` and `--install-autostart` automatically refresh CLI shims (`runas-user.exe`, `bg.exe`, `qjs.exe` + `.cmd` wrappers) in `C:\Program Files\DropbearWin` and idempotently unwrap any historical `cua-amiya-helper.exe` `notify` bloat in `C:\Users\*\.codex\config.toml` while preserving user NTFS ownership.
+- `--hot-upgrade` and `--install-autostart` atomically synchronize `C:\Program Files\DropbearWin\dropbear-win-x64.exe`, 6 zero-cost NTFS hardlink `.exe` shims (`runas-user.exe`, `bg.exe`, `qjs.exe`, `cua.exe`, `rdp.exe`, `screenshot.exe`), and 7 `.cmd` wrappers.
 
-## 4. Standalone `cua_repl` MCP & Compact Visual Capture
+## 4. Two-Tier E2E Verification Discipline
 
-```cmd
-"C:\Program Files\DropbearWin\dropbear-win-x64.exe" --session-screenshot --session 2 --max-width 1280 --format jpeg --quality 65 --include-overlay --out C:\Windows\Temp\shot.jpg
-```
-
-## 5. Live E2E Verification Rules (`192.168.30.110` Session `2` ONLY)
-
-1. Confirm active WTS sessions on `192.168.30.110` (`runas-user --list`) so `zcode`'s session ID (`2`) is verified before running UI tests.
-2. Never disturb user work windows on `110` (`lceda-pro.exe`, `Adobe*`, `WindowsTerminal.exe`). Only launch/close ephemeral test targets (`mspaint.exe`) and verify `0` residual `mspaint.exe` and `0` leaked `CodexComputerUse*` windows after `turn_ended`.
-3. Never run GUI/mouse CUA tests on `192.168.30.144`.
+1. **Tier-1 Zero-GUI Local Loopback E2E (`14` checks, safe on `192.168.30.144`)**:
+   - `python tests\e2e_native.py dist\dropbear-win-x64.exe` (ephemeral loopback port + sandboxed `DROPBEAR_RDP_STATE_DIR`, zero GUI actions).
+2. **Tier-2 Isolated-Session Live RDP + Desktop CUA + Overlay + CDP E2E (`14` checks, `192.168.30.110` ONLY)**:
+   - `set RDP_E2E_PASS=<secret> && node tests\e2e_cua_rdp_live.js --user yunchuan`
+   - Never execute GUI/mouse/keyboard/overlay/RDP-logon tests on `192.168.30.144`, never disturb `Session 2` (`zcode`) or `Session 5` (`agent`) on `110`, and always verify `0` residual sessions/daemons after teardown.

@@ -2,6 +2,8 @@
 /build/
 /dist/
 /target/
+/vendor/wsl-bridge/dist/
+/vendor/wsl-bridge/target/
 /release-notes.md/
 /release-notes.md
 /dropbear-win-data/

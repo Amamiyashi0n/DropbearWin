@@ -8,6 +8,13 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let out_bin = out_dir.join("wsl-bridge-embedded.bin");
 
+    let m_str = manifest_dir.to_string_lossy();
+    if m_str.starts_with("/mnt/") && out_dir.starts_with(&manifest_dir) {
+        println!(
+            "cargo:warning=Detected NTFS repo-local ./target build under WSL; use './scripts/build-cross.sh --test-only' or export CARGO_TARGET_DIR=~/.cache/dropbear-win/target to keep a single build cache."
+        );
+    }
+
     let candidates = [
         manifest_dir.join("dist").join("wsl-bridge.exe"),
         manifest_dir.join("vendor").join("wsl-bridge").join("dist").join("wsl-bridge.exe"),

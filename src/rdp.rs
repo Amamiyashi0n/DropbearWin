@@ -204,10 +204,7 @@ pub fn has_saved_profile() -> bool {
     rdp_state_dir().join("profile.dpapi").is_file()
 }
 
-#[cfg(all(not(windows), test))]
-pub fn maybe_auto_bootstrap_session(_req_user: Option<&str>) -> Result<Option<u32>, String> {
-    Ok(None)
-}
+
 
 #[cfg(windows)]
 pub fn maybe_auto_bootstrap_session(req_user: Option<&str>) -> Result<Option<u32>, String> {

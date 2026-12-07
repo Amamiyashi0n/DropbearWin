@@ -27,7 +27,8 @@ done
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 # Build on Linux VolFs for fast incremental builds and zero DrvFs lock contention
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/wsl-bridge-target}"
+CACHE_ROOT="${DROPBEAR_BUILD_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/dropbear-win}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CACHE_ROOT/target}"
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C link-arg=-static-libgcc}"
 
 command -v cargo >/dev/null 2>&1 || { echo "error: cargo not found in WSL PATH" >&2; exit 1; }

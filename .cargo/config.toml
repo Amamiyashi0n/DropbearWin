@@ -1,0 +1,11 @@
+# Cross-compilation linkers shared by root crate (dropbear-win) and vendor/wsl-bridge.
+# All Cargo target artifacts converge into a single cache directory via scripts/build-cross.sh
+# (CARGO_TARGET_DIR=${DROPBEAR_BUILD_ROOT:-~/.cache/dropbear-win}/target).
+
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+ar = "x86_64-w64-mingw32-ar"
+
+[target.i686-pc-windows-gnu]
+linker = "i686-w64-mingw32-gcc"
+ar = "i686-w64-mingw32-ar"

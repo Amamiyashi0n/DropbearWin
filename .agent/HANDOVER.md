@@ -1,6 +1,6 @@
 # DropbearWin 阶段交接与进度台账（更新：2026-12-06）
 
-> 当前状态：**M2–M16 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.99.6`，内置跨会话 `--json-stdin` 无限长管道 CUA + `@oai/sky`/`@oai/cua`、`127.0.0.1` 无头回环 RDP 登录保活与 DPAPI 零会话冷启动自愈、物理 `Esc` 2.5s 急停闩锁、6 枚 NTFS 硬链接 `.exe` 垫片及 `14 + 14` 双层 E2E 全绿闭环，详情见第十一至十七节）。
+> 当前状态：**M2–M17 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.99.6`，仓库与 WSL 编译缓存已统一收敛至唯一 `~/.cache/dropbear-win/target` 并释放约 `8.0 GB` 重复缓存/膨胀垃圾，详情见第十一至十八节）。
 
 ## 一、已完成并在线上生效的内容（Completed & Live）
 
@@ -256,3 +256,14 @@
 - **双层 `14 + 14` 端到端全绿终验与双机部署**：
   - 宿主机单测 **69/69 通过**（双架构 Release 零警告），本地零界面 `tests/e2e_native.py` **14/14 通过**，`192.168.30.110` 隔离会话真机 `tests/e2e_cua_rdp_live.js` **14/14 全绿通过**（实证 `qjs` `inSession` 跨会话管道、`50 KB` 超长剪贴板跨会话往返、3 枚新增 `.exe` 硬链接直调及 `--user` `turn_ended` 多用户隔离零串扰，收尾零残留）。
   - 全架构产物：`dropbear-win-x64.exe`（`12,437,504 B`，SHA-256 `850BC5C4DFA38B9DB2C1F702139FDFEF1C2D31E5E906BC2AB49AB3AF29558D3B`）、`dropbear-win-x86.exe`（`12,165,120 B`，SHA-256 `F2B61DF8F62653F4C463E7E693D23549B8D27CF61C152B97C8CB8015EB121891`）、`wsl-bridge.exe`（`1,238,528 B`，SHA-256 `9F19E11E122BBE8213E6A2AE446ED292C3FC00E5D83867E0A4C0AF273484FB86`）；双机 6 处 `SKILL.md` SHA-256 `6DC5113BB7EC112AB729F54A0E091D0771C16DF9A519C1A9D3D2920AE8C5B8DE`；`144` 运行于 `g55`（PID `39392`），`110` 运行于 `g43`（PID `30340`）。
+
+## 十八、M17 仓库目录深度清理与单一编译缓存构建体系规范化（2026-12-06）
+
+- **重复缓存与历史膨胀清理（累计释放约 `8.0 GB` 磁盘占用）**：
+  - 移除仓库根目录因早期裸跑 `cargo` 产生的 `4.8 GB` NTFS `./target` 重复缓存及 WSL 侧拆分的 `wsl-bridge-target` 缓存。
+  - 流式截除本地未追踪参考目录 `vendor/cua/amiya-home/config.toml` 中因旧版 `cua-amiya-helper` 产生的 `2.3 GB` 指数级转义膨胀行（收敛至 `294 B`），并清除 `84 MB` `amiya-home/.tmp` 与 `.bak` 备份文件。
+  - 修剪 `~/.cache/dropbear-win/target` 下因多次版本递增遗留的过期构建哈希子目录，使热增量单缓存稳定在 `3.9 GB`。
+- **单一编译缓存流水线标准化（彻底杜绝多份缓存）**：
+  - **唯一 `CARGO_TARGET_DIR`**：重构 `scripts/build-cross.sh`、`scripts/build-via-wsl.ps1` 与 `vendor/wsl-bridge/scripts/build-cross.sh`，废除原有的 `test-target`、`wsl-bridge-target` 与 `~/.cache/wsl-bridge-target` 拆分，使宿主机单测（`--test` / `--test-only`）、`vendor/wsl-bridge`、`dropbear-win` `x64` 与 `x86` 全部共享唯一 `${DROPBEAR_BUILD_ROOT:-~/.cache/dropbear-win}/target`。
+  - **自动防回潮清扫与哈希修剪**：`scripts/build-cross.sh` 每次运行自动检测并清扫任何意外生成的 `./target`、`vendor/wsl-bridge/target` 及旧拆分目录，同时按每个包/配置仅保留最近 2 个构建哈希子目录；`build.rs` 新增 WSL 下误写 NTFS `./target` 时的编译告警。
+  - **链接器与全平台零警告收口**：合并建立根目录 `.cargo/config.toml`（移除 `vendor/wsl-bridge/.cargo/config.toml` 重复副本），清理 `src/rdp.rs` 非 Windows 单测死代码警告，实测 `powershell -ExecutionPolicy Bypass -File scripts/build-via-wsl.ps1 -Test -Architecture all` 全链路（Linux 69/69 单测 + musl Broker + `wsl-bridge` + `x64` + `x86`）**全目标 `0 warnings`** 且全盘严格保持唯一 `target` 缓存目录。
