@@ -1,6 +1,6 @@
 # DropbearWin 阶段交接与进度台账（更新：2026-12-06）
 
-> 当前状态：**M2–M15 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.99.5`，内置跨会话 CUA + `@oai/sky`/`@oai/cua`、`127.0.0.1` 无头回环 RDP 登录保活与 DPAPI 零会话冷启动自愈、物理 `Esc` 2.5s 急停闩锁及 `13 + 13` 双层 E2E 全绿闭环，详情见第十一至十六节）。
+> 当前状态：**M2–M16 已全部完成、双机在线生效并同步推送 `origin/main`**（现网版本 `DropbearWin-2026.99.6`，内置跨会话 `--json-stdin` 无限长管道 CUA + `@oai/sky`/`@oai/cua`、`127.0.0.1` 无头回环 RDP 登录保活与 DPAPI 零会话冷启动自愈、物理 `Esc` 2.5s 急停闩锁、6 枚 NTFS 硬链接 `.exe` 垫片及 `14 + 14` 双层 E2E 全绿闭环，详情见第十一至十七节）。
 
 ## 一、已完成并在线上生效的内容（Completed & Live）
 
@@ -242,3 +242,17 @@
 - **双层 `13 + 13` 端到端全绿终验与双机部署**：
   - 宿主机去重真实单测 **69/69 通过**，本地零界面 `tests/e2e_native.py` **13/13 通过**（新增 SSH `rdp save-profile --password-stdin` 密文往返与在线 MCP Schema 一致性测试），`192.168.30.110` 隔离会话真机 `tests/e2e_cua_rdp_live.js` **13/13 全绿通过**（新增真实 `VK_ESCAPE` 注入触发 `type`/`paste`/`click` 三连阻断及冷却后恢复测试，收尾 `managed_daemons = []`、`Session 2` 与 `Session 5` 零扰动）。
   - 全架构产物：`dropbear-win-x64.exe`（`12,430,336 B`，SHA-256 `477C79FB05C42BF95791E500A33DE4DD5800DA65A1BEE394F429F728ED81CBE9`）、`dropbear-win-x86.exe`（`12,158,976 B`，SHA-256 `687AF717F65EB29B7EF68BC266F31DD7D46215BAA9C07E55EBEDDCD5044E4496`）、`wsl-bridge.exe`（`1,238,528 B`，SHA-256 `9188C4A9425878502BB45525B6F97323916846EA64C431FB979C9BF16AB922B7`）；`144` 运行于 `g53`（PID `36240`），`110` 运行于 `g41`。
+
+## 十七、M16 二轮深水区跨会话管道、多用户隔离与垫片/卸载对称性闭环（`v2026.99.6`，2026-12-06）
+
+- **二轮跨模块深度剖检识别并闭环的七项真实缺口**：
+  1. **Session 0 跨会话 `--json-stdin` 无限长匿名管道与 `qjs` `proc.exec({ inSession: true })` 打通（`src/cua.rs`、`src/win_runas.rs`）**：将 `dispatch_cua_win` 的跨会话跳板由命令行 `--cua --json-b64 <b64>` 升级为 `NativeProcSpec` 匿名管道 `--cua --json-stdin`（并在子进程读取派发后立即 `write_volatile` 清零缓冲），彻底消除 Windows `CreateProcessAsUserW` `32,767` 字符命令行硬上限（`>23 KB` 富文本必崩）与 `Win32_Process.CommandLine` 输入文本暴露，同时使跨会话 CUA 动作总耗时下降约 18%；同步解除 `win_runas.rs` `prepare_token_session` 中对 `in_session: true` 的错误拦截（保留目标会话 `TokenSessionId`，利用 NT 内核 `bInheritHandles = 1` 原生跨会话继承匿名管道），打通 `SKILL.md` 声明的 `qjs` `proc.exec(..., { session, inSession: true })`。
+  2. **`--cua-mcp --user <name>` 模式下 `turn_ended` 多用户会话越界广播修复（`src/mcp.rs`）**：修复 `call_cua_repl_tool("turn_ended")` 此前仅匹配显式 `session_id`、导致按 `--user zcode` 启动时落入全机广播分支（`notify_all_sessions_stop` / `notify_all_sessions_idle`）误停其他用户活跃会话的漏洞；新增 `resolve_cua_target_session_ids` 精确解析目标用户名名下的 WTS 会话列表（该用户无活跃会话时为空操作，绝不串扰其他用户）。
+  3. **零磁盘开销 NTFS 硬链接 `.exe` 垫片补齐（`src/service.rs`、`src/agent.rs`、`skills/dropbear-win/SKILL.md`）**：将 `CLI_SHIM_EXES` 扩展为 `runas-user.exe`、`bg.exe`、`qjs.exe`、`cua.exe`、`rdp.exe`、`screenshot.exe`，使不经 `cmd.exe` 的 `CreateProcessW` / `proc.exec` 原生直调全部内建工具。
+  4. **`--uninstall --purge-data` 密封 DPAPI 凭据彻底销毁（`src/service.rs`）**：在 `purge_known_data_files` 中补齐对 `rdp/profile.dpapi` 与 `rdp/session-*.json` 及 `rdp/` 子目录的清理与单测断言，确保带 `--purge-data` 卸载时不残留机器级密封密码。
+  5. **跨会话截图 `DOMAIN\user` 临时路径净化与 UIPI 提权捕获（`src/screenshot.rs`）**：对 `--user DOMAIN\user` 生成默认临时截图文件名时调用 `sanitize_user_key` 剥离反斜杠分隔符防止路径不存在报错，并补齐 `--elevated` 以消除 UAC 高完整性窗口 `PrintWindow` 黑框。
+  6. **拖拽中途按 `Esc` 左键释放兜底、遮罩受阻期指令隔离与 MCP `resources/templates/list` 补齐（`src/cua.rs`、`src/cua_overlay.rs`、`src/mcp.rs`、`src/main.rs`）**：`cua` `drag` 每 6 步轮询 `ensure_overlay` 并在任意中断或异常分支强制补发 `MOUSEEVENTF_LEFTUP` 防止鼠标左键卡死按下状态；`cua_overlay` 在 `escaped_until` 期间拦截 `drag_to/press/release/ripple` 状态更新；主 `--mcp` 新增 `resources/templates/list` 响应；`--help` 同步 `--cua-mcp [--user <u>|--session <id>]`。
+  7. **本机回环 E2E 高位临时端口抢占竞态根治（`tests/e2e_native.py`）**：`wait_until_listening` 改为同时校验 `hostkey_ed25519_openssh` 落盘与套接字首包 `SSH-2.0-` 协议横幅。
+- **双层 `14 + 14` 端到端全绿终验与双机部署**：
+  - 宿主机单测 **69/69 通过**（双架构 Release 零警告），本地零界面 `tests/e2e_native.py` **14/14 通过**，`192.168.30.110` 隔离会话真机 `tests/e2e_cua_rdp_live.js` **14/14 全绿通过**（实证 `qjs` `inSession` 跨会话管道、`50 KB` 超长剪贴板跨会话往返、3 枚新增 `.exe` 硬链接直调及 `--user` `turn_ended` 多用户隔离零串扰，收尾零残留）。
+  - 全架构产物：`dropbear-win-x64.exe`（`12,437,504 B`，SHA-256 `850BC5C4DFA38B9DB2C1F702139FDFEF1C2D31E5E906BC2AB49AB3AF29558D3B`）、`dropbear-win-x86.exe`（`12,165,120 B`，SHA-256 `F2B61DF8F62653F4C463E7E693D23549B8D27CF61C152B97C8CB8015EB121891`）、`wsl-bridge.exe`（`1,238,528 B`，SHA-256 `9F19E11E122BBE8213E6A2AE446ED292C3FC00E5D83867E0A4C0AF273484FB86`）；双机 6 处 `SKILL.md` SHA-256 `6DC5113BB7EC112AB729F54A0E091D0771C16DF9A519C1A9D3D2920AE8C5B8DE`；`144` 运行于 `g55`（PID `39392`），`110` 运行于 `g43`（PID `30340`）。

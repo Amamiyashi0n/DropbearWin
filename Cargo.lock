@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "dropbear-win"
-version = "2026.99.5"
+version = "2026.99.6"
 dependencies = [
  "flate2",
  "hex",

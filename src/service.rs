@@ -62,7 +62,7 @@ pub fn build_service_binary_path(exe: &Path, opts: &InstallOptions) -> String {
 
 
 #[cfg(any(windows, test))]
-pub const CLI_SHIM_EXES: &[&str] = &["runas-user.exe", "bg.exe", "qjs.exe"];
+pub const CLI_SHIM_EXES: &[&str] = &["runas-user.exe", "bg.exe", "qjs.exe", "cua.exe", "rdp.exe", "screenshot.exe"];
 #[cfg(any(windows, test))]
 pub const CLI_SHIM_CMDS: &[(&str, &str)] = &[
     ("runas-user.cmd", "--runas-user"),
@@ -445,6 +445,25 @@ pub fn purge_known_data_files(dir: &Path) -> Result<usize, String> {
                 .map_err(|e| format!("failed to remove {}: {}", p.display(), e))?;
             removed += 1;
         }
+    }
+    let rdp_dir = dir.join("rdp");
+    if rdp_dir.is_dir() {
+        let dpapi = rdp_dir.join("profile.dpapi");
+        if dpapi.is_file() {
+            fs::remove_file(&dpapi).map_err(|e| format!("failed to remove {}: {}", dpapi.display(), e))?;
+            removed += 1;
+        }
+        if let Ok(entries) = fs::read_dir(&rdp_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if p.is_file() && fname.starts_with("session-") && fname.ends_with(".json") {
+                    fs::remove_file(&p).map_err(|e| format!("failed to remove {}: {}", p.display(), e))?;
+                    removed += 1;
+                }
+            }
+        }
+        let _ = fs::remove_dir(&rdp_dir);
     }
     let _ = fs::remove_dir(dir);
     Ok(removed)
@@ -1867,10 +1886,13 @@ mod tests {
         assert!(err.contains("differs from the portable copy"), "err={}", err);
         assert_eq!(fs::read(dst.join("account.conf")).unwrap(), b"u\nh1\n");
 
-        // 4. Purge removes known files cleanly
+        // 4. Purge removes known files (including sealed RDP profile.dpapi & session states) cleanly
         fs::write(dst.join("hostkey_ed25519"), b"historical file").unwrap();
+        fs::create_dir_all(dst.join("rdp")).unwrap();
+        fs::write(dst.join("rdp").join("profile.dpapi"), b"sealed-dpapi-blob").unwrap();
+        fs::write(dst.join("rdp").join("session-zcode.json"), b"{}").unwrap();
         let purged = purge_known_data_files(&dst).unwrap();
-        assert_eq!(purged, 3);
+        assert_eq!(purged, 5);
         assert!(!dst.exists());
         let _ = fs::remove_dir_all(&base);
     }

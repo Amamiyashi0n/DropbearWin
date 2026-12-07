@@ -23,16 +23,20 @@ TIMEOUT = 15
 PYTHON = sys.executable
 
 
-def wait_until_listening(server, port):
+def wait_until_listening(server, port, hostkey_path):
     deadline = time.monotonic() + TIMEOUT
     while time.monotonic() < deadline:
         if server.poll() is not None:
             raise RuntimeError(f"foreground server exited with {server.returncode}")
-        try:
-            with socket.create_connection((LOOPBACK, port), timeout=0.5):
-                return
-        except (ConnectionRefusedError, TimeoutError):
-            time.sleep(0.05)
+        if hostkey_path.is_file():
+            try:
+                with socket.create_connection((LOOPBACK, port), timeout=0.5) as probe_sock:
+                    probe_sock.settimeout(0.5)
+                    if probe_sock.recv(8).startswith(b"SSH-2.0-"):
+                        return
+            except OSError:
+                pass
+        time.sleep(0.05)
     raise TimeoutError(f"foreground server did not listen on {LOOPBACK}:{port}")
 
 
@@ -488,6 +492,36 @@ def check_ssh_rdp_stdin_and_mcp_parity(ssh, root):
     assert "element_index" in cua_schema["properties"] and "oneOf" in cua_schema["properties"]["from"]
 
 
+def check_json_stdin_large_payload_shims_and_templates(exe, version, root):
+    big_pad = "P" * 52000
+    req_str = json.dumps({"action": "sessions", "pad": big_pad})
+    assert len(req_str) > 52000
+    proc_res = subprocess.run(
+        [str(exe), "--cua", "--json-stdin"],
+        input=req_str.encode("utf-8"),
+        capture_output=True,
+        timeout=TIMEOUT,
+    )
+    assert proc_res.returncode == 0, proc_res.stderr
+    parsed = json.loads(proc_res.stdout.decode("utf-8"))
+    assert parsed["ok"] is True and isinstance(parsed["sessions"], list)
+    shim_dir = root / "hardlink_shims"
+    shim_dir.mkdir(exist_ok=True)
+    for name in ("cua.exe", "rdp.exe", "screenshot.exe"):
+        target = shim_dir / name
+        if not target.exists():
+            os.link(exe, target)
+    cua_shim = json.loads(subprocess.check_output([str(shim_dir / "cua.exe"), "sessions"], timeout=TIMEOUT))
+    assert cua_shim["ok"] is True
+    ss_help = subprocess.run([str(shim_dir / "screenshot.exe"), "--help"], capture_output=True, timeout=TIMEOUT)
+    assert b"Usage:" in (ss_help.stdout + ss_help.stderr)
+    ping_r, tpl_r = rpc_batch(exe, "--mcp", version, [
+        ("ping", {}),
+        ("resources/templates/list", {}),
+    ])
+    assert ping_r == {} and tpl_r == {"resourceTemplates": []}, (ping_r, tpl_r)
+
+
 def main(artifact):
     if os.name != "nt":
         raise SystemExit("Run this test with Windows Python.")
@@ -517,7 +551,7 @@ def main(artifact):
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             try:
-                wait_until_listening(server, port)
+                wait_until_listening(server, port, data / "hostkey_ed25519_openssh")
                 key = paramiko.Ed25519Key.from_private_key_file(str(data / "hostkey_ed25519_openssh"))
                 with paramiko.SSHClient() as rejected:
                     try:
@@ -542,6 +576,7 @@ def main(artifact):
                         ("Native --cua-mcp @oai/sky & @oai/cua SDK contracts (no GUI)", lambda: check_cua_mcp(exe, version)),
                         ("Persistent REPL multi-declarator & destructuring hoisting", lambda: check_repl_hoisting_contracts(exe, version)),
                         ("SSH rdp --password-stdin forwarding & MCP schema parity", lambda: check_ssh_rdp_stdin_and_mcp_parity(ssh, root)),
+                        ("52KB --json-stdin pipe, .exe hardlink shims & MCP templates/ping", lambda: check_json_stdin_large_payload_shims_and_templates(exe, version, root)),
                     ]
                     for name, check in checks:
                         print(f"  {name}: ", end="", flush=True)

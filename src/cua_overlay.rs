@@ -1986,6 +1986,7 @@ mod win {
                             moving = true;
                         }
                         "drag_to" => {
+                            if escaped_until.map(|u| now < u).unwrap_or(false) { continue; }
                             last_activity = now;
                             let tx = v
                                 .get("x")
@@ -2011,6 +2012,7 @@ mod win {
                             }
                         }
                         "press" => {
+                            if escaped_until.map(|u| now < u).unwrap_or(false) { continue; }
                             last_activity = now;
                             if let (Some(tx), Some(ty)) = (
                                 v.get("x").and_then(|x| x.as_i64()),
@@ -2026,6 +2028,7 @@ mod win {
                             scale_anim_start = now;
                         }
                         "release" => {
+                            if escaped_until.map(|u| now < u).unwrap_or(false) { continue; }
                             last_activity = now;
                             if let (Some(tx), Some(ty)) = (
                                 v.get("x").and_then(|x| x.as_i64()),
@@ -2043,6 +2046,7 @@ mod win {
                             }
                         }
                         "impulse" | "ripple" => {
+                            if escaped_until.map(|u| now < u).unwrap_or(false) { continue; }
                             last_activity = now;
                             if let (Some(tx), Some(ty)) = (
                                 v.get("x").and_then(|x| x.as_i64()),

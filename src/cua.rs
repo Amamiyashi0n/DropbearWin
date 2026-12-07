@@ -666,6 +666,20 @@ pub fn run_cua_command_line(line: &str, cwd: Option<&std::path::Path>) -> crate:
 }
 
 pub fn run_cua_cli(cli_args: &[String]) -> i32 {
+    if cli_args.first().map(|s| s.as_str()) == Some("--json-stdin") {
+        use std::io::Read;
+        let mut raw = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
+            eprintln!("cua error: failed to read --json-stdin: {}", e);
+            return 2;
+        }
+        let res = dispatch_cua_json(&raw);
+        crate::rdp::zeroize_string(&mut raw);
+        return match res {
+            Ok(out) => { println!("{}", out); 0 }
+            Err(e) => { eprintln!("cua error: {}", e); 1 }
+        };
+    }
     if cli_args.first().map(|s| s.as_str()) == Some("--json-b64") {
         let Some(b64) = cli_args.get(1) else {
             eprintln!("cua error: missing payload for --json-b64");
@@ -1723,13 +1737,31 @@ mod imp {
                 thread::sleep(Duration::from_millis(20));
                 crate::cua_overlay::client::notify_press(sid, sx0, sy0);
                 send_mouse_event(sx0, sy0, MOUSEEVENTF_LEFTDOWN, 0)?;
+                let (mut last_x, mut last_y) = (sx0, sy0);
+                let mut drag_err: Option<String> = None;
                 for step in 1..=steps {
+                    if step % 6 == 0 {
+                        if let Err(e) = crate::cua_overlay::client::ensure_overlay(sid, hwnd_opt, None) {
+                            drag_err = Some(e);
+                            break;
+                        }
+                    }
                     let t = (step as f64) / (steps as f64);
                     let cx = (sx0 as f64 + (sx1 - sx0) as f64 * t).round() as i32;
                     let cy = (sy0 as f64 + (sy1 - sy0) as f64 * t).round() as i32;
                     let _ = crate::cua_overlay::client::send_udp(sid, &json!({ "cmd": "drag_to", "x": cx, "y": cy }));
-                    send_mouse_event(cx, cy, MOUSEEVENTF_MOVE, 0)?;
+                    if let Err(e) = send_mouse_event(cx, cy, MOUSEEVENTF_MOVE, 0) {
+                        drag_err = Some(e);
+                        break;
+                    }
+                    last_x = cx;
+                    last_y = cy;
                     thread::sleep(Duration::from_millis(14));
+                }
+                if let Some(e) = drag_err {
+                    let _ = send_mouse_event(last_x, last_y, MOUSEEVENTF_LEFTUP, 0);
+                    crate::cua_overlay::client::notify_release(sid, last_x, last_y);
+                    return Err(e);
                 }
                 send_mouse_event(sx1, sy1, MOUSEEVENTF_LEFTUP, 0)?;
                 crate::cua_overlay::client::notify_release(sid, sx1, sy1);
@@ -1925,13 +1957,7 @@ mod imp {
         }
     }
 
-    fn quote_arg(s: &str) -> String {
-        if s.is_empty() || s.contains(' ') || s.contains('"') || s.contains('\t') {
-            format!("\"{}\"", s.replace('"', "\\\""))
-        } else {
-            s.to_string()
-        }
-    }
+
 
     pub fn dispatch_cua_win(req: &Value) -> Result<Value, String> {
         let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -2042,7 +2068,8 @@ mod imp {
             }
         }
 
-        // Hop from Session 0 (LocalSystem) into target interactive WTS session via --cua --json-b64
+        // Hop from Session 0 (LocalSystem) into target interactive WTS session via piped --cua --json-stdin
+        // (avoids Windows 32,767-char CreateProcessAsUserW lpCommandLine ceiling and hides text from Win32_Process.CommandLine).
         let mut child_req = req.clone();
         if let Some(obj) = child_req.as_object_mut() {
             obj.insert("inSessionHere".to_string(), Value::Bool(true));
@@ -2057,21 +2084,22 @@ mod imp {
                 }
             }
         }
-        let b64 = crate::qjs::b64_encode(child_req.to_string().as_bytes());
+        let mut payload_bytes = child_req.to_string().into_bytes();
         let exe = std::env::current_exe().map_err(|e| format!("cannot resolve current_exe: {}", e))?;
-        let child_cmd = format!(
-            "{} --cua --json-b64 {}",
-            quote_arg(&exe.to_string_lossy()),
-            b64
-        );
-        let runas_line = if let Some(sid) = req_sid {
-            format!("runas-user --elevated --in-session --session {} {}", sid, child_cmd)
-        } else if let Some(u) = req_user {
-            format!("runas-user --elevated --in-session {} {}", quote_arg(u), child_cmd)
-        } else {
-            format!("runas-user --elevated --in-session --active {}", child_cmd)
+        let spec = crate::win_runas::NativeProcSpec {
+            file: exe.to_string_lossy().into_owned(),
+            args: vec!["--cua".to_string(), "--json-stdin".to_string()],
+            stdin_bytes: std::mem::take(&mut payload_bytes),
+            user: if req_sid.is_none() { req_user.map(String::from) } else { None },
+            session: req_sid,
+            active: req_sid.is_none() && req_user.is_none(),
+            elevated: true,
+            in_session: true,
+            ..Default::default()
         };
-        let res = crate::win_runas::run_runas_command(&runas_line);
+        let res = crate::win_runas::run_native_proc(&spec);
+        drop(spec);
+        let res = res.map_err(|e| format!("cua session hop failed: {}", e))?;
         if res.exit_code != 0 {
             let err_txt = String::from_utf8_lossy(&res.stderr).trim().to_string();
             let out_txt = String::from_utf8_lossy(&res.stdout).trim().to_string();

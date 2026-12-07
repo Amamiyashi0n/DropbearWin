@@ -129,7 +129,7 @@ pub fn probe_json(ssh_user: &str, shell_backend: &str, port: u16) -> String {
             Err(e) => m.insert("default_token_policy_error".to_string(), Value::String(e)),
         };
         m.insert("system_override".to_string(), Value::String("--system <cmd>".to_string()));
-        m.insert("cli_shims".to_string(), json!(["runas-user.exe", "bg.exe", "qjs.exe", "runas-user.cmd", "bg.cmd", "qjs.cmd", "cua.cmd", "rdp.cmd", "cua-repl.cmd", "screenshot.cmd"]));
+        m.insert("cli_shims".to_string(), json!(["runas-user.exe", "bg.exe", "qjs.exe", "cua.exe", "rdp.exe", "screenshot.exe", "runas-user.cmd", "bg.cmd", "qjs.cmd", "cua.cmd", "rdp.cmd", "cua-repl.cmd", "screenshot.cmd"]));
         m.insert("scp_compressed".to_string(), Value::Bool(true));
         m.insert("scp_compression".to_string(), Value::String("gzip-stage".to_string()));
         m.insert("transfer_preference".to_string(), Value::String("scp -z (compress-to-disk before transfer) / scp -O -C".to_string()));

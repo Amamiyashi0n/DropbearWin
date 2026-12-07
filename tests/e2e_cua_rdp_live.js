@@ -153,7 +153,7 @@ async function main() {
   };
 
   try {
-    await step('[1/13] Cold-boot DPAPI vault & passwordless zero-session auto-bootstrap', async () => {
+    await step('[1/14] Cold-boot DPAPI vault & passwordless zero-session auto-bootstrap', async () => {
       const sp = JSON.parse(runSync(exe, ['--rdp', 'save-profile', '--user', user, '--size', '1600x900', '--password-stdin'], password + '\n', 15000));
       const cipher = fs.readFileSync(dpapiFile);
       if (cipher.includes(Buffer.from(password, 'utf8')) || cipher.includes(Buffer.from(password, 'utf16le'))) {
@@ -168,7 +168,7 @@ async function main() {
       return { sessionId: targetSid, cipherBytes: sp.saved_profile.cipher_bytes, out: r.content[0].text.trim() };
     });
 
-    await step('[2/13] Loopback RDP idempotency & Disconnected-session auto-reattach', async () => {
+    await step('[2/14] Loopback RDP idempotency & Disconnected-session auto-reattach', async () => {
       const t0 = Date.now();
       const rReuse = await mainMcp.evalJs('let ens = await cua.ensureSession(), { sessionId: sidCopy } = cua.target(); console.log(JSON.stringify(Object.assign({}, ens, { sidCopy })));');
       const reuseMs = Date.now() - t0;
@@ -191,7 +191,7 @@ async function main() {
       return { reuseMs, discState, reattachedSid: targetSid };
     });
 
-    await step('[3/13] Notepad Win32 + UIAutomation AX + Unicode/CJK typeText + paste + Ctrl+S disk verification', async () => {
+    await step('[3/14] Notepad Win32 + UIAutomation AX + Unicode/CJK typeText + paste + Ctrl+S disk verification', async () => {
       fs.writeFileSync(noteFile, '', 'utf8');
       const code = [
         'const app = await cua.launchApp(' + JSON.stringify('notepad.exe ' + noteFile) + ');',
@@ -214,7 +214,7 @@ async function main() {
       return { meta: JSON.parse(r.content[0].text.trim()), savedBytes: Buffer.byteLength(saved, 'utf8') };
     });
 
-    await step('[4/13] Paint canvas drag strokes, silent JPEG/PNG formats & real pixel-diff check', async () => {
+    await step('[4/14] Paint canvas drag strokes, silent JPEG/PNG formats & real pixel-diff check', async () => {
       const code = [
         'const app = await cua.launchApp("mspaint.exe");',
         'await app.maximize();',
@@ -252,7 +252,7 @@ async function main() {
       return info;
     });
 
-    await step('[5/13] Minimized-window HWND fallback & turn_ended SuppressOutput lifecycle', async () => {
+    await step('[5/14] Minimized-window HWND fallback & turn_ended SuppressOutput lifecycle', async () => {
       fs.writeFileSync(bgFile, '', 'utf8');
       await mainMcp.request('tools/call', { name: 'turn_ended', arguments: {} });
       await sleep(300);
@@ -285,7 +285,7 @@ async function main() {
       return { supBefore, supAfter, bgSaved };
     });
 
-    await step('[6/13] Cross-session standalone screenshot CLI scaling & Baseline SOF0 verification', async () => {
+    await step('[6/14] Cross-session standalone screenshot CLI scaling & Baseline SOF0 verification', async () => {
       const rawOut = JSON.parse(runSync(exe, [
         '--session-screenshot', '--user', user, '--format', 'jpeg', '--quality', '75', '--max-width', '800', '--base64'
       ]));
@@ -296,7 +296,7 @@ async function main() {
       return { jpegBytes: jpgBuf.length, sof };
     });
 
-    await step('[7/13] UIAutomation elementIndex setValue/scroll & Win32 CF_HTML/Markdown clipboard check', async () => {
+    await step('[7/14] UIAutomation elementIndex setValue/scroll & Win32 CF_HTML/Markdown clipboard check', async () => {
       const code = [
         'const app = await cua.launchApp("notepad.exe");',
         'await app.focus();',
@@ -330,7 +330,7 @@ async function main() {
       return { axEdit: JSON.parse(r1.content[0].text.trim()), hasHtml: clipInfo.hasHtml };
     });
 
-    await step('[8/13] Layered CUA visual overlay rendering & include_overlay screenshot diff via --mcp', async () => {
+    await step('[8/14] Layered CUA visual overlay rendering & include_overlay screenshot diff via --mcp', async () => {
       await mainMcp.evalJs('await cua.move([540, 420]);');
       await sleep(350);
       const mcpPrimary = new CuaMcpClient(exe, ['--mcp']);
@@ -348,7 +348,7 @@ async function main() {
       }
     });
 
-    await step('[9/13] Primary --mcp (dropbear_cua, dropbear_rdp, dropbear_cua_repl) & .cmd shims E2E', async () => {
+    await step('[9/14] Primary --mcp (dropbear_cua, dropbear_rdp, dropbear_cua_repl) & .cmd shims E2E', async () => {
       const mcpPrimary = new CuaMcpClient(exe, ['--mcp']);
       try {
         await mcpPrimary.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'e2e-mcp2', version: '1.0' } });
@@ -366,7 +366,7 @@ async function main() {
       return { rdpOk: JSON.parse(sRdp.stdout).ok, winCount: (JSON.parse(sCua.stdout).windows || []).length };
     });
 
-    await step('[10/13] Chrome CDP browser automation (listBrowsers, browser-less getTab, typeText, click, scroll)', async () => {
+    await step('[10/14] Chrome CDP browser automation (listBrowsers, browser-less getTab, typeText, click, scroll)', async () => {
       const chromeExe = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
       if (!fs.existsSync(chromeExe)) return { skipped: 'chrome not installed' };
       const html = '<!doctype html><html><head><meta charset="utf-8"><title>INIT_CDP</title></head>' +
@@ -486,7 +486,7 @@ async function main() {
       }
     });
 
-    await step('[11/13] Invalid-credential fast-fail guardrail & zero-orphan/zero-leak check', async () => {
+    await step('[11/14] Invalid-credential fast-fail guardrail & zero-orphan/zero-leak check', async () => {
       const fakePass = 'WrongPass_' + Date.now();
       const bad = cp.spawnSync(exe, ['--rdp', 'ensure', '--user', 'dbw_nonexistent_e2e', '--timeout-ms', '8000', '--password-stdin'], { input: fakePass + '\n', encoding: 'utf8', timeout: 15000 });
       if (bad.status === 0) throw new Error('expected invalid RDP user/pass to fail');
@@ -500,7 +500,7 @@ async function main() {
       return { failedCleanly: true, activeDaemons: dCnt };
     });
 
-    await step('[12/13] Physical-Escape overlay emergency stop across type, paste & click (plus recovery)', async () => {
+    await step('[12/14] Physical-Escape overlay emergency stop across type, paste & click (plus recovery)', async () => {
       runSync(exe, ['--cua', 'move', '--session', String(targetSid), '--x', '160', '--y', '160']);
       await sleep(120);
       const escPs = 'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);\' -Name K -Namespace W; [W.K]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 120; [W.K]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)';
@@ -528,7 +528,47 @@ async function main() {
       return { blocked, recoveredAfterCooldown: true };
     });
 
-    await step('[13/13] Clean stdio EOF shutdown & zero-residue session/daemon teardown', async () => {
+    await step('[13/14] 50KB --json-stdin cross-session clipboard, qjs inSession pipe, .exe shims & --user turn_ended isolation', async () => {
+      const inSessProbe = await mainMcp.evalJs(`const r = proc.exec('cmd.exe', ['/d', '/c', 'echo IN_SESSION_PIPE_OK'], { session: ${targetSid}, inSession: true, elevated: true }); console.log(JSON.stringify({ code: r.exit_code, out: r.stdout.trim() }));`);
+      const pipeObj = JSON.parse(inSessProbe.content[0].text.trim().split('\n')[0]);
+      if (pipeObj.code !== 0 || pipeObj.out !== 'IN_SESSION_PIPE_OK') throw new Error('qjs inSession pipe failed: ' + JSON.stringify(pipeObj));
+
+      const bigText = 'LARGE50K_' + 'X'.repeat(50000) + '_END';
+      const wOut = JSON.parse(runSync(exe, ['--cua', '--json-stdin'], JSON.stringify({ action: 'clipboard', sessionId: targetSid, text: bigText })));
+      const rOut = JSON.parse(runSync(exe, ['--cua', '--json-stdin'], JSON.stringify({ action: 'clipboard', sessionId: targetSid, get: true })));
+      if (!wOut.ok || !rOut.ok || rOut.text !== bigText) {
+        throw new Error('50KB cross-session clipboard mismatch: len=' + (rOut.text ? rOut.text.length : -1));
+      }
+
+      const installDir = path.dirname(exe);
+      for (const shim of ['rdp.exe', 'cua.exe', 'screenshot.exe']) {
+        const p = path.join(installDir, shim);
+        if (!fs.existsSync(p)) throw new Error('missing hardlink shim: ' + p);
+      }
+      const rdpDirect = JSON.parse(runSync(path.join(installDir, 'rdp.exe'), ['status']));
+      const cuaDirect = JSON.parse(runSync(path.join(installDir, 'cua.exe'), ['sessions']));
+      if (!rdpDirect.ok || !cuaDirect.ok) throw new Error('direct .exe shim failed');
+
+      runSync(exe, ['--rdp', 'resume', '--user', user]);
+      runSync(exe, ['--cua', 'move', '--session', String(targetSid), '--x', '210', '--y', '210']);
+      const otherMcp = new CuaMcpClient(exe, ['--cua-mcp', '--user', 'dbw_nonlogged_other_user']);
+      try {
+        await otherMcp.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'iso', version: '1' } });
+        await otherMcp.request('tools/call', { name: 'turn_ended', arguments: {} });
+      } finally {
+        await otherMcp.close(1500);
+      }
+      const stAfterOther = JSON.parse(runSync(exe, ['--rdp', 'status', '--user', user]));
+      const md = (stAfterOther.managed_daemons || [])[0];
+      if (!md || md.suppress_output !== false) {
+        throw new Error('other-user turn_ended leaked and suppressed active user session: ' + JSON.stringify(stAfterOther));
+      }
+      runSync(exe, ['--cua', 'turn-ended', '--session', String(targetSid)]);
+      await sleep(450);
+      return { inSessionPipe: pipeObj.out, clipLen: rOut.text.length, exeShimsVerified: 3, userTurnEndedIsolated: true };
+    });
+
+    await step('[14/14] Clean stdio EOF shutdown & zero-residue session/daemon teardown', async () => {
       const exitInfo = await mainMcp.close(3500);
       mainMcp = null;
       runSync(exe, ['--rdp', 'clear-profile']);

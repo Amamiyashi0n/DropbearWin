@@ -46,7 +46,7 @@ Options:\n\
   --supervisor                   Run foreground server in Supervisor+Worker hot-upgrade mode\n\
   --service-name <name>          Override Windows SCM service name\n\
   --mcp                          Run embedded stdio MCP server\n\
-  --cua-mcp [--session <id>]     Run dedicated cua_repl stdio MCP server (js / js_reset / js_add_node_module_dir / turn_ended)
+  --cua-mcp [--user <u>|--session <id>]  Run dedicated cua_repl stdio MCP server (js / js_reset / js_add_node_module_dir / turn_ended)
   --cua-overlay-daemon           Run per-session pixel-exact CUA visual overlay daemon\n\
   --cua-repl <code>              Evaluate JS once in persistent CUA REPL\n\
   --rdp <ensure|status|...>      Headless loopback RDP desktop login & session keepalive

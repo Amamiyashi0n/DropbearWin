@@ -864,6 +864,7 @@ pub fn handle_request(req: &Value, ssh_user: &str, port: u16) -> Option<Value> {
                 ]
             }),
         ),
+        "resources/templates/list" => ok_rpc(id, json!({ "resourceTemplates": [] })),
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             let backend = crate::exec::shell_backend();
@@ -991,6 +992,25 @@ fn cua_repl_tools_schema() -> Value {
     ])
 }
 
+pub(crate) fn resolve_cua_target_session_ids(target: (Option<u32>, Option<String>)) -> Option<Vec<u32>> {
+    if let Some(sid) = target.0 {
+        return Some(vec![sid]);
+    }
+    let raw_user = target.1?;
+    let trimmed = raw_user.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let sids = crate::win_runas::list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.username.eq_ignore_ascii_case(bare))
+        .map(|s| s.session_id)
+        .collect();
+    Some(sids)
+}
+
 fn call_cua_repl_tool(name: &str, args: &Value) -> Value {
     match name {
         "js" => {
@@ -1012,15 +1032,20 @@ fn call_cua_repl_tool(name: &str, args: &Value) -> Value {
             tool_text("ok".to_string(), false)
         }
         "turn_ended" => {
-            if let (Some(sid), _) = qjs::get_cua_repl_target() {
-                #[cfg(windows)]
-                crate::cua_overlay::client::notify_stop(sid);
-                crate::rdp::notify_cua_activity(sid, false);
-                #[cfg(not(windows))]
-                let _ = sid;
-            } else {
-                crate::cua_overlay::notify_all_sessions_stop();
-                crate::rdp::notify_all_sessions_idle();
+            match resolve_cua_target_session_ids(qjs::get_cua_repl_target()) {
+                Some(sids) => {
+                    for sid in sids {
+                        #[cfg(windows)]
+                        crate::cua_overlay::client::notify_stop(sid);
+                        crate::rdp::notify_cua_activity(sid, false);
+                        #[cfg(not(windows))]
+                        let _ = sid;
+                    }
+                }
+                None => {
+                    crate::cua_overlay::notify_all_sessions_stop();
+                    crate::rdp::notify_all_sessions_idle();
+                }
             }
             tool_text("ok".to_string(), false)
         }
@@ -1190,6 +1215,11 @@ mod tests {
         assert_eq!(norm["browserId"], "chrome-1");
         assert_eq!(norm["from"], json!([120, 240]));
         assert_eq!(norm["to"], json!([-10, 80]));
+        let tpl_resp = handle_request(&json!({"jsonrpc":"2.0","id":99,"method":"resources/templates/list"}), "tester", 22222).unwrap();
+        assert_eq!(tpl_resp["result"]["resourceTemplates"], json!([]));
+        assert_eq!(resolve_cua_target_session_ids((Some(7), None)), Some(vec![7]));
+        assert_eq!(resolve_cua_target_session_ids((None, Some("WIN10\\__no_such_user__".to_string()))), Some(Vec::<u32>::new()));
+        assert_eq!(resolve_cua_target_session_ids((None, None)), None);
         let qjs_idx = tools.iter().position(|t| t["name"] == "dropbear_qjs").unwrap();
         let exec_idx = tools.iter().position(|t| t["name"] == "dropbear_exec").unwrap();
         assert!(qjs_idx < exec_idx, "dropbear_qjs should be listed before dropbear_exec");

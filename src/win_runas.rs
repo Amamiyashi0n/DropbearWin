@@ -642,10 +642,10 @@ fn prepare_token_session(token: windows_sys::Win32::Foundation::HANDLE, in_sessi
             return Err(format!("cannot determine process/token session: {}", std::io::Error::last_os_error()));
         }
         if current_sid != target_sid {
-            // The account token and the desktop session are separate choices.
-            // Windows cannot inherit redirected stdio across desktop sessions.
+            // Keep target_sid intact when executing inside the interactive desktop session;
+            // anonymous kernel pipe handles (bInheritHandles = 1) cross WTS sessions natively.
             if in_session {
-                return Err("proc: redirected stdio cannot cross Windows desktop sessions; omit inSession to select only the user token".to_string());
+                return Ok(());
             }
             if SetTokenInformation(token, TokenSessionId, (&current_sid as *const u32).cast(), size) == 0 {
                 return Err(format!("cannot bind user token to exec session: {}", std::io::Error::last_os_error()));

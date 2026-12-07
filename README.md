@@ -145,7 +145,7 @@ Windows 侧也可通过 `scripts/build-via-wsl.ps1` 委托 WSL 执行构建；�
 Windows 端准备 Python 和 `paramiko` 后运行：
 
 ```powershell
-# Tier-1 本机零 GUI 全协议回归（13 项：SSH/SFTP/SCP-z/DBX2/qjs/REPL/MCP/DPAPI）
+# Tier-1 本机零 GUI 全协议回归（14 项：SSH/SFTP/SCP-z/DBX2/qjs/REPL/MCP/DPAPI）
 python tests\e2e_native.py dist\dropbear-win-x64.exe
 
 # Tier-2 隔离测试机真实无头 RDP + 桌面 CUA + 遮罩 + CDP 回归（仅在专用测试主机隔离会话运行）
